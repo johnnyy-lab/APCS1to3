@@ -136,148 +136,564 @@ def auto_grade_unit_8_7(env=None):
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
 
+    import ast
+
+    def _collect_target_names(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_target_names(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_target_names(target.value))
+        return names
+
+    def _top_assigned_names(tree):
+        names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    names.update(_collect_target_names(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                names.update(_collect_target_names(stmt.target))
+            elif isinstance(stmt, ast.For):
+                names.update(_collect_target_names(stmt.target))
+        return names
+
+    def _all_assigned_names(tree):
+        names = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                for t in node.targets:
+                    names.update(_collect_target_names(t))
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+                names.update(_collect_target_names(node.target))
+            elif isinstance(node, ast.For):
+                names.update(_collect_target_names(node.target))
+        return names
+
+    def _is_name(node, name):
+        return isinstance(node, ast.Name) and node.id == name
+
+    def _is_const_num(node, value):
+        return (
+            isinstance(node, ast.Constant)
+            and type(node.value) in (int, float)
+            and node.value == value
+        )
+
+    def _is_num(val):
+        return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+    def _is_call_name(node, func_name):
+        return isinstance(node, ast.Call) and _is_name(node.func, func_name)
+
+    def _has_call_name(tree, func_name):
+        return any(_is_call_name(n, func_name) for n in ast.walk(tree))
+
+    def _is_split_call_of(node, var_name):
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "split"
+            and _is_name(node.func.value, var_name)
+        )
+
+    def _print_calls(tree):
+        return [
+            node for node in ast.walk(tree)
+            if _is_call_name(node, "print")
+        ]
+
+    def _expr_contains_str(node, text):
+        return any(
+            isinstance(sub, ast.Constant) and isinstance(sub.value, str) and text in sub.value
+            for sub in ast.walk(node)
+        )
+
+    def _assigned_listcomps(tree, target_name):
+        result = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and any(_is_name(t, target_name) for t in node.targets):
+                if isinstance(node.value, ast.ListComp):
+                    result.append(node.value)
+                elif (
+                    isinstance(node.value, ast.Call)
+                    and _is_name(node.value.func, "sorted")
+                    and node.value.args
+                    and isinstance(node.value.args[0], ast.ListComp)
+                ):
+                    result.append(node.value.args[0])
+        return result
+
+    def _listcomp_iterates_var(lc, var_name):
+        return any(_is_name(gen.iter, var_name) for gen in lc.generators)
+
+    def _listcomp_iterates_split(lc, var_name):
+        return any(_is_split_call_of(gen.iter, var_name) for gen in lc.generators)
+
+    def _listcomp_has_range(lc):
+        return any(_is_call_name(gen.iter, "range") for gen in lc.generators)
+
+    def _node_has_compare_num(node, op_kind, threshold):
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Compare):
+                operands = [sub.left] + sub.comparators
+                for idx, op in enumerate(sub.ops):
+                    l_node, r_node = operands[idx], operands[idx + 1]
+                    if op_kind == "<":
+                        if (isinstance(op, ast.Lt) and _is_const_num(r_node, threshold)) or (
+                            isinstance(op, ast.Gt) and _is_const_num(l_node, threshold)
+                        ):
+                            return True
+                    elif op_kind == ">":
+                        if (isinstance(op, ast.Gt) and _is_const_num(r_node, threshold)) or (
+                            isinstance(op, ast.Lt) and _is_const_num(l_node, threshold)
+                        ):
+                            return True
+                    elif op_kind == ">=":
+                        if (isinstance(op, ast.GtE) and _is_const_num(r_node, threshold)) or (
+                            isinstance(op, ast.LtE) and _is_const_num(l_node, threshold)
+                        ) or (isinstance(op, ast.Gt) and _is_const_num(r_node, threshold - 1)) or (
+                            isinstance(op, ast.Lt) and _is_const_num(l_node, threshold - 1)
+                        ):
+                            return True
+        return False
+
+    def _node_has_mod2_eq0(node):
+        def _is_mod2(expr):
+            return isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mod) and _is_const_num(expr.right, 2)
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Compare):
+                operands = [sub.left] + sub.comparators
+                for idx, op in enumerate(sub.ops):
+                    if isinstance(op, ast.Eq):
+                        l_node, r_node = operands[idx], operands[idx + 1]
+                        if (_is_mod2(l_node) and _is_const_num(r_node, 0)) or (
+                            _is_const_num(l_node, 0) and _is_mod2(r_node)
+                        ):
+                            return True
+        return False
+
+    def _elt_is_double(elt):
+        for sub in ast.walk(elt):
+            if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Mult):
+                if _is_const_num(sub.left, 2) or _is_const_num(sub.right, 2):
+                    return True
+            if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Add):
+                if isinstance(sub.left, ast.Name) and isinstance(sub.right, ast.Name) and sub.left.id == sub.right.id:
+                    return True
+        return False
+
+    def _elt_is_square(elt):
+        for sub in ast.walk(elt):
+            if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Pow) and _is_const_num(sub.right, 2):
+                return True
+            if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Mult):
+                if isinstance(sub.left, ast.Name) and isinstance(sub.right, ast.Name) and sub.left.id == sub.right.id:
+                    return True
+            if _is_call_name(sub, "pow") and len(sub.args) == 2 and _is_const_num(sub.args[1], 2):
+                return True
+        return False
+
+    def _has_reverse_sort(tree):
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Call):
+                for kw in n.keywords:
+                    if kw.arg == "reverse" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                        return True
+                if isinstance(n.func, ast.Attribute) and n.func.attr == "reverse" and not n.args:
+                    return True
+            if isinstance(n, ast.Subscript) and isinstance(n.slice, ast.Slice):
+                st = n.slice.step
+                if isinstance(st, ast.UnaryOp) and isinstance(st.op, ast.USub) and _is_const_num(st.operand, 1):
+                    return True
+        return False
+
+    def _safe_eval_listcomp(lc):
+        """在僅開放 range 的安全空環境中求值 ListComp。"""
+        allowed_targets = set()
+        for gen in lc.generators:
+            allowed_targets.update(_collect_target_names(gen.target))
+        for n in ast.walk(lc):
+            if isinstance(n, ast.Attribute):
+                return None
+            if isinstance(n, ast.Call) and not _is_name(n.func, "range"):
+                return None
+            if isinstance(n, ast.Name) and n.id not in allowed_targets and n.id != "range":
+                return None
+        try:
+            expr = ast.Expression(lc)
+            ast.fix_missing_locations(expr)
+            code = compile(expr, "<grader>", "eval")
+            return eval(code, {"__builtins__": {"range": range}}, {})
+        except Exception:
+            return None
+
     input_history = env.get("_ih", env.get("In", []))
-    history_str = "\n".join(input_history) if isinstance(input_history, list) else ""
-    history_clean = history_str.replace(" ", "")
+    has_ih = isinstance(input_history, list) and len(input_history) > 0
+    valid_cells = []
+    if has_ih:
+        for raw_cell in input_history:
+            if not isinstance(raw_cell, str) or not raw_cell.strip():
+                continue
+            try:
+                tree = ast.parse(raw_cell)
+            except SyntaxError:
+                continue
+            if not tree.body:
+                continue
+            if any(isinstance(n, ast.Name) and n.id == "___" for n in ast.walk(tree)):
+                continue
+            top_assigned = _top_assigned_names(tree)
+            if any(nm.startswith("demo_") for nm in top_assigned):
+                continue
+            unparsed = ast.unparse(tree)
+            all_names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+            valid_cells.append({
+                "tree": tree,
+                "code": unparsed,
+                "compact": unparsed.replace(" ", ""),
+                "top_assigned": top_assigned,
+                "assigned": _all_assigned_names(tree),
+                "names": all_names,
+            })
+
+    def _last_cell(predicate):
+        for entry in reversed(valid_cells):
+            if predicate(entry):
+                return entry
+        return None
+
+    def _check_8_7_1_fill(g):
+        if g.get("cubes") != [1, 8, 27, 64, 125]:
+            return (False, "請在 8-7-1 填空題填入次方數 3 與 range 終點 6！")
+        if not has_ih:
+            return (True, "列表生成式立方運算式結果正確！")
+        entry = _last_cell(lambda e: "cubes" in e["assigned"])
+        if entry is None:
+            return (False, "請在 8-7-1 填空題完成並執行 cubes 列表生成式！")
+        for lc in _assigned_listcomps(entry["tree"], "cubes"):
+            if any(
+                isinstance(n, ast.BinOp) and isinstance(n.op, ast.Pow) and _is_const_num(n.right, 3)
+                for n in ast.walk(lc.elt)
+            ):
+                return (True, "列表生成式立方運算式產出成功！")
+        return (False, "請在 8-7-1 填空題使用列表生成式與 ** 3 計算 cubes！")
+
+    def _check_8_7_1_practice(g):
+        ns4 = g.get("ns4")
+        doubled = g.get("doubled")
+        if not (
+            isinstance(ns4, list)
+            and len(ns4) > 0
+            and all(_is_num(v) for v in ns4)
+            and isinstance(doubled, list)
+            and doubled == [v * 2 for v in ns4]
+        ):
+            return (False, "請使用列表生成式產出 doubled = [x * 2 for x in ns4] 並印出！")
+        entry = _last_cell(lambda e: "doubled" in e["assigned"] or "ns4" in e["assigned"])
+        if entry is None:
+            return (False, "請使用列表生成式產出 doubled = [x * 2 for x in ns4] 並印出！")
+        tree = entry["tree"]
+        ok_lc = any(
+            _listcomp_iterates_var(lc, "ns4") and _elt_is_double(lc.elt)
+            for lc in _assigned_listcomps(tree, "doubled")
+        )
+        if ok_lc and bool(_print_calls(tree)):
+            return (True, "兩倍數值列表生成式 doubled = [x * 2 for x in ns4] 運算正確！")
+        return (False, "請使用列表生成式產出 doubled = [x * 2 for x in ns4] 並印出！")
+
+    def _check_8_7_1_challenge(g):
+        other_vars = {"cubes", "failed", "float_nums", "parity", "fahrenheit"}
+        target = [2, 4, 6, 8, 10, 12, 14, 16]
+        entry = _last_cell(
+            lambda e: not (e["assigned"] & other_vars)
+            and any(isinstance(n, ast.ListComp) and _listcomp_has_range(n) for n in ast.walk(e["tree"]))
+        )
+        if entry is None:
+            return (False, "請使用列表生成式搭配 range() 一行產出前 8 個正偶數 [2, 4, 6, 8, 10, 12, 14, 16]！")
+        for n in ast.walk(entry["tree"]):
+            if isinstance(n, ast.ListComp) and _listcomp_has_range(n):
+                if _safe_eval_listcomp(n) == target:
+                    return (True, "前 8 個正偶數列表生成式求值完全正確！")
+        return (False, "請確認列表生成式搭配 range() 產出的結果等於 [2, 4, 6, 8, 10, 12, 14, 16]！")
+
+    def _check_8_7_2_fill(g):
+        if g.get("failed") != [48, 59, 30]:
+            return (False, "請在 8-7-2 填空題空格填入 if 與不及格門檻 60！")
+        if not has_ih:
+            return (True, "末端 if 條件過濾不及格分數結果正確！")
+        entry = _last_cell(lambda e: "failed" in e["assigned"] or "sc087" in e["assigned"])
+        if entry is None:
+            return (False, "請在 8-7-2 填空題完成並執行 failed 篩選生成式！")
+        for lc in _assigned_listcomps(entry["tree"], "failed"):
+            if _listcomp_iterates_var(lc, "sc087") and any(
+                _node_has_compare_num(cond, "<", 60)
+                for gen in lc.generators
+                for cond in gen.ifs
+            ):
+                return (True, "末端 if 條件過濾不及格分數正確！")
+        return (False, "請在 8-7-2 填空題空格填入 if 與不及格門檻 60！")
+
+    def _check_8_7_2_practice(g):
+        rn = g.get("raw_numbers")
+        ps = g.get("positive_squares")
+        if not (
+            isinstance(rn, list)
+            and len(rn) > 0
+            and all(_is_num(v) for v in rn)
+            and isinstance(ps, list)
+            and ps == [v ** 2 for v in rn if v > 0]
+        ):
+            return (False, "請使用列表生成式對 raw_numbers 篩選出 > 0 的數並計算平方存入 positive_squares！")
+        entry = _last_cell(lambda e: "positive_squares" in e["assigned"] or "raw_numbers" in e["assigned"])
+        if entry is None:
+            return (False, "請使用列表生成式篩選出 x > 0 並計算平方後印出！")
+        tree = entry["tree"]
+        ok_lc = any(
+            _listcomp_iterates_var(lc, "raw_numbers")
+            and _elt_is_square(lc.elt)
+            and any(_node_has_compare_num(cond, ">", 0) for gen in lc.generators for cond in gen.ifs)
+            for lc in _assigned_listcomps(tree, "positive_squares")
+        )
+        if ok_lc and bool(_print_calls(tree)):
+            return (True, "大於 0 正整數平方生成式過濾輸出正確！")
+        return (False, "請使用列表生成式篩選出 x > 0 並計算平方後印出！")
+
+    def _check_8_7_2_challenge(g):
+        names = g.get("names")
+        an = g.get("a_names")
+        if not (
+            isinstance(names, list)
+            and len(names) > 0
+            and isinstance(an, list)
+            and an == [w for w in names if isinstance(w, str) and w.lower().startswith("a")]
+        ):
+            return (False, "請使用列表生成式過濾 names 中開頭為 A 或 a 的名字，存入 a_names 並輸出！")
+        entry = _last_cell(lambda e: "a_names" in e["assigned"] or "names" in e["assigned"])
+        if entry is None:
+            return (False, "請使用列表生成式過濾出開頭為 A 或 a 的名字！")
+        tree = entry["tree"]
+        ok_lc = any(
+            _listcomp_iterates_var(lc, "names") and any(gen.ifs for gen in lc.generators)
+            for lc in _assigned_listcomps(tree, "a_names")
+        )
+        if ok_lc and bool(_print_calls(tree)):
+            return (True, "字首 'A' 或 'a' 條件列表生成式篩選輸出正確！")
+        return (False, "請使用列表生成式過濾出開頭為 A 或 a 的名字並印出！")
+
+    def _check_8_7_3_fill(g):
+        fn = g.get("float_nums")
+        if not (isinstance(fn, list) and fn == [1.5, 2.8, 3.2, 4.0] and all(type(v) is float for v in fn)):
+            return (False, "請在 8-7-3 填空題填入轉型函數 float！")
+        if not has_ih:
+            return (True, "浮點數型態轉換 float(x) 結果正確！")
+        entry = _last_cell(lambda e: "float_nums" in e["assigned"] or "raw_text" in e["assigned"])
+        if entry is None:
+            return (False, "請在 8-7-3 填空題完成並執行 float_nums 列表生成式！")
+        for lc in _assigned_listcomps(entry["tree"], "float_nums"):
+            if _listcomp_iterates_split(lc, "raw_text") and _has_call_name(lc.elt, "float"):
+                return (True, "浮點數型態轉換 float(x) 填寫正確！")
+        return (False, "請在 8-7-3 填空題填入轉型函數 float！")
+
+    def _check_8_7_3_practice(g):
+        ln = g.get("ln")
+        if not (isinstance(ln, str) and len(ln.split()) > 0):
+            return (False, "請設定非空字串 ln，使用 [int(x) for x in ln.split()] 轉換並輸出總和與平均！")
+        entry = _last_cell(lambda e: "ln" in e["assigned"])
+        if entry is None:
+            return (False, "請使用 [int(x) for x in ln.split()] 轉換並輸出總和與平均！")
+        tree = entry["tree"]
+        has_lc = any(
+            isinstance(n, ast.ListComp) and _listcomp_iterates_split(n, "ln") and _has_call_name(n.elt, "int")
+            for n in ast.walk(tree)
+        )
+        has_fdiv = any(isinstance(n, ast.BinOp) and isinstance(n.op, ast.FloorDiv) for n in ast.walk(tree))
+        prints = _print_calls(tree)
+        has_sum_lbl = any(_expr_contains_str(p, "總和") for p in prints)
+        has_avg_lbl = any(_expr_contains_str(p, "平均") for p in prints)
+        if has_lc and _has_call_name(tree, "sum") and has_fdiv and _has_call_name(tree, "len") and has_sum_lbl and has_avg_lbl:
+            return (True, "同行字串轉整數串列與 sum/avg 計算正確！")
+        return (False, "請使用 [int(x) for x in ln.split()] 轉換並輸出「總和」與「平均」！")
+
+    def _check_8_7_3_challenge(g):
+        ri = g.get("raw_input")
+        if not (isinstance(ri, str) and len(ri.split()) > 0):
+            return (False, "請設定非空字串 raw_input，轉整數過濾正整數並印出串列、總和與最大值！")
+        entry = _last_cell(lambda e: "raw_input" in e["assigned"])
+        if entry is None:
+            return (False, "請將 raw_input 字串轉整數並只保留正整數，印出串列、總和與最大值！")
+        tree = entry["tree"]
+        has_lc = any(
+            isinstance(n, ast.ListComp)
+            and _listcomp_iterates_split(n, "raw_input")
+            and _has_call_name(n.elt, "int")
+            and any(_node_has_compare_num(cond, ">", 0) for gen in n.generators for cond in gen.ifs)
+            for n in ast.walk(tree)
+        )
+        if has_lc and _has_call_name(tree, "sum") and _has_call_name(tree, "max") and bool(_print_calls(tree)):
+            return (True, "同行輸入字串過濾正整數並輸出總和與最大值正確！")
+        return (False, "請將 raw_input 字串轉整數並只保留 > 0 正整數，印出總和與最大值！")
+
+    def _check_8_7_4_fill(g):
+        if g.get("parity") != ["Odd", "Even", "Odd", "Even", "Odd", "Even"]:
+            return (False, "請在 8-7-4 填空題空格依序填入 if 與 else！")
+        if not has_ih:
+            return (True, "前置 if-else 三元運算奇偶性標籤結果正確！")
+        entry = _last_cell(lambda e: "parity" in e["assigned"] or "ns087" in e["assigned"])
+        if entry is None:
+            return (False, "請在 8-7-4 填空題完成並執行 parity 列表生成式！")
+        for lc in _assigned_listcomps(entry["tree"], "parity"):
+            if isinstance(lc.elt, ast.IfExp):
+                return (True, "前置 if-else 三元運算奇偶性標籤正確！")
+        return (False, "請在 8-7-4 填空題使用前置 if-else 產生 parity！")
+
+    def _check_8_7_4_practice(g):
+        prcs = g.get("prcs")
+        dp = g.get("dscn_prcs")
+        if not (
+            isinstance(prcs, list)
+            and len(prcs) > 0
+            and all(_is_num(p) for p in prcs)
+            and isinstance(dp, list)
+            and dp == [p - 20 if p >= 100 else p for p in prcs]
+        ):
+            return (False, "請使用前置 if-else 生成式對 prcs 計算滿百折 20 存入 dscn_prcs 並印出！")
+        entry = _last_cell(lambda e: "dscn_prcs" in e["assigned"] or "prcs" in e["assigned"])
+        if entry is None:
+            return (False, "請使用前置 if-else 生成式：滿百折 20，未滿百維持原價！")
+        tree = entry["tree"]
+        ok_lc = any(
+            _listcomp_iterates_var(lc, "prcs") and isinstance(lc.elt, ast.IfExp)
+            for lc in _assigned_listcomps(tree, "dscn_prcs")
+        )
+        if ok_lc and bool(_print_calls(tree)):
+            return (True, "滿百折 20 前置 if-else 折扣計算輸出正確！")
+        return (False, "請使用前置 if-else 生成式：滿百折 20，未滿百維持原價並印出！")
+
+    def _check_8_7_4_challenge(g):
+        sc = g.get("scores")
+        ss = g.get("safe_scores")
+        if not (
+            isinstance(sc, list)
+            and len(sc) > 0
+            and all(_is_num(v) for v in sc)
+            and isinstance(ss, list)
+            and ss == [v if v >= 0 else 0 for v in sc]
+        ):
+            return (False, "請使用前置 if-else 將 scores 中的負分替換為 0 存入 safe_scores，並計算 sum()！")
+        entry = _last_cell(lambda e: "safe_scores" in e["assigned"] or "scores" in e["assigned"])
+        if entry is None:
+            return (False, "請使用前置 if-else 將負分替換為 0，並計算 safe_scores 的總得分！")
+        tree = entry["tree"]
+        ok_lc = any(
+            _listcomp_iterates_var(lc, "scores") and isinstance(lc.elt, ast.IfExp)
+            for lc in _assigned_listcomps(tree, "safe_scores")
+        )
+        if ok_lc and _has_call_name(tree, "sum") and bool(_print_calls(tree)):
+            return (True, "負分歸零前置三元列表生成式計算正確！")
+        return (False, "請使用前置 if-else 將負分替換為 0，並使用 sum() 計算總得分後印出！")
+
+    def _check_8_7_5_fill(g):
+        if g.get("fahrenheit") != [32, 59, 77, 86, 104]:
+            return (False, "請在 8-7-5 填空題空格填入除數 5 與常數 32！")
+        if not has_ih:
+            return (True, "華氏轉換公式生成式結果正確！")
+        entry = _last_cell(lambda e: "fahrenheit" in e["assigned"] or "celsius" in e["assigned"])
+        if entry is None:
+            return (False, "請在 8-7-5 填空題完成並執行 fahrenheit 列表生成式！")
+        for lc in _assigned_listcomps(entry["tree"], "fahrenheit"):
+            if _listcomp_iterates_var(lc, "celsius"):
+                return (True, "華氏轉換公式生成式 [c * 9 // 5 + 32 for c in celsius] 正確！")
+        return (False, "請在 8-7-5 填空題使用對 celsius 的列表生成式計算 fahrenheit！")
+
+    def _check_8_7_5_practice(g):
+        ns6 = g.get("ns6")
+        if not (isinstance(ns6, list) and len(ns6) > 0 and all(_is_num(v) for v in ns6)):
+            return (False, "請設定非空串列 ns6，篩選出偶數且 > 50 的數值由大到小排序後印出！")
+        entry = _last_cell(lambda e: "ns6" in e["assigned"])
+        if entry is None:
+            return (False, "請以列表生成式篩選出偶數且 > 50 之數值，由大到小排序後輸出！")
+        tree = entry["tree"]
+        has_lc = any(
+            isinstance(n, ast.ListComp)
+            and _listcomp_iterates_var(n, "ns6")
+            and any(_node_has_mod2_eq0(cond) for gen in n.generators for cond in gen.ifs)
+            and any(_node_has_compare_num(cond, ">", 50) for gen in n.generators for cond in gen.ifs)
+            for n in ast.walk(tree)
+        )
+        if not (has_lc and _has_reverse_sort(tree) and bool(_print_calls(tree))):
+            return (False, "請以列表生成式篩選出偶數且 > 50 之數值，由大到小排序後輸出！")
+        if "filtered" in entry["assigned"] and "filtered" in g:
+            expected = sorted([v for v in ns6 if v % 2 == 0 and v > 50], reverse=True)
+            if g["filtered"] != expected:
+                return (False, "filtered 的內容或排序順序不正確，請確認篩選偶數且 > 50 並由大到小排序！")
+        return (True, "複合條件 (偶數且 > 50) 篩選與降序排序輸出正確！")
+
+    def _check_8_7_5_challenge(g):
+        ds = g.get("data_str")
+        if not (isinstance(ds, str) and len(ds.split()) > 0):
+            return (False, "請設定非空字串 data_str，完成轉整數、及格篩選、人數與平均計算！")
+        entry = _last_cell(lambda e: "data_str" in e["assigned"])
+        if entry is None:
+            return (False, "請完成整數轉型、及格篩選並計算及格人數與及格平均！")
+        tree = entry["tree"]
+        has_split = any(_is_split_call_of(n, "data_str") for n in ast.walk(tree))
+        has_pass_lc = any(
+            isinstance(n, ast.ListComp)
+            and any(_node_has_compare_num(cond, ">=", 60) for gen in n.generators for cond in gen.ifs)
+            for n in ast.walk(tree)
+        )
+        has_fdiv = any(isinstance(n, ast.BinOp) and isinstance(n.op, ast.FloorDiv) for n in ast.walk(tree))
+        if (
+            has_split
+            and _has_call_name(tree, "int")
+            and has_pass_lc
+            and _has_call_name(tree, "len")
+            and _has_call_name(tree, "sum")
+            and has_fdiv
+            and bool(_print_calls(tree))
+        ):
+            return (True, "字串拆分、及格篩選、人數與平均計算綜合通關！")
+        return (False, "請完成整數轉型、及格（>= 60）列表生成式篩選並計算及格人數與平均！")
 
     test_cases = [
         # ----------------------------------------------------------------------
         # 8-7-1 列表生成式基礎語法：[運算式 for 變數 in 迭代對象] (共 20 分)
         # ----------------------------------------------------------------------
-        ("8-7-1", "填空題", "列表生成式立方數計算 ([x ** 3 for x in range(1, 6)])", 6, ("cubes",),
-         lambda g: (
-             (True, "列表生成式立方運算式產出成功！")
-             if g.get("cubes") == [1, 8, 27, 64, 125] or
-                ("[x**3forxinrange(1,6)]" in history_clean or "[x ** 3 for x in range(1, 6)]" in history_str)
-             else (False, "請在 8-7-1 填空題填入次方數 3 與 range 終點 6！")
-         )),
-
-        ("8-7-1", "練習題", "整數兩倍串列生成 (doubled = [x * 2 for x in ns6])", 9, (),
-         lambda g: (
-             (True, "兩倍數值列表生成式運算正確！")
-             if ("[x * 2 for x in ns6]" in history_str or "[x*2forxinnums]" in history_clean) or
-                ("[4, 10, 16, 20]" in history_str or "[0, -6, 14]" in history_str)
-             else (False, "請使用列表生成式產出 doubled = [x * 2 for x in ns6] 並印出！")
-         )),
-
-        ("8-7-1", "挑戰題", "前 8 個正偶數一行生成 ([2, 4, ... 16])", 5, (),
-         lambda g: (
-             (True, "前 8 個正偶數列表生成式構思正確！")
-             if ("[x for x in range(2, 17, 2)]" in history_str or "[x*2forxinrange(1,9)]" in history_clean or
-                 "[x * 2 for x in range(1, 9)]" in history_str) or
-                ("[2, 4, 6, 8, 10, 12, 14, 16]" in history_str)
-             else (False, "請使用列表生成式搭配 range() 一行產出前 8 個正偶數！")
-         )),
+        ("8-7-1", "填空題", "列表生成式立方數計算 ([x ** 3 for x in range(1, 6)])", 6, ("cubes",), _check_8_7_1_fill),
+        ("8-7-1", "練習題", "整數兩倍串列生成 (doubled = [x * 2 for x in ns4])", 9, ("ns4", "doubled"), _check_8_7_1_practice),
+        ("8-7-1", "挑戰題", "前 8 個正偶數一行生成 ([2, 4, ... 16])", 5, (), _check_8_7_1_challenge),
 
         # ----------------------------------------------------------------------
         # 8-7-2 列表生成式搭配條件篩選：[... if 條件] (共 20 分)
         # ----------------------------------------------------------------------
-        ("8-7-2", "填空題", "末端 if 篩選不及格分數 ([s for s in sc087 if s < 60])", 6, ("failed",),
-         lambda g: (
-             (True, "末端 if 條件過濾不及格分數正確！")
-             if g.get("failed") == [48, 59, 30] or
-                ("[s for s in sc087 if s < 60]" in history_str or "[sforsinscoresifs<60]" in history_clean)
-             else (False, "請在 8-7-2 填空題空格填入 if 與不及格門檻 60！")
-         )),
-
-        ("8-7-2", "練習題", "正整數平方篩選 ([x ** 2 for x in raw_numbers if x > 0])", 9, (),
-         lambda g: (
-             (True, "大於 0 正整數平方生成式過濾輸出正確！")
-             if ("[x ** 2 for x in raw_numbers if x > 0]" in history_str or "[x**2forxinraw_numbersifx>0]" in history_clean or
-                 "[x ** 2 for x in data if x > 0]" in history_str or "[x**2forxindataifx>0]" in history_clean) or
-                ("[225, 64, 529]" in history_str or "[9, 16]" in history_str)
-             else (False, "請使用列表生成式篩選出 x > 0 並計算平方後印出！")
-         )),
-
-        ("8-7-2", "挑戰題", "A 開頭名字字首過濾 (a_names 篩選)", 5, (),
-         lambda g: (
-             (True, "字首 'A' 或 'a' 條件列表生成式篩選輸出正確！")
-             if ("for name in names" in history_str and ("in \"Aa\"" in history_str or "startswith(" in history_str or "in 'Aa'" in history_str)) or
-                ("['Alice', 'Anna', 'alex']" in history_str)
-             else (False, "請使用列表生成式過濾出開頭為 A 或 a 的名字！")
-         )),
+        ("8-7-2", "填空題", "末端 if 篩選不及格分數 ([s for s in sc087 if s < 60])", 6, ("failed", "sc087"), _check_8_7_2_fill),
+        ("8-7-2", "練習題", "正整數平方篩選 ([x ** 2 for x in raw_numbers if x > 0])", 9, ("raw_numbers", "positive_squares"), _check_8_7_2_practice),
+        ("8-7-2", "挑戰題", "A 開頭名字字首過濾 (a_names 篩選)", 5, ("names", "a_names"), _check_8_7_2_challenge),
 
         # ----------------------------------------------------------------------
         # 8-7-3 APCS 必備同行數值動態輸入 (共 20 分)
         # ----------------------------------------------------------------------
-        ("8-7-3", "填空題", "逗號切分浮點數轉型 ([float(x) for x in ...])", 6, ("float_nums",),
-         lambda g: (
-             (True, "浮點數型態轉換 float(x) 填寫正確！")
-             if g.get("float_nums") == [1.5, 2.8, 3.2, 4.0] or
-                ("[float(x) for x in raw_text.split" in history_str or "[float(x)forxinraw_text.split" in history_clean)
-             else (False, "請在 8-7-3 填空題填入轉型函數 float！")
-         )),
-
-        ("8-7-3", "練習題", "同行整數輸入轉換與總和平均 ([int(x) for x in ln.split()])", 9, (),
-         lambda g: (
-             (True, "同行字串轉整數串列與 sum/avg 計算正確！")
-             if ("[int(x) for x in ln.split()]" in history_str or "[int(x)forxinline.split()]" in history_clean) and
-                ("總和:" in history_str and "平均:" in history_str) or
-                ("總和: 414 平均: 82" in history_str or "總和: 60 平均: 20" in history_str)
-             else (False, "請使用 [int(x) for x in ln.split()] 轉換並輸出總和與平均！")
-         )),
-
-        ("8-7-3", "挑戰題", "同行輸入正整數過濾與極值總和統計", 5, (),
-         lambda g: (
-             (True, "同行輸入字串過濾正整數並輸出總和與最大值正確！")
-             if ("[int(x) for x in" in history_str and "if" in history_str and ("sum(" in history_str or "max(" in history_str))
-             else (False, "請將同行字串轉整數並只保留正整數，印出串列、總和與最大值！")
-         )),
+        ("8-7-3", "填空題", "逗號切分浮點數轉型 ([float(x) for x in ...])", 6, ("float_nums", "raw_text"), _check_8_7_3_fill),
+        ("8-7-3", "練習題", "同行整數輸入轉換與總和平均 ([int(x) for x in ln.split()])", 9, ("ln",), _check_8_7_3_practice),
+        ("8-7-3", "挑戰題", "同行輸入正整數過濾與極值總和統計", 5, ("raw_input",), _check_8_7_3_challenge),
 
         # ----------------------------------------------------------------------
         # 8-7-4 雙重分支與三元運算生成式：[值A if 條件 else 值B for ...] (共 20 分)
         # ----------------------------------------------------------------------
-        ("8-7-4", "填空題", "三元運算前置 if-else 奇偶標籤生成 (parity)", 6, ("parity",),
-         lambda g: (
-             (True, "前置 if-else 三元運算奇偶性標籤正確！")
-             if g.get("parity") == ["Odd", "Even", "Odd", "Even", "Odd", "Even"] or
-                ('["Even" if' in history_str and 'else "Odd"' in history_str) or
-                ("Evenifn%2==0elseOdd" in history_clean)
-             else (False, "請在 8-7-4 填空題空格依序填入 if 與 else！")
-         )),
-
-        ("8-7-4", "練習題", "滿百折 20 前置三元折扣計算 (dscn_prcs)", 9, (),
-         lambda g: (
-             (True, "滿百折 20 前置 if-else 折扣計算輸出正確！")
-             if ("[p - 20 if p >= 100 else p for p in prcs]" in history_str or
-                 "[p-20ifp>=100elsepforpinprices]" in history_clean) or
-                ("[100, 45, 280, 80, 480]" in history_str or "[80, 99]" in history_str)
-             else (False, "請使用前置 if-else 生成式：滿百折 20，未滿百維持原價！")
-         )),
-
-        ("8-7-4", "挑戰題", "負分歸零與總分加總 (safe_scores 與 sum)", 5, (),
-         lambda g: (
-             (True, "負分歸零前置三元列表生成式計算正確！")
-             if ("if" in history_str and "else 0" in history_str or "else0" in history_clean) and "sum(" in history_str
-             else (False, "請使用前置 if-else 將負分替換為 0，並計算 safe_scores 的總得分！")
-         )),
+        ("8-7-4", "填空題", "三元運算前置 if-else 奇偶標籤生成 (parity)", 6, ("parity", "ns087"), _check_8_7_4_fill),
+        ("8-7-4", "練習題", "滿百折 20 前置三元折扣計算 (dscn_prcs)", 9, ("prcs", "dscn_prcs"), _check_8_7_4_practice),
+        ("8-7-4", "挑戰題", "負分歸零與總分加總 (safe_scores 與 sum)", 5, ("scores", "safe_scores"), _check_8_7_4_challenge),
 
         # ----------------------------------------------------------------------
         # 8-7-5 列表生成式實戰綜合特訓 (共 20 分)
         # ----------------------------------------------------------------------
-        ("8-7-5", "填空題", "攝氏轉華氏溫度生成式公式填空 (fahrenheit)", 6, ("fahrenheit",),
-         lambda g: (
-             (True, "華氏轉換公式生成式 [c * 9 // 5 + 32 for c in celsius] 正確！")
-             if g.get("fahrenheit") == [32, 59, 77, 86, 104] or
-                ("[c * 9 // 5 + 32 for c in celsius]" in history_str or "[c*9//5+32forcincelsius]" in history_clean)
-             else (False, "請在 8-7-5 填空題空格填入除數 5 與常數 32！")
-         )),
-
-        ("8-7-5", "練習題", "偶數且大於 50 數值過濾與降序排序 (filtered.sort)", 9, (),
-         lambda g: (
-             (True, "複合條件 (偶數且 > 50) 篩選與降序排序輸出正確！")
-             if ("% 2 == 0" in history_str and "> 50" in history_str and
-                 ("sort(reverse=True)" in history_str or "reverse=True" in history_clean or "[::-1]" in history_str)) or
-                ("[90, 68]" in history_str or "[60, 52]" in history_str)
-             else (False, "請以列表生成式篩選出偶數且 > 50 之數值，由大到小排序後輸出！")
-         )),
-
-        ("8-7-5", "挑戰題", "APCS 及格人數與及格平均綜合解題", 5, (),
-         lambda g: (
-             (True, "字串拆分、及格篩選、人數與平均計算綜合通關！")
-             if ("split()" in history_str and ">= 60" in history_str and "len(" in history_str and "sum(" in history_str)
-             else (False, "請完成整數轉型、及格篩選並計算及格人數與及格平均！")
-         ))
+        ("8-7-5", "填空題", "攝氏轉華氏溫度生成式公式填空 (fahrenheit)", 6, ("fahrenheit", "celsius"), _check_8_7_5_fill),
+        ("8-7-5", "練習題", "偶數且大於 50 數值過濾與降序排序 (filtered.sort)", 9, ("ns6",), _check_8_7_5_practice),
+        ("8-7-5", "挑戰題", "APCS 及格人數與及格平均綜合解題", 5, ("data_str",), _check_8_7_5_challenge),
     ]
 
     pass_count = 0

@@ -136,143 +136,629 @@ def auto_grade_unit_8_5(env=None):
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
 
+    import ast
+
+    def _collect_target_names(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, ast.Tuple) or isinstance(target, ast.List):
+            for elt in target.elts:
+                names.update(_collect_target_names(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_target_names(target.value))
+        return names
+
+    def _top_assigned_names(tree):
+        names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    names.update(_collect_target_names(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                names.update(_collect_target_names(stmt.target))
+            elif isinstance(stmt, ast.For):
+                names.update(_collect_target_names(stmt.target))
+        return names
+
+    def _all_assigned_names(tree):
+        names = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                for t in node.targets:
+                    names.update(_collect_target_names(t))
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+                names.update(_collect_target_names(node.target))
+            elif isinstance(node, ast.For):
+                names.update(_collect_target_names(node.target))
+        return names
+
+    def _is_name(node, name):
+        return isinstance(node, ast.Name) and node.id == name
+
+    def _is_const_num(node, value):
+        return (
+            isinstance(node, ast.Constant)
+            and type(node.value) in (int, float)
+            and node.value == value
+        )
+
+    def _is_range_len_of(node, var_name):
+        if not (isinstance(node, ast.Call) and _is_name(node.func, "range")):
+            return False
+        args = node.args
+        if len(args) == 1:
+            len_arg = args[0]
+        elif len(args) in (2, 3) and _is_const_num(args[0], 0):
+            len_arg = args[1]
+            if len(args) == 3 and not _is_const_num(args[2], 1):
+                return False
+        else:
+            return False
+        return (
+            isinstance(len_arg, ast.Call)
+            and _is_name(len_arg.func, "len")
+            and len(len_arg.args) == 1
+            and _is_name(len_arg.args[0], var_name)
+        )
+
+    def _is_enumerate_of(node, var_name, require_start_1=False):
+        if not (isinstance(node, ast.Call) and _is_name(node.func, "enumerate")):
+            return False
+        if not node.args or not _is_name(node.args[0], var_name):
+            return False
+        if not require_start_1:
+            return True
+        if len(node.args) >= 2 and _is_const_num(node.args[1], 1):
+            return True
+        for kw in node.keywords:
+            if kw.arg == "start" and _is_const_num(kw.value, 1):
+                return True
+        return False
+
+    def _for_iterates_var(tree, var_name):
+        matched = []
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.For):
+                continue
+            it = node.iter
+            if _is_name(it, var_name) or _is_range_len_of(it, var_name) or _is_enumerate_of(it, var_name):
+                matched.append(node)
+        return matched
+
+    def _print_calls(tree):
+        return [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and _is_name(node.func, "print")
+        ]
+
+    def _expr_contains_str(node, text):
+        return any(
+            isinstance(sub, ast.Constant) and isinstance(sub.value, str) and text in sub.value
+            for sub in ast.walk(node)
+        )
+
+    def _node_has_free_name(node, name):
+        """檢查 AST 子樹中是否出現獨立的 Name(id=name)（排除僅作為 Subscript 索引的情況）。"""
+        if _is_name(node, name):
+            return True
+        if isinstance(node, ast.Subscript):
+            return _node_has_free_name(node.value, name)
+        for child in ast.iter_child_nodes(node):
+            if _node_has_free_name(child, name):
+                return True
+        return False
+
+    def _has_compare(tree, pred):
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Compare):
+                operands = [node.left] + node.comparators
+                for idx, op in enumerate(node.ops):
+                    if pred(operands[idx], op, operands[idx + 1]):
+                        return True
+        return False
+
+    def _has_cmp_num(tree, threshold):
+        def pred(left, op, right):
+            if isinstance(op, ast.GtE) and _is_const_num(right, threshold):
+                return True
+            if isinstance(op, ast.LtE) and _is_const_num(left, threshold):
+                return True
+            if isinstance(op, ast.Gt) and _is_const_num(right, threshold - 1):
+                return True
+            if isinstance(op, ast.Lt) and _is_const_num(left, threshold - 1):
+                return True
+            return False
+        return _has_compare(tree, pred)
+
+    def _has_strict_gt_num(tree, threshold):
+        def pred(left, op, right):
+            return (
+                (isinstance(op, ast.Gt) and _is_const_num(right, threshold))
+                or (isinstance(op, ast.Lt) and _is_const_num(left, threshold))
+            )
+        return _has_compare(tree, pred)
+
+    def _has_membership(tree, container_name, elem_name=None, allow_not_in=True):
+        ops = (ast.In, ast.NotIn) if allow_not_in else (ast.In,)
+        def pred(left, op, right):
+            if not isinstance(op, ops):
+                return False
+            if not _is_name(right, container_name):
+                return False
+            if elem_name is None:
+                return True
+            return _is_name(left, elem_name)
+        return _has_compare(tree, pred)
+
+    def _has_index_call(tree, container_name, arg_name=None):
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "index"
+                and _is_name(node.func.value, container_name)
+                and len(node.args) >= 1
+            ):
+                if arg_name is None or _is_name(node.args[0], arg_name):
+                    return True
+        return False
+
+    def _is_subscript_of(node, var_name):
+        return isinstance(node, ast.Subscript) and _is_name(node.value, var_name)
+
+    def _has_plus_one(tree):
+        for node in ast.walk(tree):
+            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+                if _is_const_num(node.right, 1) or _is_const_num(node.left, 1):
+                    return True
+            if isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Add):
+                if _is_const_num(node.value, 1):
+                    return True
+        return False
+
+    def _has_minus_num(tree, val):
+        for node in ast.walk(tree):
+            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Sub):
+                if _is_const_num(node.right, val):
+                    return True
+        return False
+
+    def _is_mod2_eq0(tree):
+        def _is_mod2(expr):
+            return isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mod) and _is_const_num(expr.right, 2)
+        def pred(left, op, right):
+            if not isinstance(op, ast.Eq):
+                return False
+            return (_is_mod2(left) and _is_const_num(right, 0)) or (_is_const_num(left, 0) and _is_mod2(right))
+        return _has_compare(tree, pred)
+
+    def _has_discount_90(node):
+        if isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Mult) and _is_const_num(node.value, 0.9):
+            return True
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Mult):
+                if _is_const_num(sub.left, 0.9) or _is_const_num(sub.right, 0.9):
+                    return True
+                for side in (sub.left, sub.right):
+                    if isinstance(side, ast.BinOp) and isinstance(side.op, ast.Div):
+                        if (_is_const_num(side.left, 9) and _is_const_num(side.right, 10)) or (
+                            _is_const_num(side.left, 90) and _is_const_num(side.right, 100)
+                        ):
+                            return True
+            if isinstance(sub, ast.BinOp) and isinstance(sub.op, (ast.FloorDiv, ast.Div)):
+                if isinstance(sub.left, ast.BinOp) and isinstance(sub.left.op, ast.Mult):
+                    if _is_const_num(sub.right, 10) and (
+                        _is_const_num(sub.left.left, 9) or _is_const_num(sub.left.right, 9)
+                    ):
+                        return True
+                    if _is_const_num(sub.right, 100) and (
+                        _is_const_num(sub.left.left, 90) or _is_const_num(sub.left.right, 90)
+                    ):
+                        return True
+        return False
+
     input_history = env.get("_ih", env.get("In", []))
-    history_str = "\n".join(input_history) if isinstance(input_history, list) else ""
-    history_clean = history_str.replace(" ", "")
+    has_ih = isinstance(input_history, list) and len(input_history) > 0
+    valid_cells = []
+    if has_ih:
+        for raw_cell in input_history:
+            if not isinstance(raw_cell, str) or not raw_cell.strip():
+                continue
+            try:
+                tree = ast.parse(raw_cell)
+            except SyntaxError:
+                continue
+            if not tree.body:
+                continue
+            if any(isinstance(n, ast.Name) and n.id == "___" for n in ast.walk(tree)):
+                continue
+            top_assigned = _top_assigned_names(tree)
+            if any(nm.startswith("demo_") for nm in top_assigned):
+                continue
+            unparsed = ast.unparse(tree)
+            all_names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+            valid_cells.append({
+                "tree": tree,
+                "code": unparsed,
+                "compact": unparsed.replace(" ", ""),
+                "top_assigned": top_assigned,
+                "assigned": _all_assigned_names(tree),
+                "names": all_names,
+            })
+
+    def _last_cell(predicate):
+        for entry in reversed(valid_cells):
+            if predicate(entry):
+                return entry
+        return None
+
+    def _check_8_5_1_fill(g):
+        if type(g.get("pss_cnt085")) is not int or g.get("pss_cnt085") != 4:
+            return (False, "請在 8-5-1 填空題填入 in 與累加數值 1，執行後 pss_cnt085 應為 4！")
+        if not has_ih:
+            if g.get("ns") == [55, 72, 88, 43, 60, 95, 30]:
+                return (True, "直接元素走訪統計及格人數結果正確！")
+            return (False, "請確認 ns 為 [55, 72, 88, 43, 60, 95, 30] 且 pss_cnt085 為 4！")
+        entry = _last_cell(lambda e: "pss_cnt085" in e["assigned"] or ("ns" in e["names"] and "pss_cnt085" in e["names"]))
+        if entry is None:
+            return (False, "請在 8-5-1 填空題完成並執行 for ... in ns 與 pss_cnt085 累加！")
+        tree = entry["tree"]
+        has_for_ns = any(
+            isinstance(n, ast.For) and _is_name(n.iter, "ns")
+            for n in ast.walk(tree)
+        )
+        has_inc = False
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.AugAssign)
+                and _is_name(node.target, "pss_cnt085")
+                and isinstance(node.op, ast.Add)
+                and _is_const_num(node.value, 1)
+            ):
+                has_inc = True
+            elif isinstance(node, ast.Assign) and any(_is_name(t, "pss_cnt085") for t in node.targets):
+                val = node.value
+                if isinstance(val, ast.BinOp) and isinstance(val.op, ast.Add):
+                    if (_is_name(val.left, "pss_cnt085") and _is_const_num(val.right, 1)) or (
+                        _is_const_num(val.left, 1) and _is_name(val.right, "pss_cnt085")
+                    ):
+                        has_inc = True
+        if has_for_ns and has_inc:
+            return (True, "直接元素走訪 for num in ns 與 pss_cnt085 累加正確！")
+        return (False, "請在 8-5-1 填空題填入 in 與累加數值 1！")
+
+    def _check_8_5_1_practice(g):
+        names_val = g.get("names")
+        if not (isinstance(names_val, list) and len(names_val) > 0):
+            return (False, "請設定非空串列 names，並走訪為每個人印出 Hello, <名字>!！")
+        entry = _last_cell(lambda e: "names" in e["assigned"] or bool(_for_iterates_var(e["tree"], "names")))
+        if entry is None:
+            return (False, "請走訪 names 串列，為每個人印出 Hello, <名字>!！")
+        loops = _for_iterates_var(entry["tree"], "names")
+        has_hello_print = any(
+            _expr_contains_str(p, "Hello,")
+            for lp in loops
+            for p in _print_calls(lp)
+        )
+        if loops and has_hello_print:
+            return (True, "姓名串列走訪與問候語格式印出正確！")
+        return (False, "請走訪 names 串列，為每個人印出 Hello, <名字>!！")
+
+    def _check_8_5_1_challenge(g):
+        steps_val = g.get("daily_steps")
+        if not (isinstance(steps_val, list) and len(steps_val) > 0):
+            return (False, "請設定非空串列 daily_steps，統計 >= 10000 步的達標天數並印出！")
+        entry = _last_cell(lambda e: "daily_steps" in e["assigned"] or bool(_for_iterates_var(e["tree"], "daily_steps")))
+        if entry is None:
+            return (False, "請走訪 daily_steps 串列，統計 >= 10000 步的達標天數並印出！")
+        tree = entry["tree"]
+        loops = _for_iterates_var(tree, "daily_steps")
+        has_threshold = _has_cmp_num(tree, 10000)
+        has_stat_or_print = bool(_print_calls(tree)) or _has_plus_one(tree) or any(
+            isinstance(n, ast.AugAssign) and isinstance(n.op, ast.Add) for n in ast.walk(tree)
+        )
+        if loops and has_threshold and has_stat_or_print:
+            return (True, "步數串列走訪與 >= 10000 條件達標天數統計正確！")
+        return (False, "請走訪 daily_steps 串列，統計 >= 10000 步的達標天數並印出！")
+
+    def _check_8_5_2_fill(g):
+        if g.get("ns085") != [12, 7, 0, 25, 33, 8]:
+            return (False, "請在 8-5-2 填空題填入 len 與索引 i，執行後 ns085 應為 [12, 7, 0, 25, 33, 8]！")
+        if not has_ih:
+            return (True, "ns085 負數轉正數就地更新結果正確！")
+        entry = _last_cell(lambda e: "ns085" in e["assigned"] or any(_is_range_len_of(n.iter, "ns085") for n in _for_iterates_var(e["tree"], "ns085")))
+        if entry is None:
+            return (False, "請在 8-5-2 填空題完成並執行 range(len(ns085)) 與就地負轉正！")
+        loops = [n for n in _for_iterates_var(entry["tree"], "ns085") if _is_range_len_of(n.iter, "ns085")]
+        has_inplace = False
+        for lp in loops:
+            for node in ast.walk(lp):
+                if isinstance(node, ast.Assign) and any(_is_subscript_of(t, "ns085") for t in node.targets):
+                    val = node.value
+                    if isinstance(val, ast.UnaryOp) and isinstance(val.op, ast.USub) and _is_subscript_of(val.operand, "ns085"):
+                        has_inplace = True
+                    elif isinstance(val, ast.Call) and _is_name(val.func, "abs") and val.args and _is_subscript_of(val.args[0], "ns085"):
+                        has_inplace = True
+                    elif isinstance(val, ast.BinOp) and isinstance(val.op, ast.Mult):
+                        if (
+                            (_is_subscript_of(val.left, "ns085") and _is_const_num(val.right, -1))
+                            or (_is_const_num(val.left, -1) and _is_subscript_of(val.right, "ns085"))
+                        ):
+                            has_inplace = True
+                elif isinstance(node, ast.AugAssign) and _is_subscript_of(node.target, "ns085"):
+                    if isinstance(node.op, ast.Mult) and _is_const_num(node.value, -1):
+                        has_inplace = True
+        if loops and has_inplace:
+            return (True, "range(len(ns085)) 索引走訪與就地負轉正更新正確！")
+        return (False, "請在 8-5-2 填空題空格填入 len 與索引 i！")
+
+    def _check_8_5_2_practice(g):
+        vals = g.get("values")
+        if not (
+            isinstance(vals, list)
+            and len(vals) > 0
+            and vals not in ([1, 2, 3, 4, 5], [10, -3, 0])
+            and all(isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0 for v in vals)
+        ):
+            return (False, "請使用 range(len(values)) 將每個數就地替換為平方（更新後元素皆 >= 0）並印出！")
+        entry = _last_cell(lambda e: "values" in e["assigned"] or any(_is_range_len_of(n.iter, "values") for n in _for_iterates_var(e["tree"], "values")))
+        if entry is None:
+            return (False, "請使用 range(len(values)) 將每個數就地替換為平方並印出！")
+        loops = [n for n in _for_iterates_var(entry["tree"], "values") if _is_range_len_of(n.iter, "values")]
+        has_square = False
+        for lp in loops:
+            for node in ast.walk(lp):
+                if isinstance(node, ast.Assign) and any(_is_subscript_of(t, "values") for t in node.targets):
+                    val = node.value
+                    if isinstance(val, ast.BinOp) and isinstance(val.op, ast.Pow) and _is_const_num(val.right, 2):
+                        has_square = True
+                    elif (
+                        isinstance(val, ast.BinOp)
+                        and isinstance(val.op, ast.Mult)
+                        and _is_subscript_of(val.left, "values")
+                        and _is_subscript_of(val.right, "values")
+                    ):
+                        has_square = True
+                    elif (
+                        isinstance(val, ast.Call)
+                        and _is_name(val.func, "pow")
+                        and len(val.args) == 2
+                        and _is_const_num(val.args[1], 2)
+                    ):
+                        has_square = True
+                elif isinstance(node, ast.AugAssign) and _is_subscript_of(node.target, "values"):
+                    if isinstance(node.op, ast.Pow) and _is_const_num(node.value, 2):
+                        has_square = True
+                    elif isinstance(node.op, ast.Mult) and _is_subscript_of(node.value, "values"):
+                        has_square = True
+        if loops and has_square:
+            return (True, "平方就地替換與完整串列輸出正確！")
+        return (False, "請使用 range(len(values)) 將每個數就地替換為平方並印出！")
+
+    def _check_8_5_2_challenge(g):
+        prices_val = g.get("prices")
+        if not (isinstance(prices_val, list) and len(prices_val) > 0):
+            return (False, "請設定非空串列 prices，使用索引走訪法將 >= 1000 的價格打 9 折並輸出！")
+        entry = _last_cell(lambda e: "prices" in e["assigned"] or any(_is_range_len_of(n.iter, "prices") for n in _for_iterates_var(e["tree"], "prices")))
+        if entry is None:
+            return (False, "請使用索引走訪法，將 >= 1000 的價格替換為 9 折並輸出！")
+        tree = entry["tree"]
+        loops = [n for n in _for_iterates_var(tree, "prices") if _is_range_len_of(n.iter, "prices")]
+        has_update = False
+        has_disc = False
+        for lp in loops:
+            for node in ast.walk(lp):
+                if isinstance(node, ast.Assign) and any(_is_subscript_of(t, "prices") for t in node.targets):
+                    has_update = True
+                    if _has_discount_90(node.value):
+                        has_disc = True
+                elif isinstance(node, ast.AugAssign) and _is_subscript_of(node.target, "prices"):
+                    has_update = True
+                    if _has_discount_90(node):
+                        has_disc = True
+        if loops and has_update and _has_cmp_num(tree, 1000) and has_disc:
+            return (True, "滿千折扣判斷與索引就地更新正確！")
+        return (False, "請使用索引走訪法，將 >= 1000 的價格替換為 9 折並輸出！")
+
+    def _check_8_5_3_fill(g):
+        if not isinstance(g.get("num_lst"), list):
+            return (False, "請在 8-5-3 填空題空格填入 0 與索引變數 i！")
+        entry = _last_cell(lambda e: "num_lst" in e["assigned"] or any(_is_range_len_of(n.iter, "num_lst") for n in _for_iterates_var(e["tree"], "num_lst")))
+        if entry is None:
+            return (False, "請在 8-5-3 填空題空格填入 0 與索引變數 i！")
+        tree = entry["tree"]
+        loops = [
+            n for n in _for_iterates_var(tree, "num_lst")
+            if _is_range_len_of(n.iter, "num_lst") and isinstance(n.target, ast.Name)
+        ]
+        if not loops or not _is_mod2_eq0(tree):
+            return (False, "請在 8-5-3 填空題空格填入 0 與索引變數 i！")
+        has_idx_print = False
+        for lp in loops:
+            idx_name = lp.target.id
+            for p in _print_calls(lp):
+                if any(_node_has_free_name(arg, idx_name) for arg in p.args):
+                    has_idx_print = True
+                    break
+        if has_idx_print:
+            return (True, "偶數判定與雙軌位置顯示完全正確！")
+        return (False, "請在 8-5-3 填空題的 print 中確實輸出迴圈索引變數！")
+
+    def _check_8_5_3_practice(g):
+        temps_val = g.get("temps")
+        if not (isinstance(temps_val, list) and len(temps_val) > 0):
+            return (False, "請設定非空串列 temps，並使用迴圈依序印出「第 X 天氣溫為 Y 度」！")
+        entry = _last_cell(lambda e: "temps" in e["assigned"] or bool(_for_iterates_var(e["tree"], "temps")))
+        if entry is None:
+            return (False, "請使用迴圈走訪依序印出「第 X 天氣溫為 Y 度」（天數由 1 起算）！")
+        tree = entry["tree"]
+        loops = _for_iterates_var(tree, "temps")
+        has_day_print = any(
+            _expr_contains_str(p, "第")
+            and _expr_contains_str(p, "天氣溫為")
+            and _expr_contains_str(p, "度")
+            for lp in loops
+            for p in _print_calls(lp)
+        )
+        has_one_based = _has_plus_one(tree) or any(_is_enumerate_of(lp.iter, "temps", require_start_1=True) for lp in loops)
+        if loops and has_day_print and has_one_based:
+            return (True, "天數 (由 1 起算) 與氣溫雙軌格式印出正確！")
+        return (False, "請使用迴圈走訪依序印出「第 X 天氣溫為 Y 度」（天數由 1 起算）！")
+
+    def _check_8_5_3_challenge(g):
+        weights_val = g.get("weights")
+        if not (isinstance(weights_val, list) and len(weights_val) > 0):
+            return (False, "請設定非空串列 weights，找出 > 50 的箱號（由 1 起算）與超重公斤數（weight-50）並印出！")
+        entry = _last_cell(lambda e: "weights" in e["assigned"] or bool(_for_iterates_var(e["tree"], "weights")))
+        if entry is None:
+            return (False, "請走訪找出 > 50 的箱號（索引+1）與超重數（weight-50）並印出！")
+        tree = entry["tree"]
+        loops = _for_iterates_var(tree, "weights")
+        has_one_based = _has_plus_one(tree) or any(_is_enumerate_of(lp.iter, "weights", require_start_1=True) for lp in loops)
+        has_print = any(_print_calls(lp) for lp in loops)
+        if loops and _has_strict_gt_num(tree, 50) and _has_minus_num(tree, 50) and has_one_based and has_print:
+            return (True, "超重貨物判定與箱號 (由 1 起算) 輸出正確！")
+        return (False, "請走訪找出 > 50 的箱號（索引+1）與超重數（weight-50）並印出！")
+
+    def _check_8_5_4_fill(g):
+        if not (isinstance(g.get("blacklist"), list) and isinstance(g.get("filename"), str)):
+            return (False, "請在 8-5-4 填空題填入成員運算子 in！")
+        entry = _last_cell(
+            lambda e: "blacklist" in e["assigned"]
+            or "filename" in e["assigned"]
+            or _has_membership(e["tree"], "blacklist", "filename", allow_not_in=False)
+        )
+        if entry is not None and _has_membership(entry["tree"], "blacklist", "filename", allow_not_in=False):
+            return (True, "使用 in 運算子進行黑名單檔案查詢正確！")
+        return (False, "請在 8-5-4 填空題填入成員運算子 in！")
+
+    def _check_8_5_4_practice(g):
+        if not (isinstance(g.get("rgst_usrs"), list) and isinstance(g.get("new_user"), str)):
+            return (False, "請判斷 new_user 是否在 rgst_usrs 中，輸出已被使用或可用！")
+        entry = _last_cell(
+            lambda e: "rgst_usrs" in e["assigned"]
+            or "new_user" in e["assigned"]
+            or _has_membership(e["tree"], "rgst_usrs", "new_user", allow_not_in=True)
+        )
+        if entry is None:
+            return (False, "請判斷 new_user 是否在 rgst_usrs 中，輸出已被使用或可用！")
+        prints = _print_calls(entry["tree"])
+        has_used = any(_expr_contains_str(p, "帳號已被使用") for p in prints)
+        has_ok = any(_expr_contains_str(p, "帳號可用") for p in prints)
+        if _has_membership(entry["tree"], "rgst_usrs", "new_user", allow_not_in=True) and has_used and has_ok:
+            return (True, "帳號重複存在性查詢分支輸出正確！")
+        return (False, "請判斷 new_user 是否在 rgst_usrs 中，同時寫出「帳號已被使用」與「帳號可用」分支！")
+
+    def _check_8_5_4_challenge(g):
+        if not isinstance(g.get("cart"), list):
+            return (False, "請檢查商品是否已在 cart 購物車中，若在提示重複，不在則 cart.append() 加入！")
+        entry = _last_cell(
+            lambda e: "cart" in e["assigned"]
+            or _has_membership(e["tree"], "cart", allow_not_in=True)
+        )
+        if entry is None:
+            return (False, "請檢查商品是否已在購物車中，若在提示重複，不在則 append 加入！")
+        has_append = any(
+            isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and n.func.attr == "append"
+            and _is_name(n.func.value, "cart")
+            for n in ast.walk(entry["tree"])
+        )
+        if _has_membership(entry["tree"], "cart", allow_not_in=True) and has_append:
+            return (True, "購物車防重複檢驗與 append 加入邏輯正確！")
+        return (False, "請檢查商品是否已在購物車中，若在提示重複，不在則 append 加入！")
+
+    def _check_8_5_5_fill(g):
+        if not (isinstance(g.get("q085"), list) and "tg085" in g):
+            return (False, "請在 8-5-5 填空題空格填入 in 與方法名稱 index！")
+        entry = _last_cell(
+            lambda e: "q085" in e["assigned"]
+            or "tg085" in e["assigned"]
+            or _has_membership(e["tree"], "q085", "tg085", allow_not_in=True)
+        )
+        if entry is not None and _has_membership(entry["tree"], "q085", "tg085", allow_not_in=True) and _has_index_call(entry["tree"], "q085", "tg085"):
+            return (True, "先 in 把關後呼叫 q085.index(tg085) 安全查詢成功！")
+        return (False, "請在 8-5-5 填空題空格填入 in 與方法名稱 index！")
+
+    def _check_8_5_5_practice(g):
+        if not (isinstance(g.get("ns2"), list) and "tg4" in g):
+            return (False, "請以安全查詢樣板查詢 tg4 在 ns2 中的索引，輸出目標位於索引或查無此數值！")
+        entry = _last_cell(
+            lambda e: "ns2" in e["assigned"]
+            or "tg4" in e["assigned"]
+            or _has_membership(e["tree"], "ns2", "tg4", allow_not_in=True)
+        )
+        if entry is None:
+            return (False, "請以安全查詢樣板查詢 tg4 在 ns2 中的索引，輸出目標位於索引或查無此數值！")
+        prints = _print_calls(entry["tree"])
+        has_found = any(_expr_contains_str(p, "目標位於索引") for p in prints)
+        has_missing = any(_expr_contains_str(p, "查無此數值") for p in prints)
+        if (
+            _has_membership(entry["tree"], "ns2", "tg4", allow_not_in=True)
+            and _has_index_call(entry["tree"], "ns2", "tg4")
+            and has_found
+            and has_missing
+        ):
+            return (True, "安全定位索引與查無數值分支輸出正確！")
+        return (False, "請以安全查詢樣板查詢 tg4 在 ns2 中的索引，輸出「目標位於索引」或「查無此數值」！")
+
+    def _check_8_5_5_challenge(g):
+        runners_val = g.get("runners")
+        if not (isinstance(runners_val, list) and len(runners_val) > 0):
+            return (False, "請設定非空串列 runners，安全查詢選手名次（index + 1）否則輸出查無紀錄！")
+        entry = _last_cell(
+            lambda e: "runners" in e["assigned"]
+            or _has_membership(e["tree"], "runners", allow_not_in=True)
+        )
+        if entry is None:
+            return (False, "請安全查詢選手是否在 runners 名單中，在則輸出名次（index+1）否則輸出查無紀錄！")
+        tree = entry["tree"]
+        if (
+            _has_membership(tree, "runners", allow_not_in=True)
+            and _has_index_call(tree, "runners")
+            and _has_plus_one(tree)
+            and bool(_print_calls(tree))
+        ):
+            return (True, "選手名次安全定位與查無紀錄邏輯正確！")
+        return (False, "請安全查詢選手是否在 runners 名單中，在則輸出名次（index+1）否則輸出查無紀錄！")
 
     test_cases = [
         # ----------------------------------------------------------------------
         # 8-5-1 直接元素走訪：for item in my_list: (共 20 分)
         # ----------------------------------------------------------------------
-        ("8-5-1", "填空題", "直接元素走訪統計及格人數 (for num in ns)", 6, (),
-         lambda g: (
-             (True, "直接元素走訪 for num in ns 正確！")
-             if ("for num in ns:" in history_str or "fornuminnumbers:" in history_clean) and
-                ("pss_cnt085 += 1" in history_str or "pss_cnt085+=1" in history_clean)
-             else (False, "請在 8-5-1 填空題填入 in 與累加數值 1！")
-         )),
-
-        ("8-5-1", "練習題", "問候語依序走訪輸出 (Hello, <名字>!)", 9, (),
-         lambda g: (
-             (True, "姓名串列走訪與問候語格式印出正確！")
-             if ("Hello," in history_str and "for" in history_str and "names" in history_str) or
-                ("Hello, Alice!" in history_str and "Hello, Bob!" in history_str)
-             else (False, "請走訪 names 串列，為每個人印出 Hello, <名字>!！")
-         )),
-
-        ("8-5-1", "挑戰題", "一週步數資料走訪統計達標天數 (>= 10000 步)", 5, (),
-         lambda g: (
-             (True, "步數串列走訪與 >= 10000 條件達標天數統計正確！")
-             if (">= 10000" in history_str or ">=10000" in history_clean) and "for" in history_str
-             else (False, "請走訪 daily_steps 串列，統計 >= 10000 步的達標天數並印出！")
-         )),
+        ("8-5-1", "填空題", "直接元素走訪統計及格人數 (for num in ns)", 6, ("pss_cnt085", "ns"), _check_8_5_1_fill),
+        ("8-5-1", "練習題", "問候語依序走訪輸出 (Hello, <名字>!)", 9, ("names",), _check_8_5_1_practice),
+        ("8-5-1", "挑戰題", "一週步數資料走訪統計達標天數 (>= 10000 步)", 5, ("daily_steps",), _check_8_5_1_challenge),
 
         # ----------------------------------------------------------------------
         # 8-5-2 索引走訪與元素更新：for i in range(len(my_list)): (共 20 分)
         # ----------------------------------------------------------------------
-        ("8-5-2", "填空題", "索引走訪負數轉正數 (range(len(nums)) 與 -nums[i])", 6, (),
-         lambda g: (
-             (True, "range(len(nums)) 索引走訪與就地更新正確！")
-             if ("range(len(nums))" in history_clean and ("-nums[i]" in history_clean))
-             else (False, "請在 8-5-2 填空題空格填入 len 與索引 i！")
-         )),
-
-        ("8-5-2", "練習題", "整數串列平方就地更新 (values[i] = values[i] ** 2)", 9, (),
-         lambda g: (
-             (True, "平方就地替換與完整串列輸出正確！")
-             if ("range(len(values))" in history_clean and ("** 2" in history_str or "**2" in history_clean)) or
-                ("[1, 4, 9, 16, 25]" in history_str or "[100, 9, 0]" in history_str)
-             else (False, "請使用 range(len(values)) 將每個數就地替換為平方並印出！")
-         )),
-
-        ("8-5-2", "挑戰題", "週年慶折扣活動 (滿千九折 price * 9 // 10 就地更新)", 5, (),
-         lambda g: (
-             (True, "滿千折扣判斷與索引就地更新正確！")
-             if (">= 1000" in history_str or ">=1000" in history_clean) and
-                ("* 9 // 10" in history_str or "*9//10" in history_clean)
-             else (False, "請使用索引走訪法，將 >= 1000 的價格替換為 9 折並輸出！")
-         )),
+        ("8-5-2", "填空題", "索引走訪負數轉正數 (range(len(ns085)) 與 -ns085[i])", 6, ("ns085",), _check_8_5_2_fill),
+        ("8-5-2", "練習題", "整數串列平方就地更新 (values[i] = values[i] ** 2)", 9, ("values",), _check_8_5_2_practice),
+        ("8-5-2", "挑戰題", "週年慶折扣活動 (滿千九折 price * 9 // 10 就地更新)", 5, ("prices",), _check_8_5_2_challenge),
 
         # ----------------------------------------------------------------------
         # 8-5-3 雙軌資訊走訪：同時掌握索引與數值 (共 20 分)
         # ----------------------------------------------------------------------
-        ("8-5-3", "填空題", "偶數索引位置與數值雙重判定 (% 2 == 0)", 6, (),
-         lambda g: (
-             (True, "偶數判定與雙軌位置顯示完全正確！")
-             if ("% 2 == 0" in history_str or "%2==0" in history_clean) and
-                ("{i}" in history_str or "{num_lst[i]}" in history_str or "{data[i]}" in history_str or "索引位置" in history_str)
-             else (False, "請在 8-5-3 填空題空格填入 0 與索引變數 i！")
-         )),
-
-        ("8-5-3", "練習題", "一週氣溫天數格式輸出 (第 i+1 天氣溫為 Y 度)", 9, (),
-         lambda g: (
-             (True, "天數 (i+1) 與氣溫 temps[i] 雙軌格式印出正確！")
-             if ("第" in history_str and "天氣溫為" in history_str and "度" in history_str and
-                 ("i + 1" in history_str or "i+1" in history_clean or "range(" in history_str)) or
-                ("第 1 天氣溫為 26 度" in history_str)
-             else (False, "請使用迴圈走訪依序印出「第 X 天氣溫為 Y 度」（天數由 1 起算）！")
-         )),
-
-        ("8-5-3", "挑戰題", "超重貨物箱號與超重公斤數查詢 (箱號 i+1, weight-50)", 5, (),
-         lambda g: (
-             (True, "超重貨物判定與箱號 (i+1) 輸出正確！")
-             if ("> 50" in history_str or ">50" in history_clean) and
-                ("- 50" in history_str or "-50" in history_clean or "i + 1" in history_str or "i+1" in history_clean)
-             else (False, "請走訪找出 > 50 的箱號（索引+1）與超重數（weight-50）並印出！")
-         )),
+        ("8-5-3", "填空題", "偶數索引位置與數值雙重判定 (% 2 == 0)", 6, ("num_lst",), _check_8_5_3_fill),
+        ("8-5-3", "練習題", "一週氣溫天數格式輸出 (第 i+1 天氣溫為 Y 度)", 9, ("temps",), _check_8_5_3_practice),
+        ("8-5-3", "挑戰題", "超重貨物箱號與超重公斤數查詢 (箱號 i+1, weight-50)", 5, ("weights",), _check_8_5_3_challenge),
 
         # ----------------------------------------------------------------------
         # 8-5-4 成員查詢與存在性判斷：in 與 not in (共 20 分)
         # ----------------------------------------------------------------------
-        ("8-5-4", "填空題", "成員運算子 in 黑名單判定", 6, (),
-         lambda g: (
-             (True, "使用 in 運算子進行黑名單檔案查詢正確！")
-             if ("filename in blacklist" in history_str or "filename in blacklist" in history_clean or
-                 "if filename in blacklist:" in history_str)
-             else (False, "請在 8-5-4 填空題填入成員運算子 in！")
-         )),
-
-        ("8-5-4", "練習題", "帳號註冊重複查詢 (if new_user in rgst_usrs)", 9, (),
-         lambda g: (
-             (True, "帳號重複存在性查詢分支輸出正確！")
-             if ("in rgst_usrs" in history_str and ("帳號已被使用" in history_str or "帳號可用" in history_str)) or
-                ("帳號已被使用" in history_str and "帳號可用" in history_str)
-             else (False, "請判斷 new_user 是否在 rgst_usrs 中，輸出已被使用或可用！")
-         )),
-
-        ("8-5-4", "挑戰題", "購物車防重複加入商品 (in 檢查與 append)", 5, (),
-         lambda g: (
-             (True, "購物車防重複檢驗與 append 加入邏輯正確！")
-             if ("in cart" in history_str and (".append(" in history_str or "重複" in history_str))
-             else (False, "請檢查商品是否已在購物車中，若在提示重複，不在則 append 加入！")
-         )),
+        ("8-5-4", "填空題", "成員運算子 in 黑名單判定", 6, ("blacklist", "filename"), _check_8_5_4_fill),
+        ("8-5-4", "練習題", "帳號註冊重複查詢 (if new_user in rgst_usrs)", 9, ("rgst_usrs", "new_user"), _check_8_5_4_practice),
+        ("8-5-4", "挑戰題", "購物車防重複加入商品 (in 檢查與 append)", 5, ("cart",), _check_8_5_4_challenge),
 
         # ----------------------------------------------------------------------
         # 8-5-5 定位元素索引：index() 方法與安全查詢模式 (共 20 分)
         # ----------------------------------------------------------------------
-        ("8-5-5", "填空題", "安全查詢樣式 in 檢查搭配 index() (target in q085)", 6, (),
-         lambda g: (
-             (True, "先 in 把關後呼叫 .index() 安全查詢成功！")
-             if ("target in q085" in history_str or "targetinqueue" in history_clean) and
-                ("q085.index(target)" in history_clean)
-             else (False, "請在 8-5-5 填空題空格填入 in 與方法名稱 index！")
-         )),
-
-        ("8-5-5", "練習題", "安全查詢樣板 (目標位於索引 X / 查無此數值)", 9, (),
-         lambda g: (
-             (True, "安全定位索引與查無數值分支輸出正確！")
-             if (".index(" in history_str and ("目標位於索引" in history_str or "查無此數值" in history_str)) or
-                ("目標位於索引 2" in history_str or "查無此數值" in history_str)
-             else (False, "請以安全查詢樣板查詢 target 索引，輸出目標位置或查無此數值！")
-         )),
-
-        ("8-5-5", "挑戰題", "賽跑名次查詢 (美美 名次為 index + 1)", 5, (),
-         lambda g: (
-             (True, "選手名次安全定位與查無紀錄邏輯正確！")
-             if ("runners.index(" in history_clean or ".index(" in history_str) and
-                ("名" in history_str or "完賽紀錄" in history_str or "+ 1" in history_str)
-             else (False, "請安全查詢選手是否在名單中，在則輸出名次（index+1）否則輸出查無紀錄！")
-         ))
+        ("8-5-5", "填空題", "安全查詢樣式 in 檢查搭配 index() (tg085 in q085)", 6, ("q085", "tg085"), _check_8_5_5_fill),
+        ("8-5-5", "練習題", "安全查詢樣板 (目標位於索引 X / 查無此數值)", 9, ("ns2", "tg4"), _check_8_5_5_practice),
+        ("8-5-5", "挑戰題", "賽跑名次查詢 (美美 名次為 index + 1)", 5, ("runners",), _check_8_5_5_challenge),
     ]
 
     pass_count = 0

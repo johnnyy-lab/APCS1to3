@@ -136,145 +136,604 @@ def auto_grade_unit_8_6(env=None):
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
 
+    import ast
+
+    def _collect_target_names(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_target_names(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_target_names(target.value))
+        return names
+
+    def _top_assigned_names(tree):
+        names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    names.update(_collect_target_names(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                names.update(_collect_target_names(stmt.target))
+            elif isinstance(stmt, ast.For):
+                names.update(_collect_target_names(stmt.target))
+        return names
+
+    def _all_assigned_names(tree):
+        names = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                for t in node.targets:
+                    names.update(_collect_target_names(t))
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+                names.update(_collect_target_names(node.target))
+            elif isinstance(node, ast.For):
+                names.update(_collect_target_names(node.target))
+        return names
+
+    def _is_name(node, name):
+        return isinstance(node, ast.Name) and node.id == name
+
+    def _is_const_num(node, value):
+        return (
+            isinstance(node, ast.Constant)
+            and type(node.value) in (int, float)
+            and node.value == value
+        )
+
+    def _is_const_str(node, value=None):
+        if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+            return False
+        return True if value is None else node.value == value
+
+    def _is_num(val):
+        return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+    def _safe_sum(seq):
+        total = 0
+        for v in seq:
+            total += v
+        return total
+
+    def _is_subscript_of(node, var_name):
+        return isinstance(node, ast.Subscript) and _is_name(node.value, var_name)
+
+    def _is_full_slice_of(node, var_name):
+        return (
+            _is_subscript_of(node, var_name)
+            and isinstance(node.slice, ast.Slice)
+            and node.slice.lower is None
+            and node.slice.upper is None
+            and node.slice.step is None
+        )
+
+    def _is_copy_call_of(node, var_name):
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "copy"
+            and _is_name(node.func.value, var_name)
+            and not node.args
+            and not node.keywords
+        )
+
+    def _is_list_call_of(node, var_name):
+        return (
+            isinstance(node, ast.Call)
+            and _is_name(node.func, "list")
+            and len(node.args) == 1
+            and _is_name(node.args[0], var_name)
+            and not node.keywords
+        )
+
+    def _has_independent_copy_of(tree, var_name):
+        return any(
+            _is_copy_call_of(n, var_name)
+            or _is_full_slice_of(n, var_name)
+            or _is_list_call_of(n, var_name)
+            for n in ast.walk(tree)
+        )
+
+    def _is_method_call(node, obj_name, method_name):
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == method_name
+            and _is_name(node.func.value, obj_name)
+        )
+
+    def _has_simple_assign(tree, target_name, source_name):
+        return any(
+            isinstance(n, ast.Assign)
+            and any(_is_name(t, target_name) for t in n.targets)
+            and _is_name(n.value, source_name)
+            for n in ast.walk(tree)
+        )
+
+    def _has_compare_pair(tree, a, b, op_type):
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Compare):
+                operands = [node.left] + node.comparators
+                for idx, op in enumerate(node.ops):
+                    if isinstance(op, op_type):
+                        l_node, r_node = operands[idx], operands[idx + 1]
+                        if (_is_name(l_node, a) and _is_name(r_node, b)) or (
+                            _is_name(l_node, b) and _is_name(r_node, a)
+                        ):
+                            return True
+        return False
+
+    def _print_calls(tree):
+        return [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and _is_name(node.func, "print")
+        ]
+
+    def _print_mentions_name(tree, name):
+        for p in _print_calls(tree):
+            if any(isinstance(sub, ast.Name) and sub.id == name for sub in ast.walk(p)):
+                return True
+        return False
+
+    def _expr_contains_str(node, text):
+        return any(
+            isinstance(sub, ast.Constant) and isinstance(sub.value, str) and text in sub.value
+            for sub in ast.walk(node)
+        )
+
+    def _is_zero_index(sl):
+        return _is_const_num(sl, 0)
+
+    def _is_last_index(sl, list_len):
+        if isinstance(sl, ast.UnaryOp) and isinstance(sl.op, ast.USub) and _is_const_num(sl.operand, 1):
+            return True
+        if isinstance(sl, ast.BinOp) and isinstance(sl.op, ast.Sub) and _is_const_num(sl.right, 1):
+            if isinstance(sl.left, ast.Call) and _is_name(sl.left.func, "len"):
+                return True
+        if _is_const_num(sl, list_len - 1) and list_len - 1 > 0:
+            return True
+        return False
+
+    def _has_discount_80(tree):
+        for sub in ast.walk(tree):
+            if isinstance(sub, ast.AugAssign) and isinstance(sub.op, ast.Mult) and _is_const_num(sub.value, 0.8):
+                return True
+            if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Mult):
+                if _is_const_num(sub.left, 0.8) or _is_const_num(sub.right, 0.8):
+                    return True
+                for side in (sub.left, sub.right):
+                    if isinstance(side, ast.BinOp) and isinstance(side.op, ast.Div):
+                        if (_is_const_num(side.left, 8) and _is_const_num(side.right, 10)) or (
+                            _is_const_num(side.left, 80) and _is_const_num(side.right, 100)
+                        ):
+                            return True
+            if isinstance(sub, ast.BinOp) and isinstance(sub.op, (ast.FloorDiv, ast.Div)):
+                if isinstance(sub.left, ast.BinOp) and isinstance(sub.left.op, ast.Mult):
+                    if _is_const_num(sub.right, 10) and (
+                        _is_const_num(sub.left.left, 8) or _is_const_num(sub.left.right, 8)
+                    ):
+                        return True
+                    if _is_const_num(sub.right, 100) and (
+                        _is_const_num(sub.left.left, 80) or _is_const_num(sub.left.right, 80)
+                    ):
+                        return True
+        return False
+
+    def _has_gt_200(tree):
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Compare):
+                operands = [node.left] + node.comparators
+                for idx, op in enumerate(node.ops):
+                    l_node, r_node = operands[idx], operands[idx + 1]
+                    if isinstance(op, ast.Gt) and _is_const_num(r_node, 200):
+                        return True
+                    if isinstance(op, ast.Lt) and _is_const_num(l_node, 200):
+                        return True
+        return False
+
+    def _has_sub_add_const(node, var_name, val, is_add):
+        op_cls = ast.Add if is_add else ast.Sub
+        if (
+            isinstance(node, ast.AugAssign)
+            and _is_subscript_of(node.target, var_name)
+            and isinstance(node.op, op_cls)
+            and _is_const_num(node.value, val)
+        ):
+            return True
+        if isinstance(node, ast.Assign) and any(_is_subscript_of(t, var_name) for t in node.targets):
+            rhs = node.value
+            if isinstance(rhs, ast.BinOp) and isinstance(rhs.op, op_cls):
+                if _is_subscript_of(rhs.left, var_name) and _is_const_num(rhs.right, val):
+                    return True
+                if is_add and _is_const_num(rhs.left, val) and _is_subscript_of(rhs.right, var_name):
+                    return True
+        return False
+
+    def _has_call_name(tree, func_name):
+        return any(
+            isinstance(n, ast.Call) and _is_name(n.func, func_name)
+            for n in ast.walk(tree)
+        )
+
     input_history = env.get("_ih", env.get("In", []))
-    history_str = "\n".join(input_history) if isinstance(input_history, list) else ""
-    history_clean = history_str.replace(" ", "")
+    has_ih = isinstance(input_history, list) and len(input_history) > 0
+    valid_cells = []
+    if has_ih:
+        for raw_cell in input_history:
+            if not isinstance(raw_cell, str) or not raw_cell.strip():
+                continue
+            try:
+                tree = ast.parse(raw_cell)
+            except SyntaxError:
+                continue
+            if not tree.body:
+                continue
+            if any(isinstance(n, ast.Name) and n.id == "___" for n in ast.walk(tree)):
+                continue
+            top_assigned = _top_assigned_names(tree)
+            if any(nm.startswith("demo_") for nm in top_assigned):
+                continue
+            unparsed = ast.unparse(tree)
+            all_names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+            valid_cells.append({
+                "tree": tree,
+                "code": unparsed,
+                "compact": unparsed.replace(" ", ""),
+                "top_assigned": top_assigned,
+                "assigned": _all_assigned_names(tree),
+                "names": all_names,
+            })
+
+    def _last_cell(predicate):
+        for entry in reversed(valid_cells):
+            if predicate(entry):
+                return entry
+        return None
+
+    def _check_8_6_1_fill(g):
+        crt = g.get("crt")
+        shrd = g.get("shrd_crt")
+        if not (isinstance(crt, list) and shrd is crt and crt == ["筆電", "鍵盤", "滑鼠"]):
+            return (False, "請在 8-6-1 填空題將 crt 賦值給 shrd_crt，並執行加入 \"滑鼠\"！")
+        if not has_ih:
+            return (True, "shrd_crt = crt 參照賦值與連動結果正確！")
+        entry = _last_cell(lambda e: "shrd_crt" in e["assigned"] or "crt" in e["assigned"])
+        if entry is None:
+            return (False, "請在 8-6-1 填空題完成並執行 shrd_crt = crt！")
+        tree = entry["tree"]
+        has_alias = _has_simple_assign(tree, "shrd_crt", "crt")
+        has_append = any(_is_method_call(n, "shrd_crt", "append") for n in ast.walk(tree))
+        if has_alias and has_append:
+            return (True, "shrd_crt = crt 參照賦值與 append 連動正確！")
+        return (False, "請在 8-6-1 填空題空格將 crt 賦值給 shrd_crt！")
+
+    def _check_8_6_1_practice(g):
+        orig = g.get("orig_list")
+        alias = g.get("alias_list")
+        if not (isinstance(orig, list) and len(orig) >= 2 and alias is orig and orig[0] == 100 and orig[-1] == 99):
+            return (False, "請設定 alias_list = orig_list，將 alias_list 首尾改為 100 與 99 並印出 orig_list！")
+        entry = _last_cell(lambda e: "alias_list" in e["assigned"] or "orig_list" in e["assigned"])
+        if entry is None:
+            return (False, "請設定 alias_list = orig_list，修改 alias_list 的首尾元素並印出 orig_list！")
+        tree = entry["tree"]
+        has_alias = _has_simple_assign(tree, "alias_list", "orig_list")
+        has_head = False
+        has_tail = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                for t in node.targets:
+                    if _is_subscript_of(t, "alias_list"):
+                        if _is_zero_index(t.slice):
+                            has_head = True
+                        if _is_last_index(t.slice, len(orig)):
+                            has_tail = True
+        if has_alias and has_head and has_tail and _print_mentions_name(tree, "orig_list"):
+            return (True, "alias_list = orig_list 別名共用污染首尾修改驗證正確！")
+        return (False, "請設定 alias_list = orig_list，修改 alias_list 的首尾元素並印出受到連動影響的 orig_list！")
+
+    def _check_8_6_1_challenge(g):
+        ps = g.get("player_stats")
+        bk = g.get("backup")
+        if not (isinstance(ps, list) and len(ps) > 0 and bk is ps):
+            return (False, "請模擬 backup = player_stats，扣除生命值後輸出被污染的 backup！")
+        entry = _last_cell(lambda e: "player_stats" in e["assigned"] or "backup" in e["assigned"])
+        if entry is None:
+            return (False, "請模擬 backup = player_stats，對 player_stats[0] 扣 40 後輸出 backup！")
+        tree = entry["tree"]
+        has_alias = _has_simple_assign(tree, "backup", "player_stats")
+        has_deduct = any(
+            _has_sub_add_const(n, "player_stats", 40, is_add=False)
+            and (
+                (_is_subscript_of(n.target, "player_stats") and _is_zero_index(n.target.slice))
+                if isinstance(n, ast.AugAssign)
+                else any(_is_subscript_of(t, "player_stats") and _is_zero_index(t.slice) for t in n.targets)
+            )
+            for n in ast.walk(tree)
+        )
+        if has_alias and has_deduct and _print_mentions_name(tree, "backup"):
+            return (True, "遊戲存檔共用參照污染情境模擬正確！")
+        return (False, "請模擬 backup = player_stats，對 player_stats[0] 扣 40 後輸出被污染的 backup！")
+
+    def _check_8_6_2_fill(g):
+        l1, l2, l3 = g.get("list1"), g.get("list2"), g.get("list3")
+        if not (isinstance(l1, list) and isinstance(l2, list) and l1 == [10, 20] and l2 == [10, 20] and l1 is not l2 and l3 is l1):
+            return (False, "請在 8-6-2 填空題依序填入 ==、is 與 is，並執行儲存格！")
+        if not has_ih:
+            return (True, "== 內容比對與 is 物件身分同一性填空結果正確！")
+        entry = _last_cell(lambda e: "list1" in e["assigned"] or "list2" in e["assigned"] or "list3" in e["assigned"])
+        if entry is None:
+            return (False, "請在 8-6-2 填空題完成並執行三個空格（==、is、is）！")
+        tree = entry["tree"]
+        if (
+            _has_compare_pair(tree, "list1", "list2", ast.Eq)
+            and _has_compare_pair(tree, "list1", "list2", ast.Is)
+            and _has_compare_pair(tree, "list1", "list3", ast.Is)
+        ):
+            return (True, "== 內容比對與兩組 is 物件身分同一性填空正確！")
+        return (False, "請在 8-6-2 填空題依序填入 ==、is 與第三格 is！")
+
+    def _check_8_6_2_practice(g):
+        p, q, r = g.get("p"), g.get("q"), g.get("r086")
+        if not (isinstance(p, list) and q is p and r == p and r is not p):
+            return (False, "請建立 p、q = p、r086 = [同內容新串列]，並印出 p is q 與 p is r086！")
+        entry = _last_cell(lambda e: "p" in e["assigned"] or "q" in e["assigned"] or "r086" in e["assigned"])
+        if entry is None:
+            return (False, "請分別印出 p is q 與 p is r086 的布林值結果！")
+        tree = entry["tree"]
+        if (
+            _has_compare_pair(tree, "p", "q", ast.Is)
+            and _has_compare_pair(tree, "p", "r086", ast.Is)
+            and bool(_print_calls(tree))
+        ):
+            return (True, "p is q (True) 與 p is r086 (False) 印出正確！")
+        return (False, "請分別印出 p is q 與 p is r086 的布林值結果！")
+
+    def _check_8_6_2_challenge(g):
+        items, alias, clone = g.get("items"), g.get("alias"), g.get("clone")
+        if not (isinstance(items, list) and alias is items and clone == items and clone is not items):
+            return (False, "請宣告 items、alias（同一物件）與 clone（內容相同但獨立副本），並印出檢驗結果！")
+        entry = _last_cell(lambda e: "items" in e["assigned"] or "alias" in e["assigned"] or "clone" in e["assigned"])
+        if entry is None:
+            return (False, "請宣告 items、alias 與 clone，驗證同一性與相等性並印出！")
+        tree = entry["tree"]
+        if {"items", "alias", "clone"}.issubset(entry["assigned"]) and bool(_print_calls(tree)):
+            return (True, "alias (同一物件) 與 clone (內容相同身分相異) 檢驗成功！")
+        return (False, "請在同一個作答格宣告 items、alias 與 clone 並印出檢驗結果！")
+
+    def _check_8_6_3_fill(g):
+        sc, oc = g.get("safe_cart"), g.get("orgn_crt")
+        if not (sc == ["牛奶", "麵包", "蘋果"] and oc == ["牛奶", "麵包", "糖果", "蘋果"] and sc is not oc):
+            return (False, "請在 8-6-3 填空題空格填入方法名稱 copy！")
+        if not has_ih:
+            return (True, "使用 .copy() 建立獨立副本結果正確！")
+        entry = _last_cell(lambda e: "safe_cart" in e["assigned"] or "orgn_crt" in e["assigned"])
+        if entry is None:
+            return (False, "請在 8-6-3 填空題完成並執行 orgn_crt.copy()！")
+        if any(_is_copy_call_of(n, "orgn_crt") for n in ast.walk(entry["tree"])):
+            return (True, "使用 orgn_crt.copy() 建立獨立副本成功！")
+        return (False, "請在 8-6-3 填空題空格填入方法名稱 copy！")
+
+    def _check_8_6_3_practice(g):
+        sc, cv = g.get("sc086"), g.get("crvd_sc")
+        if not (
+            isinstance(sc, list)
+            and len(sc) > 0
+            and isinstance(cv, list)
+            and cv is not sc
+            and all(_is_num(v) for v in sc)
+            and cv == [v + 10 for v in sc]
+        ):
+            return (False, "請使用 sc086.copy() 建立 crvd_sc，為每項加 10 分並依序印出兩份成績！")
+        entry = _last_cell(lambda e: "sc086" in e["assigned"] or "crvd_sc" in e["assigned"])
+        if entry is None:
+            return (False, "請使用 sc086.copy() 建立副本並為副本加 10 分，依序印出兩份成績！")
+        tree = entry["tree"]
+        has_copy = any(_is_copy_call_of(n, "sc086") for n in ast.walk(tree))
+        has_add10 = any(_has_sub_add_const(n, "crvd_sc", 10, is_add=True) for n in ast.walk(tree))
+        if has_copy and has_add10 and bool(_print_calls(tree)):
+            return (True, "copy() 調分副本與原成績單雙軌輸出正確！")
+        return (False, "請使用 sc086.copy() 建立副本並為 crvd_sc 加 10 分後印出！")
+
+    def _check_8_6_3_challenge(g):
+        orig, promo = g.get("original_prices"), g.get("promo_prices")
+        if not (
+            isinstance(orig, list)
+            and len(orig) > 0
+            and isinstance(promo, list)
+            and len(promo) == len(orig)
+            and promo is not orig
+            and all(_is_num(p) and _is_num(q) for p, q in zip(orig, promo))
+        ):
+            return (False, "請建立獨立副本 promo_prices 並將 > 200 商品打八折輸出！")
+        for p, q in zip(orig, promo):
+            if p > 200:
+                if q not in (p * 8 // 10, int(p * 0.8), p * 0.8, p * 80 // 100):
+                    return (False, "請將 > 200 的商品打八折（例如 price * 8 // 10），<= 200 維持原價！")
+            else:
+                if q != p:
+                    return (False, "<= 200 的商品請維持原價，> 200 的商品才打八折！")
+        entry = _last_cell(lambda e: "original_prices" in e["assigned"] or "promo_prices" in e["assigned"])
+        if entry is None:
+            return (False, "請建立獨立副本 promo_prices 並將 > 200 商品打八折輸出！")
+        tree = entry["tree"]
+        has_copy = _has_independent_copy_of(tree, "original_prices")
+        has_branch = any(isinstance(n, (ast.If, ast.IfExp)) for n in ast.walk(tree))
+        if has_copy and has_branch and _has_gt_200(tree) and _has_discount_80(tree) and bool(_print_calls(tree)):
+            return (True, "獨立調價副本建構與條件八折計算正確！")
+        return (False, "請建立獨立副本 promo_prices 並以條件判斷將 > 200 商品打八折後輸出！")
+
+    def _check_8_6_4_fill(g):
+        nw, w = g.get("new_words"), g.get("words")
+        if not (w == ["python", "rocks"] and nw == ["PYTHON", "rocks"] and nw is not w):
+            return (False, "請在 8-6-4 填空題中括號內填入冒號 : 完成全範圍切片複製！")
+        if not has_ih:
+            return (True, "全範圍切片 words[:] 複製結果正確！")
+        entry = _last_cell(lambda e: "new_words" in e["assigned"] or "words" in e["assigned"])
+        if entry is None:
+            return (False, "請在 8-6-4 填空題完成並執行 words[:]！")
+        if any(_is_full_slice_of(n, "words") for n in ast.walk(entry["tree"])):
+            return (True, "全範圍切片 words[:] 複製完全正確！")
+        return (False, "請在 8-6-4 填空題中括號內填入冒號 : 完成全範圍切片複製！")
+
+    def _check_8_6_4_practice(g):
+        ns, fltr = g.get("ns086"), g.get("fltr_ns")
+        if not (isinstance(ns, list) and len(ns) > 0 and isinstance(fltr, list) and fltr is not ns and fltr == ns[:-1]):
+            return (False, "請使用 ns086[:] 複製 fltr_ns，使用 fltr_ns.pop() 移除末位並印出兩者內容與長度！")
+        entry = _last_cell(lambda e: "ns086" in e["assigned"] or "fltr_ns" in e["assigned"])
+        if entry is None:
+            return (False, "請使用 ns086[:] 複製副本，從副本 pop 末位並印出兩者內容與長度！")
+        tree = entry["tree"]
+        if (
+            any(_is_full_slice_of(n, "ns086") for n in ast.walk(tree))
+            and any(_is_method_call(n, "fltr_ns", "pop") for n in ast.walk(tree))
+            and _has_call_name(tree, "len")
+            and bool(_print_calls(tree))
+        ):
+            return (True, "ns086[:] 切片副本與 pop() 長度驗證正確！")
+        return (False, "請使用 ns086[:] 複製副本，呼叫 fltr_ns.pop() 並用 len() 印出兩者長度！")
+
+    def _check_8_6_4_challenge(g):
+        src, alias, cp, sl = g.get("ref_src"), g.get("ref_alias"), g.get("ref_copy"), g.get("ref_slice")
+        if not (
+            isinstance(src, list)
+            and alias is src
+            and isinstance(cp, list)
+            and cp == src
+            and cp is not src
+            and isinstance(sl, list)
+            and sl == src
+            and sl is not src
+        ):
+            return (False, "請建立 ref_src、ref_alias = ref_src、ref_copy = ref_src.copy()、ref_slice = ref_src[:]！")
+        entry = _last_cell(
+            lambda e: bool(e["assigned"] & {"ref_src", "ref_alias", "ref_copy", "ref_slice"})
+        )
+        if entry is None:
+            return (False, "請分別輸出 ref_src is ref_alias、ref_src is ref_copy、ref_src is ref_slice！")
+        tree = entry["tree"]
+        if (
+            any(_is_copy_call_of(n, "ref_src") for n in ast.walk(tree))
+            and any(_is_full_slice_of(n, "ref_src") for n in ast.walk(tree))
+            and _has_compare_pair(tree, "ref_src", "ref_alias", ast.Is)
+            and _has_compare_pair(tree, "ref_src", "ref_copy", ast.Is)
+            and _has_compare_pair(tree, "ref_src", "ref_slice", ast.Is)
+            and bool(_print_calls(tree))
+        ):
+            return (True, "ref_alias、copy() 與 [:] 三重身分驗證完整！")
+        return (False, "請分別輸出 ref_src is ref_alias、ref_src is ref_copy、ref_src is ref_slice 的布林值結果！")
+
+    def _check_8_6_5_fill(g):
+        indp, orgn = g.get("indp_tgs"), g.get("orgn_tgs")
+        if not (orgn == ["python", "ai", "coding"] and indp == ["python", "ai", "coding", "apcs"] and indp is not orgn):
+            return (False, "請在 8-6-5 填空題空格填入型態名稱 list！")
+        if not has_ih:
+            return (True, "使用 list(orgn_tgs) 建構式拷貝結果正確！")
+        entry = _last_cell(lambda e: "indp_tgs" in e["assigned"] or "orgn_tgs" in e["assigned"])
+        if entry is None:
+            return (False, "請在 8-6-5 填空題完成並執行 list(orgn_tgs)！")
+        if any(_is_list_call_of(n, "orgn_tgs") for n in ast.walk(entry["tree"])):
+            return (True, "使用 list(orgn_tgs) 建構式拷貝成功！")
+        return (False, "請在 8-6-5 填空題空格填入型態名稱 list！")
+
+    def _check_8_6_5_practice(g):
+        stock, ts = g.get("stock"), g.get("test_stock")
+        if not (isinstance(stock, list) and len(stock) > 0 and isinstance(ts, list) and ts == [] and ts is not stock):
+            return (False, "請建立獨立副本 test_stock 並清空，保留原始 stock！")
+        entry = _last_cell(lambda e: "stock" in e["assigned"] or "test_stock" in e["assigned"])
+        if entry is None:
+            return (False, "請建立副本並清空 test_stock，輸出「原始長度」與「副本長度」！")
+        tree = entry["tree"]
+        has_copy = _has_independent_copy_of(tree, "stock")
+        has_clear = any(_is_method_call(n, "test_stock", "clear") for n in ast.walk(tree)) or any(
+            isinstance(n, ast.Assign)
+            and any(_is_full_slice_of(t, "test_stock") for t in n.targets)
+            and isinstance(n.value, ast.List)
+            and len(n.value.elts) == 0
+            for n in ast.walk(tree)
+        )
+        prints = _print_calls(tree)
+        has_orig_lbl = any(_expr_contains_str(p, "原始長度") for p in prints)
+        has_copy_lbl = any(_expr_contains_str(p, "副本長度") for p in prints)
+        if has_copy and has_clear and has_orig_lbl and has_copy_lbl:
+            return (True, "副本清空與原庫存長度保留輸出正確！")
+        return (False, "請建立副本並清空（clear() 或 [:] = []），輸出「原始長度」與「副本長度」！")
+
+    def _check_8_6_5_challenge(g):
+        base, work = g.get("base_points"), g.get("working_points")
+        if not (
+            isinstance(base, list)
+            and isinstance(work, list)
+            and work is not base
+            and all(_is_num(v) for v in base)
+            and all(_is_num(v) for v in work)
+            and _safe_sum(base) == 60
+            and _safe_sum(work) == 160
+            and 100 in work
+        ):
+            return (False, "請在安全副本 working_points 中加入 100，驗證原串列 base_points 總和仍為 60、新串列總和為 160！")
+        entry = _last_cell(lambda e: "base_points" in e["assigned"] or "working_points" in e["assigned"])
+        if entry is None:
+            return (False, "請在安全副本中加 100 分並用 sum() 驗證原串列總和保持 60！")
+        tree = entry["tree"]
+        has_copy = _has_independent_copy_of(tree, "base_points")
+        has_add_100 = False
+        for n in ast.walk(tree):
+            if _is_method_call(n, "working_points", "append") and any(_is_const_num(a, 100) for a in n.args):
+                has_add_100 = True
+            elif _is_method_call(n, "working_points", "insert") and len(n.args) >= 2 and _is_const_num(n.args[1], 100):
+                has_add_100 = True
+            elif _is_method_call(n, "working_points", "extend") and n.args and isinstance(n.args[0], (ast.List, ast.Tuple)):
+                if any(_is_const_num(elt, 100) for elt in n.args[0].elts):
+                    has_add_100 = True
+            elif (
+                isinstance(n, ast.AugAssign)
+                and _is_name(n.target, "working_points")
+                and isinstance(n.op, ast.Add)
+                and isinstance(n.value, ast.List)
+                and any(_is_const_num(elt, 100) for elt in n.value.elts)
+            ):
+                has_add_100 = True
+        if has_copy and has_add_100 and _has_call_name(tree, "sum") and bool(_print_calls(tree)):
+            return (True, "安全副本資料防護與總和比對正確！")
+        return (False, "請建立獨立副本 working_points，加入 100 分並使用 sum() 輸出比對！")
 
     test_cases = [
         # ----------------------------------------------------------------------
         # 8-6-1 變數賦值的大陷阱：b = a 只是共用同一張標籤 (共 20 分)
         # ----------------------------------------------------------------------
-        ("8-6-1", "填空題", "串列參照賦值共用 (shrd_crt = crt)", 6, (),
-         lambda g: (
-             (True, "shrd_crt = crt 參照賦值正確！")
-             if ("shrd_crt=crt" in history_clean or "shrd_crt = crt" in history_str) and
-                ("滑鼠" in history_str)
-             else (False, "請在 8-6-1 填空題空格將 crt 賦值給 shrd_crt！")
-         )),
-
-        ("8-6-1", "練習題", "別名共用污染首尾修改印出 orig_list (alias_list = orig_list 修改輸出)", 9, (),
-         lambda g: (
-             (True, "alias_list = orig_list 別名共用污染驗證輸出正確！")
-             if (("alias_list = orig_list" in history_str or "alias_list=orig_list" in history_clean) and
-                 ("[100, 2, 99]" in history_str or "[100, 6, 7, 99]" in history_str or ("alias_list[0]" in history_clean and "alias_list[-1]" in history_clean)))
-             else (False, "請設定 alias_list = orig_list，修改 alias_list 的首尾元素並印出受到連動影響的 orig_list！")
-         )),
-
-        ("8-6-1", "挑戰題", "被污染的遊戲存檔情境模擬 (backup = player_stats)", 5, (),
-         lambda g: (
-             (True, "遊戲存檔共用參照污染情境模擬正確！")
-             if ("player_stats" in history_str and "backup" in history_str and "-= 40" in history_str) or
-                ("[60, 50]" in history_str)
-             else (False, "請模擬 backup = player_stats，扣除血量後輸出被污染的 backup！")
-         )),
+        ("8-6-1", "填空題", "串列參照賦值共用 (shrd_crt = crt)", 6, ("crt", "shrd_crt"), _check_8_6_1_fill),
+        ("8-6-1", "練習題", "別名共用污染首尾修改印出 orig_list (alias_list = orig_list 修改輸出)", 9, ("orig_list", "alias_list"), _check_8_6_1_practice),
+        ("8-6-1", "挑戰題", "被污染的遊戲存檔情境模擬 (backup = player_stats)", 5, ("player_stats", "backup"), _check_8_6_1_challenge),
 
         # ----------------------------------------------------------------------
         # 8-6-2 身分證驗證：id() 函式與 is 運算子 (共 20 分)
         # ----------------------------------------------------------------------
-        ("8-6-2", "填空題", "is 運算子與 == 運算子身分對決填空", 6, (),
-         lambda g: (
-             (True, "== 內容比對與 is 物件身分同一性填空正確！")
-             if ("list1 == list2" in history_str or "list1==list2" in history_clean) and
-                ("list1 is list2" in history_str or "list1islist2" in history_clean)
-             else (False, "請在 8-6-2 填空題依序填入 == 與 is 運算子！")
-         )),
-
-        ("8-6-2", "練習題", "同一物件性判定印出 (p is q 為 True, p is r086 為 False)", 9, (),
-         lambda g: (
-             (True, "p is q (True) 與 p is r086 (False) 印出正確！")
-             if ("p is q" in history_str and "p is r086" in history_str) or
-                ("True\nFalse" in history_str)
-             else (False, "請分別印出 p is q 與 p is r086 的布林值結果！")
-         )),
-
-        ("8-6-2", "挑戰題", "別名與獨立拷貝三變數檢驗 (alias is True, clone is False)", 5, (),
-         lambda g: (
-             (True, "alias (同一物件) 與 clone (內容相同身分相異) 檢驗成功！")
-             if ("items is alias" in history_str or "items is clone" in history_str or "clone" in history_str)
-             else (False, "請宣告 alias 與 clone，驗證 items is alias 與 items == clone！")
-         )),
+        ("8-6-2", "填空題", "is 運算子與 == 運算子身分對決填空", 6, ("list1", "list2", "list3"), _check_8_6_2_fill),
+        ("8-6-2", "練習題", "同一物件性判定印出 (p is q 為 True, p is r086 為 False)", 9, ("p", "q", "r086"), _check_8_6_2_practice),
+        ("8-6-2", "挑戰題", "別名與獨立拷貝三變數檢驗 (alias is True, clone is False)", 5, ("items", "alias", "clone"), _check_8_6_2_challenge),
 
         # ----------------------------------------------------------------------
         # 8-6-3 製作真正的獨立副本：copy() 方法 (共 20 分)
         # ----------------------------------------------------------------------
-        ("8-6-3", "填空題", "呼叫 copy() 方法建立獨立副本 (safe_cart)", 6, ("safe_cart", "orgn_crt"),
-         lambda g: (
-             (True, "使用 .copy() 建立獨立副本成功！")
-             if ("orgn_crt.copy()" in history_clean) or
-                (g.get("safe_cart") == ["牛奶", "麵包", "蘋果"] and "糖果" in g.get("orgn_crt", []))
-             else (False, "請在 8-6-3 填空題空格填入方法名稱 copy！")
-         )),
-
-        ("8-6-3", "練習題", "獨立副本調分輸出 (sc086.copy() 加分獨立不連動)", 9, (),
-         lambda g: (
-             (True, "copy() 調分副本與原成績單雙軌輸出正確！")
-             if ("sc086.copy()" in history_clean and ("+= 10" in history_str or "+10" in history_clean)) or
-                ("[70, 80, 90]\n[80, 90, 100]" in history_str or "[50, 60]\n[60, 70]" in history_str)
-             else (False, "請使用 copy() 建立副本並為副本加 10 分，依序印出兩份成績！")
-         )),
-
-        ("8-6-3", "挑戰題", "商品調價模擬器 (promo_prices = original_prices.copy())", 5, (),
-         lambda g: (
-             (True, "獨立調價副本建構與八折計算正確！")
-             if ("original_prices.copy()" in history_clean and ("* 8 // 10" in history_str or "*8//10" in history_clean)) or
-                ("[100, 200, 320]" in history_str)
-             else (False, "請建立 copy() 副本 promo_prices 並將 > 200 商品打八折輸出！")
-         )),
+        ("8-6-3", "填空題", "呼叫 copy() 方法建立獨立副本 (safe_cart)", 6, ("safe_cart", "orgn_crt"), _check_8_6_3_fill),
+        ("8-6-3", "練習題", "獨立副本調分輸出 (sc086.copy() 加分獨立不連動)", 9, ("sc086", "crvd_sc"), _check_8_6_3_practice),
+        ("8-6-3", "挑戰題", "商品調價模擬器 (promo_prices = original_prices.copy())", 5, ("original_prices", "promo_prices"), _check_8_6_3_challenge),
 
         # ----------------------------------------------------------------------
         # 8-6-4 切片複製經典技法：b = a[:] (共 20 分)
         # ----------------------------------------------------------------------
-        ("8-6-4", "填空題", "全範圍切片複製語法 words[:]", 6, ("new_words", "words"),
-         lambda g: (
-             (True, "全範圍切片 words[:] 複製完全正確！")
-             if ("words[:]" in history_clean) or
-                (g.get("new_words") == ["PYTHON", "rocks"] and g.get("words") == ["python", "rocks"])
-             else (False, "請在 8-6-4 填空題中括號內填入冒號 : 完成全範圍切片複製！")
-         )),
-
-        ("8-6-4", "練習題", "切片複製獨立性與 pop 移除印出長度", 9, (),
-         lambda g: (
-             (True, "ns086[:] 切片副本與 pop() 長度驗證正確！")
-             if ("ns086[:]" in history_clean and "fltr_ns.pop()" in history_clean) or
-                ("長度: 4" in history_str and "長度: 3" in history_str)
-             else (False, "請使用 ns086[:] 複製副本，從副本 pop 末位並印出兩者內容與長度！")
-         )),
-
-        ("8-6-4", "挑戰題", "參照、copy() 與 [:] 三重同一性驗證", 5, (),
-         lambda g: (
-             (True, "ref_alias、copy() 與 [:] 三重身分驗證完整！")
-             if ("ref_src is ref_alias" in history_str and "ref_src is ref_copy" in history_str and "ref_src is ref_slice" in history_str) or
-                ("True\nFalse\nFalse" in history_str)
-             else (False, "請分別輸出 ref_src is ref_alias, ref_src is ref_copy, ref_src is ref_slice 的布林值結果！")
-         )),
+        ("8-6-4", "填空題", "全範圍切片複製語法 words[:]", 6, ("new_words", "words"), _check_8_6_4_fill),
+        ("8-6-4", "練習題", "切片複製獨立性與 pop 移除印出長度", 9, ("ns086", "fltr_ns"), _check_8_6_4_practice),
+        ("8-6-4", "挑戰題", "參照、copy() 與 [:] 三重同一性驗證", 5, ("ref_src", "ref_alias", "ref_copy", "ref_slice"), _check_8_6_4_challenge),
 
         # ----------------------------------------------------------------------
         # 8-6-5 淺拷貝（Shallow Copy）的核心本質與防禦實踐 (共 20 分)
         # ----------------------------------------------------------------------
-        ("8-6-5", "填空題", "list() 型態建構函式淺拷貝 (indp_tgs)", 6, ("indp_tgs", "orgn_tgs"),
-         lambda g: (
-             (True, "使用 list(orgn_tgs) 建構式拷貝成功！")
-             if ("list(orgn_tgs)" in history_clean) or
-                ("apcs" in g.get("indp_tgs", []) and "apcs" not in g.get("orgn_tgs", []))
-             else (False, "請在 8-6-5 填空題空格填入型態名稱 list！")
-         )),
-
-        ("8-6-5", "練習題", "副本清空測試 (test_stock.clear() 原始長度不受影響)", 9, (),
-         lambda g: (
-             (True, "副本清空與原庫存長度保留輸出正確！")
-             if ("test_stock.clear()" in history_clean or "test_stock[:] = []" in history_str) and
-                ("原始長度:" in history_str and "副本長度:" in history_str) or
-                ("原始長度: 3\n副本長度: 0" in history_str or "原始長度: 1\n副本長度: 0" in history_str)
-             else (False, "請以 copy() 建立副本並清空，輸出原始長度與副本長度！")
-         )),
-
-        ("8-6-5", "挑戰題", "模擬資料防護系統 (加獎勵積分 100 原總和保持 60)", 5, (),
-         lambda g: (
-             (True, "安全副本資料防護與總和比對正確！")
-             if ("working_points" in history_str and ".copy(" in history_str and "sum(" in history_str) or
-                ("60" in history_str and "160" in history_str)
-             else (False, "請在安全副本中加 100 分，驗證原串列總和仍保持為 60！")
-         ))
+        ("8-6-5", "填空題", "list() 型態建構函式淺拷貝 (indp_tgs)", 6, ("indp_tgs", "orgn_tgs"), _check_8_6_5_fill),
+        ("8-6-5", "練習題", "副本清空測試 (test_stock.clear() 原始長度不受影響)", 9, ("stock", "test_stock"), _check_8_6_5_practice),
+        ("8-6-5", "挑戰題", "模擬資料防護系統 (加獎勵積分 100 原總和保持 60)", 5, ("base_points", "working_points"), _check_8_6_5_challenge),
     ]
 
     pass_count = 0

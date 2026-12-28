@@ -24,6 +24,7 @@
 
 import sys
 import os
+import ast
 import json
 import urllib.request
 import urllib.parse
@@ -38,10 +39,6 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
-# 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
-NOTEBOOK_FILE = "PythAPCS123_9-6_matrix_geometric_transformations_and_apcs_b266.ipynb"
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,6 +72,14 @@ def _student_value(env, names):
             parts.append(f"{name}=缺")
     return ", ".join(parts)[:80]
 
+# ------------------------------------------------------------------------------
+# 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
+# ------------------------------------------------------------------------------
+LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
+# 版次 token。Apps Script 用它確認這次送出的是現行契約。
+GRADER_VERSION = "2026-12-28"
+NOTEBOOK_FILE = "PythAPCS123_9-6_matrix_geometric_transformations_and_apcs_b266.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -97,6 +102,79 @@ def fetch_google_account_info(env=None):
     google_email = str(env.get("google_email") or os.environ.get("GOOGLE_EMAIL") or "").strip() or None
     google_name = str(env.get("google_name") or os.environ.get("GOOGLE_NAME") or "").strip() or None
     return google_email, google_name
+
+
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
+    raw = env.get("_ih") or env.get("In") or []
+    if not isinstance(raw, list):
+        return []
+
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
+
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
+
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
+        try:
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
+
+
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
 
 
 def auto_grade_unit_9_6(env=None):
@@ -135,155 +213,404 @@ def auto_grade_unit_9_6(env=None):
 
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+    cells = _parsed_cells(env)
 
-    input_history = env.get("_ih", env.get("In", []))
-    history_str = "\n".join(input_history) if isinstance(input_history, list) else ""
-    history_clean = history_str.replace(" ", "")
+    def _run_cell_sandbox(cell, extra_inputs=None):
+        import io
+        if cell is None:
+            return None
+        lines = []
+        inp_iter = iter(extra_inputs or [])
+        inp_calls = [0]
 
+        def _fake_print(*args, sep=" ", end="\n", **_kwargs):
+            lines.append(sep.join(str(a) for a in args) + end)
+
+        def _fake_input(_prompt=""):
+            inp_calls[0] += 1
+            if inp_calls[0] > 200:
+                raise EOFError("EOF")
+            try:
+                return next(inp_iter)
+            except StopIteration:
+                raise EOFError("EOF")
+
+        sandbox = {"__name__": "__grader_sandbox__", "print": _fake_print}
+        old_stdin = sys.stdin
+        if extra_inputs is not None:
+            sandbox["input"] = _fake_input
+            sys.stdin = io.StringIO("\n".join(extra_inputs) + "\n")
+        try:
+            exec(compile(cell["tree"], "<cell>", "exec"), sandbox)
+        except BaseException:
+            return None
+        finally:
+            if extra_inputs is not None:
+                sys.stdin = old_stdin
+        stdout = "".join(lines)
+        sandbox["_stdout"] = stdout
+        sandbox["_lines"] = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
+        return sandbox
+
+    def _has_call(tree, name):
+        return any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == name
+            for node in ast.walk(tree)
+        )
+
+    def _has_io(tree):
+        has_in = _has_call(tree, "input") or "stdin" in ast.unparse(tree)
+        return has_in and _has_call(tree, "print")
+
+    def _is_tagged(src):
+        return any(f"9.6.{i}" in src for i in range(1, 7))
+
+    def _has_sub_assign(tree):
+        return any(
+            isinstance(node, ast.Assign)
+            and any(isinstance(sub, ast.Subscript) for t in node.targets for sub in ast.walk(t))
+            for node in ast.walk(tree)
+        )
+
+    def _eval_io_cases(cell, cases, extra_ast_ok=None):
+        if cell is None:
+            return False
+        if extra_ast_ok is not None and not extra_ast_ok(cell):
+            return False
+        for inp_lines, expect_lines in cases:
+            sb = _run_cell_sandbox(cell, extra_inputs=inp_lines)
+            if sb is None:
+                return False
+            got = sb["_lines"]
+            if len(got) != len(expect_lines):
+                return False
+            for g_ln, e_ln in zip(got, expect_lines):
+                if g_ln.split() != e_ln.split():
+                    return False
+        return True
+
+    def _check_io_problem(tag_keywords, cases, ok_msg, fail_msg, extra_ast_ok=None):
+        tagged_cell = _latest_cell(
+            cells,
+            lambda c: all(k in c["src"] for k in tag_keywords) and _has_io(c["tree"]),
+        )
+        if tagged_cell is not None:
+            if _eval_io_cases(tagged_cell, cases, extra_ast_ok=extra_ast_ok):
+                return True, ok_msg
+            return False, fail_msg
+        # 無題號註解備援：由新到舊找未被其他題號標記且通過全部測資的 I/O 格
+        for c in reversed(cells):
+            if c["is_demo"] or not _has_io(c["tree"]) or _is_tagged(c["src"]):
+                continue
+            if _eval_io_cases(c, cases, extra_ast_ok=extra_ast_ok):
+                return True, ok_msg
+        return False, fail_msg
+
+    # 9-6-1
+    def _check_961_demo(g):
+        if g.get("demo_flpph") == [[3, 2, 1], [6, 5, 4]]:
+            return True, "已執行 9-6-1 範例：2x3 矩陣水平翻轉！"
+        if _latest_cell(cells, lambda c: "demo_flpph" in c["top_names"], include_demo=True) is not None:
+            return True, "已執行 9-6-1 範例：2x3 矩陣水平翻轉！"
+        return False, "請先點擊 9-6-1 範例儲存格的 ▶ 播放鍵執行一次！"
+
+    def _check_961_fill(g):
+        expected = [[40, 30, 20, 10], [80, 70, 60, 50]]
+        cell = _latest_cell(cells, lambda c: "gd096" in c["top_names"])
+        if cell is not None:
+            sb = _run_cell_sandbox(cell)
+            if sb is not None and sb.get("gd096") == expected:
+                return True, "原地交換水平翻轉 gd096 填空正確！"
+            return False, "請在 9-6-1 填空題補齊 C096 - 1 - c！"
+        if not cells and g.get("gd096") == expected:
+            return True, "原地交換水平翻轉 gd096 填空正確！"
+        return False, "請在 9-6-1 填空題完成填空並執行！"
+
+    def _check_961_prac(_g):
+        return _check_io_problem(
+            ("9.6.1", "練習"),
+            [
+                (["2 3", "1 2 3", "4 5 6"], ["3 2 1", "6 5 4"]),
+                (["3 2", "7 8", "9 1", "3 4"], ["8 7", "1 9", "4 3"]),
+            ],
+            "水平翻轉檢驗器對拍完全正確！",
+            "請在 9-6-1 練習題讀取 R, C 與矩陣並輸出水平翻轉後結果！",
+        )
+
+    def _check_961_chal(_g):
+        return _check_io_problem(
+            ("9.6.1", "挑戰"),
+            [
+                (["2 3", "1 2 1", "5 9 5"], ["Horizontally Symmetric"]),
+                (["2 3", "1 2 1", "5 9 6"], ["Not Symmetric"]),
+            ],
+            "水平鏡像對稱檢查員對拍完全正確！",
+            "請在 9-6-1 挑戰題判斷是否水平鏡像對稱（輸出 Horizontally Symmetric 或 Not Symmetric）！",
+        )
+
+    # 9-6-2
+    def _check_962_demo(g):
+        if g.get("demo_flppv") == [[7, 8, 9], [4, 5, 6], [1, 2, 3]]:
+            return True, "已執行 9-6-2 範例：3x3 矩陣垂直翻轉！"
+        if _latest_cell(cells, lambda c: "demo_flppv" in c["top_names"], include_demo=True) is not None:
+            return True, "已執行 9-6-2 範例：3x3 矩陣垂直翻轉！"
+        return False, "請先點擊 9-6-2 範例儲存格的 ▶ 播放鍵執行一次！"
+
+    def _check_962_fill(g):
+        expected = [[40, 41, 42], [30, 31, 32], [20, 21, 22], [10, 11, 12]]
+        cell = _latest_cell(cells, lambda c: "brd096" in c["top_names"])
+        if cell is not None:
+            sb = _run_cell_sandbox(cell)
+            if sb is not None and sb.get("brd096") == expected:
+                return True, "列交換原地垂直翻轉 brd096 填空正確！"
+            return False, "請在 9-6-2 填空題補齊 R17 - 1 - r！"
+        if not cells and g.get("brd096") == expected:
+            return True, "列交換原地垂直翻轉 brd096 填空正確！"
+        return False, "請在 9-6-2 填空題完成填空並執行！"
+
+    def _check_962_prac(_g):
+        return _check_io_problem(
+            ("9.6.2", "練習"),
+            [
+                (["2 3", "1 2 3", "4 5 6"], ["4 5 6", "1 2 3"]),
+                (["3 3", "10 20 30", "40 50 60", "70 80 90"], ["70 80 90", "40 50 60", "10 20 30"]),
+            ],
+            "垂直翻轉操作員對拍完全正確！",
+            "請在 9-6-2 練習題讀取 R, C 與矩陣並輸出垂直翻轉後結果！",
+        )
+
+    def _check_962_chal(_g):
+        return _check_io_problem(
+            ("9.6.2", "挑戰"),
+            [
+                (["3 2", "1 2", "9 8", "1 2"], ["Vertically Symmetric"]),
+                (["3 2", "1 2", "9 8", "2 1"], ["Not Symmetric"]),
+            ],
+            "垂直對稱性檢測對拍完全正確！",
+            "請在 9-6-2 挑戰題判斷是否垂直鏡像對稱（輸出 Vertically Symmetric 或 Not Symmetric）！",
+        )
+
+    # 9-6-3
+    def _check_963_demo(g):
+        if g.get("demo_trns") == [[1, 4], [2, 5], [3, 6]]:
+            return True, "已執行 9-6-3 範例：2x3 矩陣轉置為 3x2！"
+        if _latest_cell(cells, lambda c: "demo_trns" in c["top_names"], include_demo=True) is not None:
+            return True, "已執行 9-6-3 範例：2x3 矩陣轉置為 3x2！"
+        return False, "請先點擊 9-6-3 範例儲存格的 ▶ 播放鍵執行一次！"
+
+    def _check_963_fill(g):
+        expected = [[1, 5, 9], [2, 6, 10], [3, 7, 11], [4, 8, 12]]
+        cell = _latest_cell(cells, lambda c: "origin" in c["top_names"] and "new_mat" in c["top_names"])
+        if cell is not None:
+            sb = _run_cell_sandbox(cell)
+            if sb is not None and sb.get("new_mat") == expected:
+                return True, "矩陣轉置生成式 new_mat 填空正確！"
+            return False, "請在 9-6-3 填空題補齊 R18、C10 與 new_mat[c][r]！"
+        if not cells and g.get("new_mat") == expected:
+            return True, "矩陣轉置生成式 new_mat 填空正確！"
+        return False, "請在 9-6-3 填空題完成填空並執行！"
+
+    def _check_963_prac(_g):
+        return _check_io_problem(
+            ("9.6.3", "練習"),
+            [
+                (["2 3", "1 2 3", "4 5 6"], ["1 4", "2 5", "3 6"]),
+                (["1 4", "10 20 30 40"], ["10", "20", "30", "40"]),
+            ],
+            "矩陣轉置產生器對拍完全正確！",
+            "請在 9-6-3 練習題讀取 R, C 與矩陣並輸出轉置後的 C x R 矩陣！",
+        )
+
+    def _check_963_chal(_g):
+        return _check_io_problem(
+            ("9.6.3", "挑戰"),
+            [
+                (["3", "1 2 3", "4 5 6", "7 8 9"], ["1 4 7", "2 5 8", "3 6 9"]),
+                (["2", "10 20", "30 40"], ["10 30", "20 40"]),
+            ],
+            "方陣原地轉置對拍完全正確！",
+            "請在 9-6-3 挑戰題對 NxN 方陣進行原地轉置交換並輸出！",
+            extra_ast_ok=lambda c: _has_sub_assign(c["tree"]),
+        )
+
+    # 9-6-4
+    def _check_964_demo(g):
+        if g.get("demo_rcw") == [[4, 1], [5, 2], [6, 3]]:
+            return True, "已執行 9-6-4 範例：2x3 矩陣順時針旋轉 90 度！"
+        if _latest_cell(cells, lambda c: "demo_rcw" in c["top_names"], include_demo=True) is not None:
+            return True, "已執行 9-6-4 範例：2x3 矩陣順時針旋轉 90 度！"
+        return False, "請先點擊 9-6-4 範例儲存格的 ▶ 播放鍵執行一次！"
+
+    def _check_964_fill(g):
+        expected = [[50, 30, 10], [60, 40, 20]]
+        cell = _latest_cell(cells, lambda c: "A096" in c["top_names"] and "rotated" in c["top_names"])
+        if cell is not None:
+            sb = _run_cell_sandbox(cell)
+            if sb is not None and sb.get("rotated") == expected:
+                return True, "轉置加水平翻轉順時針旋轉 90 度填空正確！"
+            return False, "請在 9-6-4 填空題補齊 row[::-1]！"
+        if not cells and g.get("rotated") == expected:
+            return True, "轉置加水平翻轉順時針旋轉 90 度填空正確！"
+        return False, "請在 9-6-4 填空題完成填空並執行！"
+
+    def _check_964_prac(_g):
+        return _check_io_problem(
+            ("9.6.4", "練習"),
+            [
+                (["2 3", "1 2 3", "4 5 6"], ["4 1", "5 2", "6 3"]),
+                (["3 3", "1 2 3", "4 5 6", "7 8 9"], ["7 4 1", "8 5 2", "9 6 3"]),
+            ],
+            "順時針 90 度旋轉器對拍完全正確！",
+            "請在 9-6-4 練習題讀取 R, C 與矩陣並輸出順時針旋轉 90 度後的矩陣！",
+        )
+
+    def _check_964_chal(_g):
+        return _check_io_problem(
+            ("9.6.4", "挑戰"),
+            [
+                (["2 3", "1 2 3", "4 5 6"], ["3 6", "2 5", "1 4"]),
+                (["3 2", "1 2", "3 4", "5 6"], ["2 4 6", "1 3 5"]),
+            ],
+            "逆時針 90 度旋轉器對拍完全正確！",
+            "請在 9-6-4 挑戰題讀取 R, C 與矩陣並輸出逆時針旋轉 90 度後的矩陣！",
+        )
+
+    # 9-6-5
+    def _check_965_demo(g):
+        if g.get("demo_gd096") == [[4, 5, 6], [1, 2, 3]]:
+            return True, "已執行 9-6-5 範例：連續幾何操作與動態尺寸維護！"
+        if _latest_cell(cells, lambda c: "demo_gd096" in c["top_names"], include_demo=True) is not None:
+            return True, "已執行 9-6-5 範例：連續幾何操作與動態尺寸維護！"
+        return False, "請先點擊 9-6-5 範例儲存格的 ▶ 播放鍵執行一次！"
+
+    def _check_965_fill(g):
+        expected = [[6, 5], [4, 3], [2, 1]]
+        cell = _latest_cell(cells, lambda c: "mat" in c["top_names"] and ("next_mat" in c["top_names"] or "round_num" in c["top_names"]))
+        if cell is not None:
+            sb = _run_cell_sandbox(cell)
+            if sb is not None and sb.get("mat") == expected:
+                return True, "動態更新矩陣尺寸連續旋轉填空正確！"
+            return False, "請在 9-6-5 填空題填入 mat（curr_R = len(mat)、curr_C = len(mat[0])）！"
+        if not cells and g.get("mat") == expected:
+            return True, "動態更新矩陣尺寸連續旋轉填空正確！"
+        return False, "請在 9-6-5 填空題完成填空並執行！"
+
+    def _check_965_prac(_g):
+        return _check_io_problem(
+            ("9.6.5", "練習"),
+            [
+                (["2 3", "1 2 3", "4 5 6", "2", "0 1"], ["6 3", "5 2", "4 1"]),
+                (["2 2", "1 2", "3 4", "1", "1"], ["3 4", "1 2"]),
+            ],
+            "指令驅動幾何變換引擎對拍完全正確！",
+            "請在 9-6-5 練習題依序執行操作指令 0（順時針旋轉）與 1（垂直翻轉）並輸出！",
+        )
+
+    def _check_965_chal(_g):
+        def _ast_ok(c):
+            has_for = any(isinstance(n, ast.For) for n in ast.walk(c["tree"]))
+            has_cmp = any(isinstance(op, (ast.Eq, ast.NotEq)) for n in ast.walk(c["tree"]) if isinstance(n, ast.Compare) for op in n.ops)
+            consts = {n.value for n in ast.walk(c["tree"]) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+            return has_for and has_cmp and "Restored Perfectly" in consts and "Mismatch" in consts
+        return _check_io_problem(
+            ("9.6.5", "挑戰"),
+            [
+                (["2 3", "1 2 3", "4 5 6"], ["Restored Perfectly"]),
+                (["2 2", "1 2", "3 4"], ["Restored Perfectly"]),
+            ],
+            "指令週期性 4 次旋轉還原檢驗對拍完全正確！",
+            "請在 9-6-5 挑戰題連續旋轉 4 次並比對初始矩陣，輸出 Restored Perfectly 或 Mismatch！",
+            extra_ast_ok=_ast_ok,
+        )
+
+    # 9-6-6
+    def _check_966_demo(g):
+        if g.get("demo_cg096") == [[1, 2, 3], [4, 5, 6]]:
+            return True, "已執行 9-6-6 範例：APCS b266 逆操作還原演示！"
+        if _latest_cell(cells, lambda c: "demo_cg096" in c["top_names"], include_demo=True) is not None:
+            return True, "已執行 9-6-6 範例：APCS b266 逆操作還原演示！"
+        return False, "請先點擊 9-6-6 範例儲存格的 ▶ 播放鍵執行一次！"
+
+    def _check_966_fill(g):
+        expected = [[1, 2, 3], [4, 5, 6]]
+        cell = _latest_cell(cells, lambda c: "gd37" in c["top_names"] and "ops096" in c["top_names"])
+        if cell is not None:
+            sb = _run_cell_sandbox(cell)
+            if sb is not None and sb.get("gd37") == expected:
+                return True, "APCS b266 逆推還原骨架填空正確！"
+            return False, "請在 9-6-6 填空題補齊 ::-1 與 C！"
+        if not cells and g.get("gd37") == expected:
+            return True, "APCS b266 逆推還原骨架填空正確！"
+        return False, "請在 9-6-6 填空題完成填空並執行！"
+
+    def _check_966_prac(_g):
+        return _check_io_problem(
+            ("9.6.6", "練習"),
+            [
+                (["3 2 2", "6 3", "5 2", "4 1", "0 1"], ["2 3", "1 2 3", "4 5 6"]),
+                (["2 2 1", "3 4", "1 2", "1"], ["2 2", "1 2", "3 4"]),
+                (["3 2 2", "1 4", "2 5", "3 6", "1 0"], ["2 3", "1 2 3", "4 5 6"]),
+            ],
+            "APCS b266 單筆測資逆推還原對拍完全正確！",
+            "請在 9-6-6 練習題倒序執行逆操作還原原始矩陣，先輸出尺寸再輸出內容！",
+        )
+
+    def _check_966_chal(_g):
+        def _ast_ok(c):
+            return any(isinstance(n, ast.While) for n in ast.walk(c["tree"])) or "stdin" in c["unparsed"]
+        return _check_io_problem(
+            ("9.6.6", "挑戰"),
+            [
+                (
+                    ["3 2 2", "6 3", "5 2", "4 1", "0 1", "2 2 1", "3 4", "1 2", "1"],
+                    ["2 3", "1 2 3", "4 5 6", "2 2", "1 2", "3 4"],
+                ),
+            ],
+            "APCS b266 EOF 多筆測資逆推還原對拍完全正確！",
+            "請在 9-6-6 挑戰題使用 while True + try/except EOFError 支援連續多筆測資逆推！",
+            extra_ast_ok=_ast_ok,
+        )
+
+    # 題目檢驗清單：v2 新制 24 題（範例 25 + 填空 25 + 練習 25 + 挑戰 25 = 100）
     test_cases = [
-        # ----------------------------------------------------------------------
-        # 9-6-1 矩陣水平翻轉 (Horizontal Flip) (共 16 分: 5 + 6 + 5)
-        # ----------------------------------------------------------------------
-        ("9-6-1", "填空題", "水平翻轉切片 row[::-1]", 5, (),
-         lambda g: (
-             (True, "水平翻轉 row[::-1] 填空正確！")
-             if ("row[::-1]" in history_clean)
-             else (False, "請在 9-6-1 填空題填入 row[::-1]！")
-         )),
+        # 9-6-1 (5/5/5/5 = 20)
+        ("9-6-1", "範例題", "執行範例：2x3 矩陣水平翻轉 (demo_flpph)", 5, ("demo_flpph",), _check_961_demo),
+        ("9-6-1", "填空題", "原地交換完成水平翻轉 gd096", 5, ("gd096",), _check_961_fill),
+        ("9-6-1", "練習題", "水平翻轉檢驗器", 5, (), _check_961_prac),
+        ("9-6-1", "挑戰題", "水平鏡像對稱檢查員", 5, (), _check_961_chal),
 
-        ("9-6-1", "練習題", "讀入網格並輸出水平翻轉後成果", 6, (),
-         lambda g: (
-             (True, "水平翻轉與解包輸出正確！")
-             if ("[row[::-1] for row in gd27]" in history_str or "row[::-1]" in history_clean) and "print" in history_str
-             else (False, "請將讀入的網格水平翻轉並印出！")
-         )),
+        # 9-6-2 (4/4/4/4 = 16)
+        ("9-6-2", "範例題", "執行範例：3x3 矩陣垂直翻轉 (demo_flppv)", 4, ("demo_flppv",), _check_962_demo),
+        ("9-6-2", "填空題", "列交換原地垂直翻轉 brd096", 4, ("brd096",), _check_962_fill),
+        ("9-6-2", "練習題", "垂直翻轉操作員", 4, (), _check_962_prac),
+        ("9-6-2", "挑戰題", "垂直對稱性檢測", 4, (), _check_962_chal),
 
-        ("9-6-1", "挑戰題", "兩次水平翻轉等同還原驗證", 5, (),
-         lambda g: (
-             (True, "兩次翻轉還原驗證正確！")
-             if ("== gd28" in history_str or "==" in history_str) and "row[::-1]" in history_clean
-             else (False, "請驗證兩次水平翻轉後是否與原始網格完全相同！")
-         )),
+        # 9-6-3 (4/4/4/4 = 16)
+        ("9-6-3", "範例題", "執行範例：2x3 矩陣轉置 (demo_trns)", 4, ("demo_trns",), _check_963_demo),
+        ("9-6-3", "填空題", "二維轉置列表生成式 new_mat", 4, ("origin", "new_mat"), _check_963_fill),
+        ("9-6-3", "練習題", "矩陣轉置產生器", 4, (), _check_963_prac),
+        ("9-6-3", "挑戰題", "方陣原地轉置檢驗", 4, (), _check_963_chal),
 
-        # ----------------------------------------------------------------------
-        # 9-6-2 矩陣垂直翻轉 (Vertical Flip) (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("9-6-2", "填空題", "垂直翻轉切片 matrix[::-1]", 5, (),
-         lambda g: (
-             (True, "垂直翻轉 matrix[::-1] 填空正確！")
-             if ("matrix[::-1]" in history_clean or "brd096[::-1]" in history_clean)
-             else (False, "請在 9-6-2 填空題填入 matrix[::-1]！")
-         )),
+        # 9-6-4 (4/4/4/4 = 16)
+        ("9-6-4", "範例題", "執行範例：順時針旋轉 90 度 (demo_rcw)", 4, ("demo_rcw",), _check_964_demo),
+        ("9-6-4", "填空題", "轉置加水平翻轉順時針旋轉 rotated", 4, ("A096", "rotated"), _check_964_fill),
+        ("9-6-4", "練習題", "順時針 90 度旋轉器", 4, (), _check_964_prac),
+        ("9-6-4", "挑戰題", "逆時針 90 度旋轉器", 4, (), _check_964_chal),
 
-        ("9-6-2", "練習題", "垂直翻轉矩陣並解包輸出", 6, (),
-         lambda g: (
-             (True, "垂直翻轉操作與輸出正確！")
-             if ("::-1" in history_str and "print" in history_str)
-             else (False, "請使用 gd29[::-1] 進行垂直翻轉並解包印出每一列！")
-         )),
+        # 9-6-5 (4/4/4/4 = 16)
+        ("9-6-5", "範例題", "執行範例：連續操作動態尺寸 (demo_gd096)", 4, ("demo_gd096",), _check_965_demo),
+        ("9-6-5", "填空題", "動態更新尺寸連續旋轉 2 次 mat", 4, ("mat",), _check_965_fill),
+        ("9-6-5", "練習題", "指令驅動幾何變換引擎", 4, (), _check_965_prac),
+        ("9-6-5", "挑戰題", "指令週期性 4 次旋轉還原檢驗", 4, (), _check_965_chal),
 
-        ("9-6-2", "挑戰題", "垂直翻轉後再水平翻轉 (旋轉 180 度)", 6, (),
-         lambda g: (
-             (True, "水平垂直雙重翻轉正確！")
-             if ("::-1" in history_str and "row[::-1]" in history_clean)
-             else (False, "請依序執行垂直翻轉與水平翻轉！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 9-6-3 矩陣轉置操作 (Transpose) (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("9-6-3", "填空題", "二維轉置列表生成式 origin[r][c]", 5, (),
-         lambda g: (
-             (True, "轉置生成式填空正確！")
-             if ("origin[r][c]" in history_clean or "matrix[r][c]" in history_clean) and ("for r in range(R18)" in history_str)
-             else (False, "請在 9-6-3 填空題填入 origin[r][c] 完成轉置！")
-         )),
-
-        ("9-6-3", "練習題", "非方陣轉置與尺寸互換 (R, C 變為 C, R)", 6, (),
-         lambda g: (
-             (True, "非方陣轉置與尺寸轉換正確！")
-             if ("for c in range(C)" in history_str and "for r in range(R)" in history_str) or "zip(*gd31)" in history_str
-             else (False, "請將 R x C 矩陣轉置為 C x R 矩陣並輸出！")
-         )),
-
-        ("9-6-3", "挑戰題", "連續兩次轉置恢復原貌", 6, (),
-         lambda g: (
-             (True, "二次轉置恢復驗證正確！")
-             if ("transpose" in history_str or "T" in history_str or "==" in history_str)
-             else (False, "請驗證轉置兩次後矩陣恢復原始樣貌！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 9-6-4 矩陣旋轉 90 度 (Rotate 90) (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("9-6-4", "填空題", "順時針 90 度旋轉 (轉置後每列水平翻轉)", 5, (),
-         lambda g: (
-             (True, "順時針 90 度旋轉填空正確！")
-             if ("row[::-1]" in history_clean or "matrix[R19 - 1 - r][c]" in history_clean)
-             else (False, "請在 9-6-4 填空題完成順時針 90 度旋轉！")
-         )),
-
-        ("9-6-4", "練習題", "實作逆時針 90 度旋轉", 6, (),
-         lambda g: (
-             (True, "逆時針 90 度旋轉實作正確！")
-             if ("rotate" in history_str or "90" in history_str) and ("::-1" in history_str)
-             else (False, "請實作逆時針旋轉 90 度（水平翻轉後轉置）！")
-         )),
-
-        ("9-6-4", "挑戰題", "連轉四次 360 度恢復初始", 6, (),
-         lambda g: (
-             (True, "360 度四次旋轉循環驗證正確！")
-             if ("range(4)" in history_str or "4" in history_str) and "==" in history_str
-             else (False, "請連續旋轉 4 次驗證是否完全回到原陣列！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 9-6-5 連續操作與變數尺寸動態追蹤 (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("9-6-5", "填空題", "動態追蹤列數 curr_R = len(mat)", 5, (),
-         lambda g: (
-             (True, "動態尺寸追蹤填空正確！")
-             if ("len(mat)" in history_clean or "len(grid)" in history_clean)
-             else (False, "請在 9-6-5 填空題填入 len(mat)！")
-         )),
-
-        ("9-6-5", "練習題", "執行操作序列 [0, 1] 並印出最終網格", 6, (),
-         lambda g: (
-             (True, "操作指令分流執行正確！")
-             if ("cmd == 0" in history_str or "cmd == 1" in history_str or "op == 0" in history_str or "op == 1" in history_str)
-             else (False, "請依操作序列依序執行翻轉與旋轉！")
-         )),
-
-        ("9-6-5", "挑戰題", "動態追蹤多步操作之網格行列尺寸變化", 6, (),
-         lambda g: (
-             (True, "動態維度追蹤正確！")
-             if ("len(" in history_str and "print" in history_str)
-             else (False, "請在每次操作後即時更新並輸出網格的新維度 R 與 C！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 9-6-6 APCS b266 矩陣轉換：逆操作還原心法 (共 16 分: 5 + 6 + 5)
-        # ----------------------------------------------------------------------
-        ("9-6-6", "填空題", "逆操作順序 ops096[::-1]", 5, (),
-         lambda g: (
-             (True, "逆操作反轉 ops096[::-1] 填空正確！")
-             if ("ops096[::-1]" in history_clean or "reversed(ops096)" in history_str)
-             else (False, "請在 9-6-6 填空題填入 ops096[::-1] 將操作序列倒轉！")
-         )),
-
-        ("9-6-6", "練習題", "APCS b266 單組測資逆推還原原型", 6, (),
-         lambda g: (
-             (True, "APCS b266 逆推還原正確！")
-             if ("ops1[::-1]" in history_clean or "reversed(" in history_str) and ("print(*row)" in history_str)
-             else (False, "請依照 APCS b266 規格逆序執行操作還原原始矩陣！")
-         )),
-
-        ("9-6-6", "挑戰題", "APCS b266 多組測資 while True 逆推終極通關", 5, (),
-         lambda g: (
-             (True, "APCS b266 完整多測資框架正確！")
-             if ("while True:" in history_str or "try:" in history_str or "EOFError" in history_str)
-             else (False, "請以 while True 搭配 try-except 完成 APCS b266 多測資逆推！")
-         ))    ]
+        # 9-6-6 (4/4/4/4 = 16)
+        ("9-6-6", "範例題", "執行範例：APCS b266 逆操作還原 (demo_cg096)", 4, ("demo_cg096",), _check_966_demo),
+        ("9-6-6", "填空題", "APCS b266 逆推還原骨架 gd37", 4, ("gd37", "ops096"), _check_966_fill),
+        ("9-6-6", "練習題", "APCS b266 單筆測資逆推還原", 4, (), _check_966_prac),
+        ("9-6-6", "挑戰題", "APCS b266 EOF 多筆測資逆推還原", 4, (), _check_966_chal),
+    ]
 
     pass_count = 0
     item_results = []

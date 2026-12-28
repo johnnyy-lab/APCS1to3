@@ -24,6 +24,7 @@
 
 import sys
 import os
+import ast
 import json
 import urllib.request
 import urllib.parse
@@ -38,10 +39,6 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
-# 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
-NOTEBOOK_FILE = "PythAPCS123_10-8_hash_containers_comprehensive_practice.ipynb"
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,6 +72,14 @@ def _student_value(env, names):
             parts.append(f"{name}=缺")
     return ", ".join(parts)[:80]
 
+# ------------------------------------------------------------------------------
+# 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
+# ------------------------------------------------------------------------------
+LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
+# 版次 token。Apps Script 用它確認這次送出的是現行契約。
+GRADER_VERSION = "2026-12-28"
+NOTEBOOK_FILE = "PythAPCS123_10-8_hash_containers_comprehensive_practice.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -97,6 +102,79 @@ def fetch_google_account_info(env=None):
     google_email = str(env.get("google_email") or os.environ.get("GOOGLE_EMAIL") or "").strip() or None
     google_name = str(env.get("google_name") or os.environ.get("GOOGLE_NAME") or "").strip() or None
     return google_email, google_name
+
+
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
+    raw = env.get("_ih") or env.get("In") or []
+    if not isinstance(raw, list):
+        return []
+
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
+
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
+
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
+        try:
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
+
+
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
 
 
 def auto_grade_unit_10_8(env=None):
@@ -130,181 +208,478 @@ def auto_grade_unit_10_8(env=None):
     else:
         fallback_email = str(env.get("student_email", "")).strip()
         final_email = fallback_email if fallback_email and fallback_email != "student@example.com" else "未綁定 Google"
-        final_google_name = "訪客"
-        combined_display_name = declared_name
+        final_google_name = "未認證"
+        combined_display_name = f"{declared_name} (未認證)"
 
-    tw_tz = timezone(timedelta(hours=8))
-    timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+    # 4. 取得台灣時間（UTC+8）
+    tz_tw = timezone(timedelta(hours=8))
+    timestamp_str = datetime.now(tz_tw).strftime("%Y-%m-%d %H:%M:%S")
 
-    input_history = env.get("_ih", env.get("In", []))
-    history_str = "\n".join(input_history) if isinstance(input_history, list) else ""
-    history_clean = history_str.replace(" ", "")
+    # --------------------------------------------------------------------------
+    # 單元 10-8 專用工具：逐格 AST 定位＋固定變數覆寫沙盒對拍
+    # --------------------------------------------------------------------------
+    import io
+    import re
+    import copy
+    import contextlib
+
+    cells = _parsed_cells(env)
+
+    def _first_line(cell):
+        lines = cell["src"].strip().splitlines()
+        return lines[0] if lines else ""
+
+    def _match_tag(cell, keyword):
+        return keyword in _first_line(cell)
+
+    def _is_tagged(cell):
+        head = _first_line(cell)
+        return any(k in head for k in ("10.8.1", "10.8.2", "10.8.3", "10.8.4", "10.8.5", "10.8.6"))
+
+    def _find_cell(tag, fallback_pred):
+        found = _latest_cell(cells, lambda c: _match_tag(c, tag))
+        if found is not None:
+            return found
+        return _latest_cell(cells, lambda c: not _is_tagged(c) and fallback_pred(c))
+
+    def _has_call(cell, func_name):
+        for node in ast.walk(cell["tree"]):
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name) and node.func.id == func_name:
+                    return True
+                if isinstance(node.func, ast.Attribute) and node.func.attr == func_name:
+                    return True
+        return False
+
+    def _has_node(cell, node_type):
+        return any(isinstance(node, node_type) for node in ast.walk(cell["tree"]))
+
+    def _collect_assign_names(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_assign_names(elt))
+        return names
+
+    def _run_with_overrides(cell, overrides):
+        tree_copy = copy.deepcopy(cell["tree"])
+        last_pos = {}
+        for idx, stmt in enumerate(tree_copy.body):
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    for nm in _collect_assign_names(t):
+                        if nm in overrides:
+                            last_pos[nm] = idx
+            elif isinstance(stmt, ast.AnnAssign):
+                for nm in _collect_assign_names(stmt.target):
+                    if nm in overrides:
+                        last_pos[nm] = idx
+        insertions = []
+        for nm, lit in overrides.items():
+            assign_stmt = ast.parse(f"{nm} = {lit!r}").body[0]
+            pos = last_pos[nm] + 1 if nm in last_pos else 0
+            insertions.append((pos, assign_stmt))
+        insertions.sort(key=lambda pair: pair[0], reverse=True)
+        for pos, stmt in insertions:
+            tree_copy.body.insert(pos, stmt)
+        ast.fix_missing_locations(tree_copy)
+        buf = io.StringIO()
+        ns = {}
+        try:
+            with contextlib.redirect_stdout(buf):
+                exec(compile(tree_copy, "<student>", "exec"), ns, ns)
+        except Exception as exc:
+            return None, None, f"{type(exc).__name__}: {exc}"
+        return buf.getvalue().replace("\r\n", "\n"), ns, None
+
+    def _non_empty_lines(text):
+        return [ln.strip() for ln in text.splitlines() if ln.strip()]
+
+    def _extract_ints(text):
+        return [int(tok) for tok in re.findall(r"-?\d+", text)]
+
+    def _extract_literal_from_line(ln, expected_type):
+        try:
+            parsed_obj = ast.literal_eval(ln)
+            if type(parsed_obj) is expected_type:
+                return parsed_obj
+        except Exception:
+            pass
+        pairs = {list: ("[", "]"), set: ("{", "}"), dict: ("{", "}"), tuple: ("(", ")")}
+        if expected_type in pairs:
+            left_ch, right_ch = pairs[expected_type]
+            if left_ch in ln and right_ch in ln:
+                start_idx = ln.find(left_ch)
+                end_idx = ln.rfind(right_ch)
+                if start_idx < end_idx:
+                    try:
+                        parsed_obj = ast.literal_eval(ln[start_idx : end_idx + 1])
+                        if type(parsed_obj) is expected_type:
+                            return parsed_obj
+                    except Exception:
+                        pass
+        return None
+
+    # --------------------------------------------------------------------------
+    # 範例題（6 題共 25 分）
+    # --------------------------------------------------------------------------
+    def _chk_ex1(g):
+        if g.get("demo_v108") == {(0, 0), (0, 1), (1, 1), (1, 0)}:
+            return True, "已執行範例 10.8.1（機器人百萬地圖漫步）！"
+        return False, "請執行上方『10.8.1 範例』儲存格。"
+
+    def _chk_ex2(g):
+        if g.get("demo_cgld") == 600:
+            return True, "已執行範例 10.8.2（大地圖稀疏金幣收集）！"
+        return False, "請執行上方『10.8.2 範例』儲存格。"
+
+    def _chk_ex3(g):
+        sg = g.get("demo_sgrph")
+        if type(sg) is dict and len(sg) == 5 and set(sg.get("Alice", [])) == {"Bob", "David"}:
+            return True, "已執行範例 10.8.3（社群好友網路圖建置）！"
+        return False, "請執行上方『10.8.3 範例』儲存格。"
+
+    def _chk_ex4(g):
+        if g.get("demo_spckd") == [(-8, "Alice"), (-8, "Bob"), (-5, "Charlie"), (-3, "David")]:
+            return True, "已執行範例 10.8.4（多準則排序榜單）！"
+        return False, "請執行上方『10.8.4 範例』儲存格。"
+
+    def _chk_ex5(g):
+        if g.get("demo_fdplc") == "U105":
+            return True, "已執行範例 10.8.5（首個重複訪客瞬間鎖定）！"
+        return False, "請執行上方『10.8.5 範例』儲存格。"
+
+    def _chk_ex6(g):
+        if g.get("demo_bombs") == {(1, 1), (3, 3)} and g.get("demo_trgg") == {(2, 3), (5, 5)}:
+            return True, "已執行範例 10.8.6（APCS g276 炸彈引爆原型）！"
+        return False, "請執行上方『10.8.6 範例』儲存格。"
+
+    # --------------------------------------------------------------------------
+    # 填空題（6 題共 25 分）
+    # --------------------------------------------------------------------------
+    def _chk_fill1(g):
+        if g.get("vstd_pt") != {(3, 5)}:
+            return False, "請將 (start_r, start_c) 加入 vstd_pt。"
+        cell = _find_cell("10.8.1 填空", lambda c: "vstd_pt" in c["unparsed"])
+        if cell is not None and not _has_call(cell, "add"):
+            return False, "請呼叫 vstd_pt.add((start_r, start_c))。"
+        return True, "起點座標元組標記填空正確！"
+
+    def _chk_fill2(g):
+        if g.get("res1") != "FLAG_A" or g.get("res2") != "EMPTY":
+            return False, "請使用 world_map.get((12, 34), 'EMPTY') 與 world_map.get((0, 0), 'EMPTY')。"
+        cell = _find_cell("10.8.2 填空", lambda c: "world_map" in c["unparsed"])
+        if cell is not None and not _has_call(cell, "get"):
+            return False, "請使用 .get() 方法查詢稀疏地圖。"
+        return True, "稀疏地圖讀取填空正確！"
+
+    def _chk_fill3(g):
+        if g.get("flgh_grph") != {"TPE": ["NRT", "BKK"], "NRT": ["LAX"]}:
+            return False, "請在 flgh_grph[src].append(___) 中填入 dst。"
+        cell = _find_cell("10.8.3 填空", lambda c: "flgh_grph" in c["unparsed"])
+        if cell is not None and not _has_call(cell, "append"):
+            return False, "請使用 .append(dst) 建立有向邊。"
+        return True, "單向有向圖建置填空正確！"
+
+    def _chk_fill4(g):
+        if g.get("stck_tpls") != [(15, "pen"), (40, "book"), (25, "eraser")] or g.get("srt_stck") != [(40, "book"), (25, "eraser"), (15, "pen")]:
+            return False, "請補齊 stck_tpls = [(qty, item) for item, qty in stock_dict.items()]。"
+        return True, "庫存降序排行填空正確！"
+
+    def _chk_fill5(g):
+        if g.get("fstrptchr") != "c":
+            return False, "請補齊 if ch in seen_chars: 與 seen_chars.add(ch)。"
+        cell = _find_cell("10.8.5 填空", lambda c: "seen_chars" in c["unparsed"])
+        if cell is not None and not _has_node(cell, ast.Break):
+            return False, "找到第一個重複字母時請使用 break 結束。"
+        return True, "首個重複字母偵測填空正確！"
+
+    def _chk_fill6(g):
+        if g.get("grp_cnt") != 2 or g.get("vstd8") != {0, 1, 2, 3, 4}:
+            return False, "請補齊 while curr not in vstd8:、vstd8.add(curr) 與 curr = frnd[curr]。"
+        cell = _find_cell("10.8.6 填空", lambda c: "vstd8" in c["unparsed"] and "frnd" in c["unparsed"])
+        if cell is not None and not _has_node(cell, ast.While):
+            return False, "請使用 while 迴圈走訪朋友圈環。"
+        return True, "APCS c291 朋友圈標記填空正確！"
+
+    # --------------------------------------------------------------------------
+    # 練習題（6 題共 25 分，全部固定變數覆寫沙盒對拍）
+    # --------------------------------------------------------------------------
+    def _chk_prac1(g):
+        cell = _find_cell("10.8.1 練習", lambda c: "pth108" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.8.1 練習題：探險家足跡覆蓋統計』。"
+        cases = [
+            ({"pth108": [(1, 0), (1, 0), (0, 1), (-1, 0)]}, (5, (1, 1))),
+            ({"pth108": [(0, 1), (0, -1), (0, 1), (0, -1)]}, (2, (0, 0))),
+        ]
+        for ov, (exp_cnt, exp_pt) in cases:
+            out, _ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            lines = _non_empty_lines(out)
+            if len(lines) < 2 or _extract_ints(lines[0]) != [exp_cnt] or _extract_literal_from_line(lines[1], tuple) != exp_pt:
+                return False, f"輸出不符，預期：{exp_cnt} / {exp_pt!r}。"
+        return True, "探險家足跡覆蓋統計通過！"
+
+    def _chk_prac2(g):
+        cell = _find_cell("10.8.2 練習", lambda c: "pcs_dt" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.8.2 練習題：稀疏棋盤子力總價值計算器』。"
+        cases = [
+            ({"pcs_dt": [((1, 2), 5), ((3, 4), 9), ((1, 2), 3)]}, (2, 17)),
+            ({"pcs_dt": [((0, 0), 10), ((100, 100), 20)]}, (2, 30)),
+        ]
+        for ov, (exp_cnt, exp_tot) in cases:
+            out, _ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            lines = _non_empty_lines(out)
+            if len(lines) < 2 or _extract_ints(lines[0]) != [exp_cnt] or _extract_ints(lines[1]) != [exp_tot]:
+                return False, f"輸出不符，預期格數 {exp_cnt}、總價值 {exp_tot}。"
+        return True, "稀疏棋盤子力總價值計算器通過！"
+
+    def _chk_prac3(g):
+        cell = _find_cell("10.8.3 練習", lambda c: "cnnc" in c["unparsed"] and "qry_sttn" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.8.3 練習題：公車轉乘路線鄰接表分析』。"
+        cases = [
+            ({"cnnc": [("Station_A", "Station_B"), ("Station_B", "Station_C"), ("Station_A", "Station_D")], "qry_sttn": "Station_B"}, ["Station_A", "Station_C"]),
+            ({"cnnc": [("X", "Y"), ("Y", "Z")], "qry_sttn": "X"}, ["Y"]),
+        ]
+        for ov, exp_lst in cases:
+            out, _ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            lines = _non_empty_lines(out)
+            if not any(_extract_literal_from_line(ln, list) == exp_lst for ln in lines):
+                return False, f"相鄰站點不符，預期：{exp_lst!r}。"
+        return True, "公車轉乘路線鄰接表分析通過！"
+
+    def _chk_prac4(g):
+        cell = _find_cell("10.8.4 練習", lambda c: "essy_wrds" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.8.4 練習題：英文單字出現頻率英雄榜』。"
+        cases = [
+            ({"essy_wrds": ["apple", "pie", "apple", "banana", "pie", "apple", "cat"]}, [("apple", 3), ("pie", 2), ("banana", 1), ("cat", 1)]),
+            ({"essy_wrds": ["z", "a", "z", "b"]}, [("z", 2), ("a", 1), ("b", 1)]),
+        ]
+        for ov, exp_rows in cases:
+            out, _ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            lines = _non_empty_lines(out)
+            if len(lines) != len(exp_rows):
+                return False, f"輸出行數不符，預期 {len(exp_rows)} 行。"
+            for ln, (wrd, cnt) in zip(lines, exp_rows):
+                if wrd not in ln or _extract_ints(ln) != [cnt]:
+                    return False, f"排序或次數不符，預期：{wrd} : {cnt}。"
+        return True, "英文單字頻率英雄榜通過！"
+
+    def _chk_prac5(g):
+        cell = _find_cell("10.8.5 練習", lambda c: "ns108" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.8.5 練習題：首個重複整數與索引定位器』。"
+        cases = [
+            ({"ns108": [10, 20, 30, 40, 20, 50]}, [20, 4]),
+            ({"ns108": [10, 20, 10, 30, 20]}, [10, 2]),
+            ({"ns108": [1, 2, 3, 4, 5]}, "ALL_UNIQUE"),
+        ]
+        for ov, exp in cases:
+            out, _ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            lines = _non_empty_lines(out)
+            if isinstance(exp, str):
+                if not lines or exp not in lines[-1]:
+                    return False, "無重複時預期輸出 'ALL_UNIQUE'。"
+            else:
+                if not lines or _extract_ints(lines[-1]) != exp:
+                    return False, f"重複數值與索引不符，預期：{exp[0]} / {exp[1]}。"
+        return True, "首個重複整數與索引定位器通過！"
+
+    def _chk_prac6(g):
+        cell = _find_cell("10.8.6 練習", lambda c: "relations" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.8.6 練習題：APCS c291 小群體演算法完整實作』。"
+        cases = [
+            ({"relations": [1, 2, 0, 4, 3]}, 2),
+            ({"relations": [2, 0, 1]}, 1),
+            ({"relations": [0, 1, 2]}, 3),
+        ]
+        for ov, exp_cnt in cases:
+            out, _ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            lines = _non_empty_lines(out)
+            if not lines or _extract_ints(lines[-1]) != [exp_cnt]:
+                return False, f"小群體數量不符，預期：{exp_cnt}。"
+        return True, "APCS c291 小群體演算法通過！"
+
+    # --------------------------------------------------------------------------
+    # 挑戰題（6 題共 25 分，全部固定變數覆寫沙盒對拍）
+    # --------------------------------------------------------------------------
+    def _chk_chal1(g):
+        cell = _find_cell("10.8.1 挑戰", lambda c: "moves" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.8.1 挑戰題：首度自交點偵測』。"
+        cases = [
+            ({"moves": [(1, 0), (0, 1), (-1, 0), (0, -1), (1, 0)]}, (4, (0, 0))),
+            ({"moves": [(1, 0), (1, 0), (0, 1)]}, "平安無事"),
+        ]
+        for ov, exp in cases:
+            out, _ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            lines = _non_empty_lines(out)
+            if isinstance(exp, str):
+                if not lines or exp not in lines[-1]:
+                    return False, "無自交時預期輸出 '平安無事'。"
+            else:
+                step_num, pt = exp
+                if not lines or _extract_ints(lines[-1])[0] != step_num or _extract_literal_from_line(lines[-1], tuple) != pt:
+                    return False, f"自交偵測不符，預期：第 {step_num} 步、座標 {pt!r}。"
+        return True, "首度自交點偵測通過！"
+
+    def _chk_chal2(g):
+        cell = _find_cell("10.8.2 挑戰", lambda c: "mn_lctn" in c["unparsed"] and "tg108" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.8.2 挑戰題：稀疏踩地雷相鄰地雷計數』。"
+        cases = [
+            ({"mn_lctn": {(1, 1), (1, 2), (2, 2)}, "tg108": (1, 1)}, 1),
+            ({"mn_lctn": {(0, 1), (1, 0), (2, 1), (1, 1)}, "tg108": (1, 1)}, 3),
+        ]
+        for ov, exp_cnt in cases:
+            out, _ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            lines = _non_empty_lines(out)
+            if not lines or _extract_ints(lines[-1]) != [exp_cnt]:
+                return False, f"相鄰四格地雷數不符，預期：{exp_cnt}。"
+        return True, "稀疏踩地雷相鄰計數通過！"
+
+    def _chk_chal3(g):
+        cell = _find_cell("10.8.3 挑戰", lambda c: "graph" in c["unparsed"] and "user" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.8.3 挑戰題：尋找二度好友』。"
+        cases = [
+            ({"graph": {"A": ["B", "C"], "B": ["A", "D"], "C": ["A", "D", "E"], "D": ["B", "C"], "E": ["C"]}, "user": "A"}, ["D", "E"]),
+            ({"graph": {"A": ["B"], "B": ["A", "C"], "C": ["B", "D"], "D": ["C"]}, "user": "C"}, ["A"]),
+        ]
+        for ov, exp_lst in cases:
+            out, _ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            lines = _non_empty_lines(out)
+            if not any(_extract_literal_from_line(ln, list) == exp_lst for ln in lines):
+                return False, f"二度好友不符，預期：{exp_lst!r}。"
+        return True, "尋找二度好友挑戰通過！"
+
+    def _chk_chal4(g):
+        cell = _find_cell("10.8.4 挑戰", lambda c: "students" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.8.4 挑戰題：三欄位多準則複合排序』。"
+        cases = [
+            ({"students": {"Alice": (7, 90), "Bob": (8, 90), "Charlie": (7, 95), "David": (8, 85)}}, "Charlie"),
+            ({"students": {"Zack": (7, 90), "Alice": (9, 90), "Bob": (8, 90)}}, "Zack"),
+            ({"students": {"Zoe": (7, 90), "Aaron": (7, 90), "Ben": (7, 90)}}, "Aaron"),
+        ]
+        for ov, exp_name in cases:
+            out, _ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            lines = _non_empty_lines(out)
+            if not lines or exp_name not in lines[-1]:
+                return False, f"三欄位排序榜首不符，預期：{exp_name}。"
+        return True, "三欄位多準則複合排序通過！"
+
+    def _chk_chal5(g):
+        cell = _find_cell("10.8.5 挑戰", lambda c: "stream" in c["unparsed"] and "k108" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.8.5 挑戰題：首個出現滿 K 次的元素判定』。"
+        cases = [
+            ({"stream": [2, 3, 5, 3, 2, 4, 3, 2], "k108": 3}, 3),
+            ({"stream": [1, 2, 1, 2, 2], "k108": 2}, 1),
+        ]
+        for ov, exp in cases:
+            out, _ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            lines = _non_empty_lines(out)
+            if not lines or _extract_ints(lines[-1]) != [exp]:
+                return False, f"首個滿 K 次元素不符，預期：{exp}。"
+        return True, "首個滿 K 次元素判定通過！"
+
+    def _chk_chal6(g):
+        cell = _find_cell("10.8.6 挑戰", lambda c: "particles" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.8.6 挑戰題：網格多物件移動碰撞消除模擬』。"
+        cases = [
+            ({"particles": [((0, 0), (1, 1)), ((2, 0), (-1, 1)), ((0, 2), (1, -1)), ((5, 5), (0, 0))]}, 1),
+            ({"particles": [((0, 0), (0, 1)), ((0, 2), (0, -1)), ((3, 3), (0, 0)), ((4, 4), (1, 0))]}, 2),
+        ]
+        for ov, exp_cnt in cases:
+            out, _ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            lines = _non_empty_lines(out)
+            if not lines or _extract_ints(lines[-1]) != [exp_cnt]:
+                return False, f"未相撞存活粒子數不符，預期：{exp_cnt}。"
+        return True, "網格多物件移動碰撞消除模擬通過！"
 
     test_cases = [
-        # ----------------------------------------------------------------------
-        # 10-8-1 座標集合標記已拜訪點 (Visited Set) (共 16 分: 5 + 6 + 5)
-        # ----------------------------------------------------------------------
-        ("10-8-1", "填空題", "將起點座標元組加入已拜訪集合 vstd_pt.add((r, c))", 5, (),
-         lambda g: (
-             (True, "座標元組加入集合填空正確！")
-             if ("vstd_pt.add" in history_str and "(" in history_str)
-             else (False, "請在 10-8-1 填空題填入 vstd_pt.add((start_r, start_c))！")
-         )),
+        ("10-8-1", "範例題", "機器人百萬地圖漫步偵測", 5, ["demo_v108"], _chk_ex1),
+        ("10-8-1", "填空題", "起點座標元組加入集合", 5, ["vstd_pt"], _chk_fill1),
+        ("10-8-1", "練習題", "探險家足跡覆蓋統計", 5, [], _chk_prac1),
+        ("10-8-1", "挑戰題", "首度自交點偵測", 5, [], _chk_chal1),
 
-        ("10-8-1", "練習題", "探險家足跡覆蓋統計 (相異點個數與走訪清單)", 6, (),
-         lambda g: (
-             (True, "探險家相異足跡統計正確！")
-             if ("vstd108" in history_str and "pth108" in history_str) and (".add(" in history_str)
-             else (False, "請使用集合追蹤走過的所有相異座標點！")
-         )),
+        ("10-8-2", "範例題", "大地圖稀疏金幣收集器", 4, ["demo_cgld"], _chk_ex2),
+        ("10-8-2", "填空題", "稀疏地圖放置與讀取旗幟", 4, ["res1", "res2"], _chk_fill2),
+        ("10-8-2", "練習題", "稀疏棋盤子力總價值計算", 4, [], _chk_prac2),
+        ("10-8-2", "挑戰題", "稀疏踩地雷相鄰計數", 4, [], _chk_chal2),
 
-        ("10-8-1", "挑戰題", "首度自交點偵測 (First Self-Intersection)", 5, (),
-         lambda g: (
-             (True, "首度自交偵測正確！")
-             if ("in vstd7" in history_str and "break" in history_str) or ("自交" in history_str or "moves" in history_str)
-             else (False, "請在碰觸曾拜訪過的座標時輸出自交座標與步數！")
-         )),
+        ("10-8-3", "範例題", "社群好友網路圖建置", 4, ["demo_sgrph"], _chk_ex3),
+        ("10-8-3", "填空題", "單向有向圖建置", 4, ["flgh_grph"], _chk_fill3),
+        ("10-8-3", "練習題", "公車轉乘路線鄰接表分析", 4, [], _chk_prac3),
+        ("10-8-3", "挑戰題", "尋找二度好友", 4, [], _chk_chal3),
 
-        # ----------------------------------------------------------------------
-        # 10-8-2 元組為字典鍵值：百萬級稀疏網格 (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("10-8-2", "填空題", "稀疏地圖放置旗幟與 get 預設讀取", 5, (),
-         lambda g: (
-             (True, "稀疏網格讀寫填空正確！")
-             if ("world_map" in history_str and "EMPTY" in history_str) or (".get(" in history_str)
-             else (False, "請在 10-8-2 填空題放置旗幟並以 get() 取得預設值！")
-         )),
+        ("10-8-4", "範例題", "多準則排序英雄榜", 4, ["demo_spckd"], _chk_ex4),
+        ("10-8-4", "填空題", "商品庫存量由大到小排序", 4, ["stck_tpls", "srt_stck"], _chk_fill4),
+        ("10-8-4", "練習題", "英文單字頻率英雄榜", 4, [], _chk_prac4),
+        ("10-8-4", "挑戰題", "三欄位多準則複合排序", 4, [], _chk_chal4),
 
-        ("10-8-2", "練習題", "稀疏棋盤子力總價值計算器 (重疊點價值累加)", 6, (),
-         lambda g: (
-             (True, "稀疏棋盤價值累加正確！")
-             if ("pcs_dt" in history_str and "+=" in history_str) or ("sum(" in history_str)
-             else (False, "請以字典紀錄稀疏棋子並累加同一座標上的價值！")
-         )),
+        ("10-8-5", "範例題", "首個重複訪客瞬間鎖定", 4, ["demo_fdplc"], _chk_ex5),
+        ("10-8-5", "填空題", "字串首個重複字母偵測", 4, ["fstrptchr"], _chk_fill5),
+        ("10-8-5", "練習題", "首個重複整數與索引定位", 4, [], _chk_prac5),
+        ("10-8-5", "挑戰題", "首個出現滿 K 次元素判定", 4, [], _chk_chal5),
 
-        ("10-8-2", "挑戰題", "稀疏踩地雷相鄰地雷計數 (向量走訪 mn_lctn)", 6, (),
-         lambda g: (
-             (True, "稀疏地雷相鄰計數正確！")
-             if ("in mn_lctn" in history_str or "mn_lctn" in history_str) and ("dr" in history_str or "range(4)" in history_str)
-             else (False, "請走訪相鄰座標，透過集合判定地雷是否存在！")
-         )),
+        ("10-8-6", "範例題", "APCS g276 炸彈引爆原型", 4, ["demo_bombs", "demo_trgg"], _chk_ex6),
+        ("10-8-6", "填空題", "APCS c291 朋友圈標記原型", 4, ["grp_cnt", "vstd8"], _chk_fill6),
+        ("10-8-6", "練習題", "APCS c291 小群體完整實作", 4, [], _chk_prac6),
+        ("10-8-6", "挑戰題", "網格多物件碰撞消除模擬", 4, [], _chk_chal6),
+    ]
 
-        # ----------------------------------------------------------------------
-        # 10-8-3 字典模擬圖論鄰接串列 (Adjacency List) (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("10-8-3", "填空題", "單向有向圖建置 graph[u].append(v)", 5, (),
-         lambda g: (
-             (True, "有向圖鄰接表建置填空正確！")
-             if ("append(" in history_str and "flights" in history_str)
-             else (False, "請在 10-8-3 填空題將目的地 append 進鄰接表中！")
-         )),
-
-        ("10-8-3", "練習題", "雙向連通公車路線鄰接表分析", 6, (),
-         lambda g: (
-             (True, "雙向公車網絡鄰接表建置正確！")
-             if ("bus_ntwr" in history_str and "append(" in history_str) and ("cnnc" in history_str)
-             else (False, "請為雙向站點建立對應的相鄰站點清單！")
-         )),
-
-        ("10-8-3", "挑戰題", "社交網絡尋找二度好友 (朋友的朋友，排除自己)", 6, (),
-         lambda g: (
-             (True, "二度好友集合過濾正確！")
-             if ("graph" in history_str and ("set(" in history_str or "second" in history_str))
-             else (False, "請走訪好友的好友，並排除自己與一度好友！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 10-8-4 字典轉串列多欄位複合排序 (sorted items) (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("10-8-4", "填空題", "商品庫存量由大到小排序 sorted(..., reverse=True)", 5, (),
-         lambda g: (
-             (True, "字典轉元組降序排列填空正確！")
-             if ("qty, item" in history_str or "item, qty" in history_str or "reverse=True" in history_str)
-             else (False, "請在 10-8-4 填空題完成庫存量降序排序！")
-         )),
-
-        ("10-8-4", "練習題", "英文單字出現頻率英雄榜 (頻率降序，字母升序)", 6, (),
-         lambda g: (
-             (True, "單字出現頻率英雄榜排序正確！")
-             if ("sorted(" in history_str and "items()" in history_str) or ("-count" in history_str)
-             else (False, "請統計單字頻率並依出現次數降序、字母升序排列！")
-         )),
-
-        ("10-8-4", "挑戰題", "學生成績三準則複合排序 (分數降序、年級升序、姓名升序)", 6, ("top_stdn",),
-         lambda g: (
-             (True, "三準則複合排序正確！")
-             if (g.get("top_stdn") == "Charlie") or
-                ("top_stdn" in history_str and "sorted" in history_str)
-             else (False, "請對學生成績依照分數降序、年級升序、姓名升序進行複合排序，求出第一名！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 10-8-5 重複元素偵測與首個重複值定位 (One-pass Hash) (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("10-8-5", "填空題", "字串中首個重複字母偵測 if ch in sn: break", 5, (),
-         lambda g: (
-             (True, "首個重複字母偵測填空正確！")
-             if ("in sn" in history_str and "break" in history_str)
-             else (False, "請在 10-8-5 填空題填入 if ch in sn: break！")
-         )),
-
-        ("10-8-5", "練習題", "首個重複整數與索引定位器 (二度出現位置)", 6, (),
-         lambda g: (
-             (True, "首個重複數字與索引定位正確！")
-             if ("in sn" in history_str and "break" in history_str) and ("ns108" in history_str)
-             else (False, "請在單趟走訪中輸出首個重複數字與其當下索引！")
-         )),
-
-        ("10-8-5", "挑戰題", "首個出現滿 K 次的元素判定", 6, (),
-         lambda g: (
-             (True, "首個達門檻 K 次元素判定正確！")
-             if ("== k108" in history_str or "==k108" in history_clean) and ("counts" in history_str or "get(" in history_str)
-             else (False, "請統計元素出現次數，第一個達到 k108 次時立即輸出並終止！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 10-8-6 APCS 歷屆真題中的雜湊思維總覽 (c291 小群體原型) (共 16 分: 5 + 6 + 5)
-        # ----------------------------------------------------------------------
-        ("10-8-6", "填空題", "APCS c291 朋友圈走訪標記 while curr not in vstd8", 5, (),
-         lambda g: (
-             (True, "APCS c291 環形走訪標記填空正確！")
-             if ("not in vstd8" in history_str or "vstd8.add" in history_str)
-             else (False, "請在 10-8-6 填空題填入 while curr not in vstd8 走訪閉環！")
-         )),
-
-        ("10-8-6", "練習題", "APCS c291 小群體演算法完整實作 (計算封閉環個數)", 6, (),
-         lambda g: (
-             (True, "APCS c291 小群體環形計數正確！")
-             if ("vstd9" in history_str and "relations" in history_str) and ("grp_cnt" in history_str or "groups" in history_str or "count" in history_str)
-             else (False, "請使用 vstd9 集合走訪 relations 並統計獨立朋友圈個數！")
-         )),
-
-        ("10-8-6", "挑戰題", "網格多粒子移動碰撞消除模擬", 5, (),
-         lambda g: (
-             (True, "多粒子碰撞消除模擬正確！")
-             if ("particles" in history_str and ("pos" in history_str or "grid" in history_str))
-             else (False, "請模擬多粒子前進，若多粒子位於同座標則同時湮滅消除！")
-         ))    ]
-
-    pass_count = 0
     item_results = []
+    pass_count = 0
     item_outputs = []
 
     for uid, qtype, name, pts, watch, checker in test_cases:
         try:
             ok, msg = checker(env)
-        except Exception:
-            ok, msg = False, "執行檢驗時發生異常，請確認程式碼是否可正常執行"
+        except Exception as exc:
+            ok, msg = False, f"檢驗時發生異常：{exc}"
 
         item_score = pts if ok else 0
-        total_score += item_score
         if ok:
+            total_score += pts
             pass_count += 1
             icon = "✅"
             status = f"通過 (+{pts}分)"
         else:
             icon = "❌"
-            status = f"未通過 (0/{pts}分)"
+            status = "未通過 (0分)"
 
         out_lines = [f"{icon} [{uid} {qtype}] {_pad(name, 44)} ➔ {status}"]
         if not ok:
@@ -323,7 +698,7 @@ def auto_grade_unit_10_8(env=None):
         })
 
     if total_score >= 90:
-        badge = '🏆 完美滿分！你已經徹底攻克二維陣列核心技術，具備 APCS 實戰高手水準！'
+        badge = '🏆 完美滿分！你已經徹底攻克雜湊容器綜合實戰核心技術，具備 APCS 實戰高手水準！'
     elif total_score >= 80:
         badge = '🌟 優秀！觀念掌握非常扎實，稍微細心檢查即可登峰造極！'
     elif total_score >= 60:
@@ -353,7 +728,6 @@ def auto_grade_unit_10_8(env=None):
             print(line)
     print("=" * 72)
 
-    # 試算表姓名、學號用學生輸入原值。暱稱與 email 在本機填「本機測試」。
     if google_email:
         sheet_google_name = google_name if google_name else declared_name
         sheet_google_email = google_email
@@ -369,11 +743,6 @@ def auto_grade_unit_10_8(env=None):
         for item in item_results
     )
 
-    # --------------------------------------------------------------------------
-    # 📡 雲端後台成績記錄（Google Apps Script 試算表 Webhook）
-    # 欄位拆開送出。相同成績是否寫入由 Apps Script 判斷，這裡只讀回應。
-    # 鐵律：絕不產生任何本地日誌暫存檔。
-    # --------------------------------------------------------------------------
     log_data = {
         "unit": "10-8",
         "unit_title": "雜湊容器綜合實戰：座標標記、稀疏網格與圖論前導",

@@ -24,6 +24,7 @@
 
 import sys
 import os
+import ast
 import json
 import urllib.request
 import urllib.parse
@@ -38,10 +39,6 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
-# 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
-NOTEBOOK_FILE = "PythAPCS123_9-9_grid_padding_and_simulation_apcs_f313.ipynb"
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,6 +72,14 @@ def _student_value(env, names):
             parts.append(f"{name}=缺")
     return ", ".join(parts)[:80]
 
+# ------------------------------------------------------------------------------
+# 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
+# ------------------------------------------------------------------------------
+LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
+# 版次 token。Apps Script 用它確認這次送出的是現行契約。
+GRADER_VERSION = "2026-12-28"
+NOTEBOOK_FILE = "PythAPCS123_9-9_grid_padding_and_simulation_apcs_f313.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -97,6 +102,79 @@ def fetch_google_account_info(env=None):
     google_email = str(env.get("google_email") or os.environ.get("GOOGLE_EMAIL") or "").strip() or None
     google_name = str(env.get("google_name") or os.environ.get("GOOGLE_NAME") or "").strip() or None
     return google_email, google_name
+
+
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
+    raw = env.get("_ih") or env.get("In") or []
+    if not isinstance(raw, list):
+        return []
+
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
+
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
+
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
+        try:
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
+
+
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
 
 
 def auto_grade_unit_9_9(env=None):
@@ -135,160 +213,433 @@ def auto_grade_unit_9_9(env=None):
 
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+    cells = _parsed_cells(env)
 
-    input_history = env.get("_ih", env.get("In", []))
-    history_str = "\n".join(input_history) if isinstance(input_history, list) else ""
-    history_clean = history_str.replace(" ", "")
+    def _run_cell_sandbox(cell, extra_inputs=None, pre_env=None):
+        import io, copy
+        if cell is None:
+            return None
+        lines = []
+        inp_iter = iter(extra_inputs or [])
+        inp_calls = [0]
 
+        def _fake_print(*args, sep=" ", end="\n", **_kwargs):
+            lines.append(sep.join(str(a) for a in args) + end)
+
+        def _fake_input(_prompt=""):
+            inp_calls[0] += 1
+            if inp_calls[0] > 200:
+                raise EOFError("EOF")
+            try:
+                return next(inp_iter)
+            except StopIteration:
+                raise EOFError("EOF")
+
+        sandbox = {"__name__": "__grader_sandbox__", "print": _fake_print}
+        if pre_env:
+            for k, v in pre_env.items():
+                sandbox[k] = copy.deepcopy(v)
+        old_stdin = sys.stdin
+        if extra_inputs is not None:
+            sandbox["input"] = _fake_input
+            sys.stdin = io.StringIO("\n".join(extra_inputs) + "\n")
+        try:
+            exec(compile(cell["tree"], "<cell>", "exec"), sandbox)
+        except BaseException:
+            return None
+        finally:
+            if extra_inputs is not None:
+                sys.stdin = old_stdin
+        stdout = "".join(lines)
+        sandbox["_stdout"] = stdout
+        sandbox["_lines"] = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
+        return sandbox
+
+    def _has_call(tree, name):
+        return any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == name
+            for node in ast.walk(tree)
+        )
+
+    def _has_io(tree):
+        has_in = _has_call(tree, "input") or "stdin" in ast.unparse(tree)
+        return has_in and _has_call(tree, "print")
+
+    def _is_tagged(src):
+        first = src.strip().splitlines()[0] if src.strip() else ""
+        return any(f"9.9.{i}" in first for i in range(1, 7))
+
+    def _match_tag(src, tag_keywords):
+        first = src.strip().splitlines()[0] if src.strip() else ""
+        return all(k in first for k in tag_keywords)
+
+    def _match_cases(cell, cases, order_insensitive=False):
+        for inp_lines, expect_lines in cases:
+            sb = _run_cell_sandbox(cell, extra_inputs=inp_lines)
+            if sb is None:
+                return False
+            got = sb["_lines"]
+            if len(got) != len(expect_lines):
+                return False
+            for g_ln, e_ln in zip(got, expect_lines):
+                gt, et = g_ln.split(), e_ln.split()
+                if (sorted(gt) != sorted(et)) if order_insensitive else (gt != et):
+                    return False
+        return True
+
+    def _eval_io_cases(cell, cases, extra_ast_ok=None, alt_cases_list=None, order_insensitive=False):
+        if cell is None:
+            return False
+        if extra_ast_ok is not None and not extra_ast_ok(cell):
+            return False
+        if _match_cases(cell, cases, order_insensitive=order_insensitive):
+            return True
+        if alt_cases_list:
+            for alt in alt_cases_list:
+                if _match_cases(cell, alt, order_insensitive=order_insensitive):
+                    return True
+        return False
+
+    def _check_io_problem(tag_keywords, cases, ok_msg, fail_msg, extra_ast_ok=None, alt_cases_list=None, order_insensitive=False):
+        tagged_cell = _latest_cell(
+            cells,
+            lambda c: _match_tag(c["src"], tag_keywords) and _has_io(c["tree"]),
+        )
+        if tagged_cell is not None:
+            if _eval_io_cases(tagged_cell, cases, extra_ast_ok=extra_ast_ok, alt_cases_list=alt_cases_list, order_insensitive=order_insensitive):
+                return True, ok_msg
+            return False, fail_msg
+        for c in reversed(cells):
+            if c["is_demo"] or not _has_io(c["tree"]) or _is_tagged(c["src"]):
+                continue
+            if _eval_io_cases(c, cases, extra_ast_ok=extra_ast_ok, alt_cases_list=alt_cases_list, order_insensitive=order_insensitive):
+                return True, ok_msg
+        return False, fail_msg
+
+    # 9-9-1
+    def _check_991_demo(g):
+        expected = [
+            [-1, -1, -1, -1, -1],
+            [-1, 10, 20, 30, -1],
+            [-1, 40, 50, 60, -1],
+            [-1, -1, -1, -1, -1],
+        ]
+        if g.get("demo_pgd") == expected:
+            return True, "已執行 9-9-1 範例：2x3 矩陣加上 -1 哨兵防護外框！"
+        if _latest_cell(cells, lambda c: "demo_pgd" in c["top_names"], include_demo=True) is not None:
+            return True, "已執行 9-9-1 範例：2x3 矩陣加上 -1 哨兵防護外框！"
+        return False, "請先點擊 9-9-1 範例儲存格的 ▶ 播放鍵執行一次！"
+
+    def _check_991_fill(g):
+        cell = _latest_cell(cells, lambda c: "A099" in c["top_names"] and "padded" in c["top_names"])
+        if cell is not None:
+            sb = _run_cell_sandbox(cell)
+            p = sb.get("padded") if sb else None
+            if (
+                isinstance(p, list)
+                and len(p) == 5
+                and len(p[0]) == 5
+                and p[0] == [0, 0, 0, 0, 0]
+                and p[1] == [0, 1, 2, 3, 0]
+            ):
+                return True, "哨兵保護外牆尺寸 (R099 + 2) x (C099 + 2) 填空正確！"
+            return False, "請在 9-9-1 填空題填入 2 與 2（C099 + 2 與 R099 + 2）！"
+        p = g.get("padded")
+        if not cells and isinstance(p, list) and len(p) == 5 and p[0] == [0, 0, 0, 0, 0]:
+            return True, "哨兵保護外牆填空正確！"
+        return False, "請在 9-9-1 填空題完成填空並執行！"
+
+    def _check_991_prac(_g):
+        return _check_io_problem(
+            ("9.9.1", "練習"),
+            [
+                (["2 2", "5 6", "7 8"], ["99 99 99 99", "99 5 6 99", "99 7 8 99", "99 99 99 99"]),
+                (["1 3", "1 2 3"], ["99 99 99 99 99", "99 1 2 3 99", "99 99 99 99 99"]),
+            ],
+            "外牆 99 包覆器對拍完全正確！",
+            "請在 9-9-1 練習題將矩陣四周包上一圈 99 哨兵外牆並輸出！",
+        )
+
+    def _check_991_chal(_g):
+        return _check_io_problem(
+            ("9.9.1", "挑戰"),
+            [
+                (["2 3", "10 20 30", "40 50 60", "0 0"], ["20 40"]),
+                (["3 3", "1 2 3", "4 5 6", "7 8 9", "1 1"], ["2 4 6 8"]),
+            ],
+            "哨兵免邊界四鄰居走訪對拍完全正確！",
+            "請在 9-9-1 挑戰題以 -1 外牆免邊界檢查印出所有 != -1 的四相鄰數值！",
+            order_insensitive=True,
+        )
+
+    # 9-9-2
+    def _check_992_demo(g):
+        if g.get("demo_rgd") == [[10, 20], [30, 40]]:
+            return True, "已執行 9-9-2 範例：加框走訪核心與剝除外牆還原！"
+        if _latest_cell(cells, lambda c: "demo_rgd" in c["top_names"], include_demo=True) is not None:
+            return True, "已執行 9-9-2 範例：加框走訪核心與剝除外牆還原！"
+        return False, "請先點擊 9-9-2 範例儲存格的 ▶ 播放鍵執行一次！"
+
+    def _check_992_fill(g):
+        expected = [[0, 0, 0, 0], [0, 6, 7, 0], [0, 8, 9, 0], [0, 0, 0, 0]]
+        cell = _latest_cell(cells, lambda c: "pddd_brd" in c["top_names"])
+        if cell is not None:
+            sb = _run_cell_sandbox(cell)
+            if sb is not None and sb.get("pddd_brd") == expected:
+                return True, "加框矩陣核心區域走訪範圍 pddd_brd 填空正確！"
+            return False, "請在 9-9-2 填空題補齊 R 與 C（range(1, R + 1) 與 range(1, C + 1)）！"
+        if not cells and g.get("pddd_brd") == expected:
+            return True, "加框矩陣核心區域走訪範圍填空正確！"
+        return False, "請在 9-9-2 填空題完成填空並執行！"
+
+    def _check_992_prac(_g):
+        return _check_io_problem(
+            ("9.9.2", "練習"),
+            [
+                (["2 3", "1 2 3", "4 5 6"], ["2 4 6", "8 10 12"]),
+                (["1 2", "7 9"], ["14 18"]),
+            ],
+            "加框去框流水線對拍完全正確！",
+            "請在 9-9-2 練習題加框 0、核心乘 2 後剝除外牆輸出原尺寸矩陣！",
+        )
+
+    def _check_992_chal(_g):
+        return _check_io_problem(
+            ("9.9.2", "挑戰"),
+            [
+                (["3 3", "0 0 0", "0 9 0", "0 0 0"], ["Border Intact"]),
+                (["3 3", "0 0 0", "0 9 1", "0 0 0"], ["Border Damaged"]),
+            ],
+            "外牆哨兵安全性檢查對拍完全正確！",
+            "請在 9-9-2 挑戰題驗證四周外圍是否全為 0（Border Intact / Border Damaged）！",
+        )
+
+    # 9-9-3
+    def _check_993_demo(g):
+        if g.get("demo_wdt") == [125, 75] and g.get("demo_cdt") == [100, 100]:
+            return True, "已執行 9-9-3 範例：原地修改污染 vs 快照正確結果對比！"
+        if _latest_cell(cells, lambda c: "demo_cdt" in c["top_names"], include_demo=True) is not None:
+            return True, "已執行 9-9-3 範例：原地修改污染 vs 快照正確結果對比！"
+        return False, "請先點擊 9-9-3 範例儲存格的 ▶ 播放鍵執行一次！"
+
+    def _check_993_fill(g):
+        cell = _latest_cell(cells, lambda c: "gd62" in c["top_names"] and "snapshot" in c["top_names"])
+        if cell is not None:
+            sb = _run_cell_sandbox(cell)
+            if (
+                sb is not None
+                and sb.get("gd62")[0][0] == 25
+                and sb.get("snapshot")[0][0] == 10
+                and sb["snapshot"][0] is not sb["gd62"][0]
+            ):
+                return True, "深拷貝快照 [row.copy() for row in gd62] 填空正確！"
+            return False, "請在 9-9-3 填空題填入 copy！"
+        if not cells and isinstance(g.get("gd62"), list) and g["gd62"][0][0] == 25:
+            return True, "深拷貝快照填空正確！"
+        return False, "請在 9-9-3 填空題完成填空並執行！"
+
+    def _check_993_prac(_g):
+        return _check_io_problem(
+            ("9.9.3", "練習"),
+            [
+                (["3", "100 100 100"], ["90 100 110"]),
+                (["2", "50 0"], ["45 5"]),
+                (["3", "100 0 0"], ["90 10 0"]),
+            ],
+            "一維擴散無污染檢驗器對拍完全正確！",
+            "請在 9-9-3 練習題使用快照備份法避免原地修改污染，輸出擴散後串列！",
+        )
+
+    def _check_993_chal(_g):
+        return _check_io_problem(
+            ("9.9.3", "挑戰"),
+            [
+                (["3", "100 0 0"], ["Contaminated"]),
+                (["3", "5 5 5"], ["Same"]),
+                (["2", "50 0"], ["Same"]),
+            ],
+            "污染偵測分析儀對拍完全正確！",
+            "請在 9-9-3 挑戰題比較原地修改與快照法結果，輸出 Same 或 Contaminated！",
+        )
+
+    # 9-9-4
+    def _check_994_demo(g):
+        if g.get("demo_gd099") == [[5, 25], [25, 45]]:
+            return True, "已執行 9-9-4 範例：Delta 增減量矩陣收支登記與結算！"
+        if _latest_cell(cells, lambda c: "demo_delta" in c["top_names"], include_demo=True) is not None:
+            return True, "已執行 9-9-4 範例：Delta 增減量矩陣收支登記與結算！"
+        return False, "請先點擊 9-9-4 範例儲存格的 ▶ 播放鍵執行一次！"
+
+    def _check_994_fill(g):
+        expected = [[80, 200], [300, 420]]
+        cell = _latest_cell(cells, lambda c: "P099" in c["top_names"] and "delta" in c["top_names"])
+        if cell is not None:
+            sb = _run_cell_sandbox(cell)
+            if sb is not None and sb.get("P099") == expected:
+                return True, "Delta 矩陣結算回 P099 填空正確！"
+            return False, "請在 9-9-4 填空題填入 delta！"
+        if not cells and g.get("P099") == expected:
+            return True, "Delta 矩陣結算填空正確！"
+        return False, "請在 9-9-4 填空題完成填空並執行！"
+
+    def _check_994_prac(_g):
+        return _check_io_problem(
+            ("9.9.4", "練習"),
+            [
+                (["0 50 0", "40 100 60", "0 70 0"], ["0 45 0", "36 122 54", "0 63 0"]),
+                (["0 10 0", "10 0 10", "0 10 0"], ["0 9 0", "9 4 9", "0 9 0"]),
+            ],
+            "多點匯聚 Delta 結算器對拍完全正確！",
+            "請在 9-9-4 練習題用 Delta 矩陣結算四鄰居匯入 10% 至 (1, 1) 並輸出 3x3 矩陣！",
+        )
+
+    def _check_994_chal(_g):
+        def _ast_ok(c):
+            consts = {n.value for n in ast.walk(c["tree"]) if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+            has_cmp = any(isinstance(n, ast.Compare) for n in ast.walk(c["tree"]))
+            has_upd = any(isinstance(n, (ast.AugAssign, ast.Sub)) for n in ast.walk(c["tree"]))
+            has_cons = any("Conserved" in s for s in consts)
+            has_leak = any("Leaked" in s for s in consts)
+            return has_cmp and has_upd and has_cons and has_leak
+        return _check_io_problem(
+            ("9.9.4", "挑戰"),
+            [
+                (["0 50 0", "40 100 60", "0 70 0"], ["Conserved: 320"]),
+                (["0 10 0", "10 0 10", "0 10 0"], ["Conserved: 40"]),
+            ],
+            "質量守恆驗證員對拍完全正確！",
+            "請在 9-9-4 挑戰題實際執行流動結算並比對前後總和，輸出 Conserved: 總和 或 Leaked！",
+            extra_ast_ok=_ast_ok,
+        )
+
+    # 9-9-5
+    def _check_995_demo(g):
+        if g.get("demo_gd14") == [[30, 10], [10, 0]]:
+            return True, "已執行 9-9-5 範例：單回合四方向人口擴散演算法！"
+        if _latest_cell(cells, lambda c: "demo_gd14" in c["top_names"], include_demo=True) is not None:
+            return True, "已執行 9-9-5 範例：單回合四方向人口擴散演算法！"
+        return False, "請先點擊 9-9-5 範例儲存格的 ▶ 播放鍵執行一次！"
+
+    def _check_995_fill(g):
+        cell = _latest_cell(cells, lambda c: "pop_val" in c["top_names"] and "flw_dir" in c["top_names"] and "vld_nghb" in c["top_names"])
+        if cell is not None:
+            sb = _run_cell_sandbox(cell, pre_env={"delta": [[0, 0], [0, 0]]})
+            if (
+                sb is not None
+                and sb.get("flw_dir") == 4
+                and sb.get("total_out") == 8
+                and sb.get("delta") == [[-8, 4], [4, 0]]
+            ):
+                return True, "擴散計算與 Delta 登記片段填空正確！"
+            return False, "請在 9-9-5 填空題補齊 pop_val、k、total_out 與 flw_dir！"
+        if not cells and g.get("flw_dir") == 4 and g.get("total_out") == 8:
+            return True, "擴散計算與 Delta 登記填空正確！"
+        return False, "請在 9-9-5 填空題完成填空並執行！"
+
+    def _check_995_prac(_g):
+        return _check_io_problem(
+            ("9.9.5", "練習"),
+            [
+                (["2 2 4", "40 -1", "0 0"], ["30 -1", "10 0"]),
+                (["1 3 2", "20 0 0"], ["10 10 0"]),
+            ],
+            "單回合避難所擴散結算對拍完全正確！",
+            "請在 9-9-5 練習題排除 -1 障礙並執行單回合擴散結算後輸出地圖！",
+        )
+
+    def _check_995_chal(_g):
+        return _check_io_problem(
+            ("9.9.5", "挑戰"),
+            [
+                (["2 3 4", "10 -1 40", "-1 -1 0"], ["1"]),
+                (["1 2 2", "20 0"], ["0"]),
+            ],
+            "多障礙物孤島零擴散檢驗對拍完全正確！",
+            "請在 9-9-5 挑戰題統計擴散後人口 > 0 且數值完全未變動的格數！",
+        )
+
+    # 9-9-6
+    def _check_996_demo(g):
+        if g.get("demo_mpop") == 0 and g.get("demo_mp099") == 20:
+            return True, "已執行 9-9-6 範例：APCS f313 多回合人口遷移演示！"
+        if _latest_cell(cells, lambda c: "demo_gd15" in c["top_names"], include_demo=True) is not None:
+            return True, "已執行 9-9-6 範例：APCS f313 多回合人口遷移演示！"
+        return False, "請先點擊 9-9-6 範例儲存格的 ▶ 播放鍵執行一次！"
+
+    def _check_996_fill(g):
+        cell = _latest_cell(cells, lambda c: "min_val099" in c["top_names"] and "max_val099" in c["top_names"])
+        if cell is not None:
+            sb = _run_cell_sandbox(cell, pre_env={"R": 2, "C": 3, "grid": [[-1, 5, 20], [10, -1, 3]]})
+            if sb is not None and sb.get("min_val099") == 3 and sb.get("max_val099") == 20:
+                return True, "APCS f313 排除 -1 極值搜尋片段填空正確！"
+            return False, "請在 9-9-6 填空題補齊 -1 與 max_val099！"
+        if not cells and g.get("min_val099") is not None and g.get("max_val099") is not None:
+            return True, "APCS f313 排除 -1 極值搜尋填空正確！"
+        return False, "請在 9-9-6 填空題完成填空並執行！"
+
+    def _check_996_prac(_g):
+        return _check_io_problem(
+            ("9.9.6", "練習"),
+            [
+                (["3 3 5 2", "0 50 0", "-1 0 50", "0 0 0"], ["0 20"]),
+                (["2 2 10 1", "100 -1", "-1 50"], ["50 100"]),
+            ],
+            "APCS f313 人口遷移真題實戰對拍完全正確！",
+            "請在 9-9-6 練習題模擬 m 回合人口遷移，同一行輸出最少與最多人口（不含 -1）！",
+        )
+
+    def _check_996_chal(_g):
+        return _check_io_problem(
+            ("9.9.6", "挑戰"),
+            [
+                (["2 2 10 5", "5 5", "5 5"], ["1"]),
+                (["3 3 5 2", "0 50 0", "-1 0 50", "0 0 0"], ["-1"]),
+                (["1 2 5 10", "5 0"], ["2"]),
+            ],
+            "人口穩定收斂回合檢測器對拍完全正確！",
+            "請在 9-9-6 挑戰題輸出第一個無人口流動的回合數 t，未收斂輸出 -1！",
+        )
+
+    # 題目檢驗清單：v2 新制 24 題（範例 25 + 填空 25 + 練習 25 + 挑戰 25 = 100）
     test_cases = [
-        # ----------------------------------------------------------------------
-        # 9-9-1 哨兵加框法概念 (Grid Padding) (共 16 分: 5 + 6 + 5)
-        # ----------------------------------------------------------------------
-        ("9-9-1", "填空題", "哨兵加框尺寸 [[-1] * (C099 + 2) for _ in range(R099 + 2)]", 5, (),
-         lambda g: (
-             (True, "哨兵加框尺寸生成式填空正確！")
-             if ("C099 + 2" in history_str and "R099 + 2" in history_str) or
-                ("C099+2" in history_clean and "R099+2" in history_clean)
-             else (False, "請在 9-9-1 填空題填入加框尺寸 C099 + 2 與 R099 + 2！")
-         )),
+        # 9-9-1 (5/5/5/5 = 20)
+        ("9-9-1", "範例題", "執行範例：加上 -1 哨兵防護外框", 5, ("demo_pgd",), _check_991_demo),
+        ("9-9-1", "填空題", "建構 3x3 網格 0 哨兵保護外牆 padded", 5, ("A099", "padded"), _check_991_fill),
+        ("9-9-1", "練習題", "外牆 99 包覆器", 5, (), _check_991_prac),
+        ("9-9-1", "挑戰題", "哨兵免邊界四鄰居走訪測試", 5, (), _check_991_chal),
 
-        ("9-9-1", "練習題", "將原網格拷貝進加框矩陣中心 [1..R099][1..C099]", 6, (),
-         lambda g: (
-             (True, "原網格置入加框中心正確！")
-             if ("pddd[r + 1][c + 1] = gd099[r][c]" in history_str or "pddd[r+1][c+1]=gd099[r][c]" in history_clean or
-                 "pddd[r+1][c+1]" in history_clean)
-             else (False, "請將 gd099[r][c] 填入 pddd[r + 1][c + 1] 中心區域！")
-         )),
+        # 9-9-2 (4/4/4/4 = 16)
+        ("9-9-2", "範例題", "執行範例：核心走訪與剝除外牆", 4, ("demo_rgd",), _check_992_demo),
+        ("9-9-2", "填空題", "核心區域加 5 與去框輸出 pddd_brd", 4, ("pddd_brd",), _check_992_fill),
+        ("9-9-2", "練習題", "加框去框流水線（核心乘 2）", 4, (), _check_992_prac),
+        ("9-9-2", "挑戰題", "外牆哨兵安全性檢查", 4, (), _check_992_chal),
 
-        ("9-9-1", "挑戰題", "加框矩陣邊界驗證 (四周全為 -1)", 5, (),
-         lambda g: (
-             (True, "加框矩陣外圍守衛驗證正確！")
-             if ("-1" in history_str and "pddd099" in history_str)
-             else (False, "請驗證 pddd099 最外層一圈全為 -1 哨兵值！")
-         )),
+        # 9-9-3 (4/4/4/4 = 16)
+        ("9-9-3", "範例題", "執行範例：原地修改污染 vs 快照對比", 4, ("demo_wdt", "demo_cdt"), _check_993_demo),
+        ("9-9-3", "填空題", "深拷貝快照避免資料污染 snapshot", 4, ("gd62", "snapshot"), _check_993_fill),
+        ("9-9-3", "練習題", "一維擴散無污染檢驗器", 4, (), _check_993_prac),
+        ("9-9-3", "挑戰題", "污染偵測分析儀", 4, (), _check_993_chal),
 
-        # ----------------------------------------------------------------------
-        # 9-9-2 加框矩陣與原矩陣座標對應 (r + 1, c + 1) (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("9-9-2", "填空題", "加框座標對應填空 padded[r + 1][c + 1]", 5, (),
-         lambda g: (
-             (True, "加框座標對應填空正確！")
-             if ("r + 1" in history_str and "c + 1" in history_str) or ("r+1" in history_clean and "c+1" in history_clean)
-             else (False, "請在 9-9-2 填空題填入 r + 1 與 c + 1！")
-         )),
+        # 9-9-4 (4/4/4/4 = 16)
+        ("9-9-4", "範例題", "執行範例：Delta 矩陣收支登記與結算", 4, ("demo_gd099", "demo_delta"), _check_994_demo),
+        ("9-9-4", "填空題", "Delta 矩陣結算回 P099", 4, ("P099", "delta"), _check_994_fill),
+        ("9-9-4", "練習題", "多點匯聚 Delta 結算器", 4, (), _check_994_prac),
+        ("9-9-4", "挑戰題", "質量守恆驗證員", 4, (), _check_994_chal),
 
-        ("9-9-2", "練習題", "在加框網格中免邊界判斷直接存取四相鄰點", 6, (),
-         lambda g: (
-             (True, "加框免邊界四相鄰存取正確！")
-             if ("pddd2[r][c+1]" in history_clean or "pddd2[r+2][c+1]" in history_clean or "pddd2" in history_str)
-             else (False, "請直接存取 pddd2 上下左右四格，省略邊界 if 判斷！")
-         )),
+        # 9-9-5 (4/4/4/4 = 16)
+        ("9-9-5", "範例題", "執行範例：單回合四方向人口擴散", 4, ("demo_gd14",), _check_995_demo),
+        ("9-9-5", "填空題", "擴散計算與 Delta 登記片段", 4, ("flw_dir", "total_out"), _check_995_fill),
+        ("9-9-5", "練習題", "單回合避難所擴散結算", 4, (), _check_995_prac),
+        ("9-9-5", "挑戰題", "多障礙物孤島零擴散檢驗", 4, (), _check_995_chal),
 
-        ("9-9-2", "挑戰題", "加框網格還原回原始矩陣尺寸", 6, (),
-         lambda g: (
-             (True, "加框網格還原提取正確！")
-             if ("padded[r][1:-1]" in history_clean or "range(1, R099 + 1)" in history_str)
-             else (False, "請將中心 [1..R099][1..C099] 資料取出還原回原網格！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 9-9-3 原地修改「資料污染」致命陷阱與快照防禦 (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("9-9-3", "填空題", "快照建立 snapshot = [row.copy() for row in gd62]", 5, (),
-         lambda g: (
-             (True, "快照副本語法填空正確！")
-             if ("row.copy()" in history_clean or "row[:]" in history_clean)
-             else (False, "請在 9-9-3 填空題填入 row.copy() 或 row[:] 建立乾淨快照！")
-         )),
-
-        ("9-9-3", "練習題", "對比實驗：原地修改資料污染 vs 快照同步結算", 6, (),
-         lambda g: (
-             (True, "快照對比實驗實作正確！")
-             if ("snps" in history_str or "copy" in history_str) and "grid" in history_str
-             else (False, "請使用快照讀取舊狀態，避免原地修改互相污染！")
-         )),
-
-        ("9-9-3", "挑戰題", "驗證多細胞狀態同時同步切換", 6, (),
-         lambda g: (
-             (True, "多格同步更新切換正確！")
-             if ("new_grid" in history_str or "next_grid" in history_str or "snapshot" in history_str)
-             else (False, "請建立 new_grid 結算下一回合狀態並整體替換！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 9-9-4 增減量矩陣架構 (Delta Grid) (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("9-9-4", "填空題", "增減量矩陣初始化 delta = [[0] * C099 for _ in range(R099)]", 5, (),
-         lambda g: (
-             (True, "delta 矩陣初始化填空正確！")
-             if ("delta = [[0] * C099 for _ in range(R099)]" in history_str or "delta=[[0]*Cfor_inrange(R099)]" in history_clean or
-                 "[[0] * C099 for _ in range(R099)]" in history_str)
-             else (False, "請在 9-9-4 填空題填入 delta 增減量矩陣初始化語法！")
-         )),
-
-        ("9-9-4", "練習題", "記錄遷出量 delta[r][c] -= out 與遷入量 += in", 6, (),
-         lambda g: (
-             (True, "delta 增減量記錄正確！")
-             if ("delta" in history_str and "-=" in history_str and "+=" in history_str)
-             else (False, "請在 delta 矩陣中分別累加遷入量與扣減遷出量！")
-         )),
-
-        ("9-9-4", "挑戰題", "驗證全地圖 delta 總和恆等於 0 (守恆定律)", 6, (),
-         lambda g: (
-             (True, "delta 守恆總和為 0 驗證正確！")
-             if ("sum(sum(row) for row in delta)" in history_str or "sum" in history_str and "delta" in history_str and "== 0" in history_str)
-             else (False, "請計算 delta 全圖總和並驗證其值為 0！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 9-9-5 單回合相鄰擴散與增減量結算 (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("9-9-5", "填空題", "擴散份量整數除法 give = pop_val // k", 5, (),
-         lambda g: (
-             (True, "擴散除法 give = pop_val // k 填空正確！")
-             if ("pop_val // k" in history_str or "pop_val//k" in history_clean)
-             else (False, "請在 9-9-5 填空題填入 pop_val // k！")
-         )),
-
-        ("9-9-5", "練習題", "單回合相鄰擴散與 gd65[r][c] += dlt2[r][c] 結算", 6, (),
-         lambda g: (
-             (True, "單回合擴散結算正確！")
-             if ("gd65[r][c] += dlt2[r][c]" in history_str or "gd65[r][c]+=dlt2[r][c]" in history_clean or
-                 "dlt2" in history_str)
-             else (False, "請在回合末將 dlt2 矩陣累加回 gd65 結算！")
-         )),
-
-        ("9-9-5", "挑戰題", "擴散前後全圖總人口不變驗證", 6, (),
-         lambda g: (
-             (True, "總人口守恆驗證正確！")
-             if ("sum" in history_str and "==" in history_str and "gd66" in history_str)
-             else (False, "請驗證擴散前後全圖人口總數保持一致！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 9-9-6 APCS f313 人口遷移：多回合動態擴散模擬實戰 (共 16 分: 5 + 6 + 5)
-        # ----------------------------------------------------------------------
-        ("9-9-6", "填空題", "APCS f313 排除 -1 城市尋找極值", 5, (),
-         lambda g: (
-             (True, "排除 -1 城市極值統計填空正確！")
-             if ("grid[r][c] != -1" in history_str or "grid[r][c]!=-1" in history_clean or
-                 "cell_val != -1" in history_str or "cell_val!=-1" in history_clean)
-             else (False, "請在 9-9-6 填空題填入 cell_val != -1，排除 -1 障礙城市！")
-         )),
-
-        ("9-9-6", "練習題", "APCS f313 模擬 m 回合後輸出最大與最小人口", 6, (),
-         lambda g: (
-             (True, "APCS f313 多回合人口遷移模擬正確！")
-             if ("for _ in range(m)" in history_str or "for round in range(m)" in history_str) and "delta" in history_str
-             else (False, "請執行 m 回合人口遷移模擬並輸出最大與最小城市人口！")
-         )),
-
-        ("9-9-6", "挑戰題", "APCS f313 完整實戰通關輸出 min 與 max", 5, (),
-         lambda g: (
-             (True, "APCS f313 最終通關正確！")
-             if ("min(" in history_str and "max(" in history_str) or ("min_val099" in history_str and "max_val099" in history_str)
-             else (False, "請輸出模擬後的最小與最大人口！")
-         ))    ]
+        # 9-9-6 (4/4/4/4 = 16)
+        ("9-9-6", "範例題", "執行範例：APCS f313 多回合遷移演示", 4, ("demo_mpop", "demo_mp099"), _check_996_demo),
+        ("9-9-6", "填空題", "APCS f313 排除 -1 極值搜尋片段", 4, ("min_val099", "max_val099"), _check_996_fill),
+        ("9-9-6", "練習題", "APCS f313 人口遷移真題實戰", 4, (), _check_996_prac),
+        ("9-9-6", "挑戰題", "人口穩定收斂回合檢測器", 4, (), _check_996_chal),
+    ]
 
     pass_count = 0
     item_results = []

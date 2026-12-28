@@ -176,7 +176,7 @@ def auto_grade_unit_7_2(env=None):
          lambda g: (
              (True, "空字串初始化與 += 數字累加完全正確！")
              if g.get("pattern") == "1-2-3-" or
-                ('pattern = ""' in history_clean or "pattern=''" in history_clean) and "+=" in history_str
+                ('pattern=""' in history_clean or "pattern=''" in history_clean) and "+=" in history_str
              else (False, "請在 7-2-2 填空題初始化為空字串 \"\" 並使用 += 累加！")
          )),
 
@@ -231,7 +231,7 @@ def auto_grade_unit_7_2(env=None):
          lambda g: (
              (True, "小括號強制包裹字串加法優先運算成功！")
              if g.get("wave") == "~*~~*~~*~" or
-                ('("~" + "*" + "~") * 3' in history_clean or "('~'+'*'+'~')*3" in history_clean)
+                ('("~"+"*"+"~")*3' in history_clean or "('~'+'*'+'~')*3" in history_clean)
              else (False, "請在 7-2-4 填空題使用小括號將加法部分包裹：(\"~\" + \"*\" + \"~\") * 3！")
          )),
 

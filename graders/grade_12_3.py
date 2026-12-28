@@ -274,7 +274,7 @@ def auto_grade_unit_12_3(env=None):
          lambda g: (
              (True, "挑戰題 12.3.4 水果庫存總資產計算與降序排序正確！")
              if (isinstance(g.get("sorted_inv"), list) and g.get("sorted_inv") and g.get("sorted_inv")[0][0] in ["香蕉", "櫻桃"]) or
-                ("get_total_value" in history_str and "invn123" in history_str and ("price * qty" in history_str or "item[1] * item[2]" in history_clean))
+                ("get_total_value" in history_str and "invn123" in history_str and ("price * qty" in history_str or "item[1]*item[2]" in history_clean))
              else (False, "請定義 get_total_value(item) 回傳單價乘數量，將 invn123 依總價值由大到小排序！")
          )),
 

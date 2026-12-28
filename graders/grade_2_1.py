@@ -24,6 +24,7 @@
 
 import sys
 import os
+import ast
 import json
 import urllib.request
 import urllib.parse
@@ -76,7 +77,7 @@ def _student_value(env, names):
 # ------------------------------------------------------------------------------
 LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
 # 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
+GRADER_VERSION = "2026-12-28"
 NOTEBOOK_FILE = "PythAPCS123_2-1_numeric_types_int_and_float.ipynb"
 
 def _student_env(env=None):
@@ -101,6 +102,79 @@ def fetch_google_account_info(env=None):
     google_email = str(env.get("google_email") or os.environ.get("GOOGLE_EMAIL") or "").strip() or None
     google_name = str(env.get("google_name") or os.environ.get("GOOGLE_NAME") or "").strip() or None
     return google_email, google_name
+
+
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
+    raw = env.get("_ih") or env.get("In") or []
+    if not isinstance(raw, list):
+        return []
+
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
+
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
+
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
+        try:
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
+
+
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
 
 
 def auto_grade_unit_2_1(env=None):
@@ -139,12 +213,29 @@ def auto_grade_unit_2_1(env=None):
 
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+    cells = _parsed_cells(env)
 
-    # 題目檢驗清單：(子單元, 題型, 題目說明, 配分, 檢驗邏輯)
+    # 題目檢驗清單：(子單元, 題型, 題目說明, 配分, 觀察變數, 檢驗邏輯)
+    # v2 新制配分：範例 25 + 填空 25 + 練習 25 + 挑戰 25 = 100
     test_cases = [
         # ----------------------------------------------------------------------
-        # 2-1-1 數字世界的兩大宗族——整數積木（int）與浮點果汁（float） (共 24 分)
+        # 2-1-1 數字世界的兩大宗族——整數積木（int）與浮點果汁（float） (共 28 分)
         # ----------------------------------------------------------------------
+        ("2-1-1", "範例題", "執行範例：整數與浮點數外觀差異 (demo_int, demo_float)", 7, ("demo_int", "demo_float"),
+         lambda g: (
+             (True, "已執行 2-1-1 範例：觀察整數 4 與浮點數 4.0 外觀差異！")
+             if (
+                 (g.get("demo_int") == 4 and type(g.get("demo_int")) is int and
+                  g.get("demo_float") == 4.0 and type(g.get("demo_float")) is float)
+                 or _latest_cell(
+                     cells,
+                     lambda c: "demo_int" in c["top_names"] and "demo_float" in c["top_names"],
+                     include_demo=True,
+                 ) is not None
+             )
+             else (False, "請先點擊 2-1-1 範例儲存格的 ▶ 播放鍵執行一次，觀察 4 與 4.0 的差異！")
+         )),
+
         ("2-1-1", "填空題", "整數與浮點數外觀宣告 (my_int, my_float)", 7, ("my_int", "my_float"),
          lambda g: (
              (True, "成功建立整數積木 my_int=10 與浮點果汁 my_float=10.0！")
@@ -157,7 +248,7 @@ def auto_grade_unit_2_1(env=None):
              )
          )),
 
-        ("2-1-1", "練習題", "價格與重量變數 (price_int, wt_float)", 10, ("price_int", "wt_float"),
+        ("2-1-1", "練習題", "價格與重量變數 (price_int, wt_float)", 7, ("price_int", "wt_float"),
          lambda g: (
              (True, f"型態正確：price_int={g.get('price_int')} (int), wt_float={g.get('wt_float')} (float)")
              if ("price_int" in g and "wt_float" in g and
@@ -195,21 +286,44 @@ def auto_grade_unit_2_1(env=None):
         # ----------------------------------------------------------------------
         # 2-1-2 查驗身分的照妖鏡——認識內建型態檢查工具 type() (共 24 分)
         # ----------------------------------------------------------------------
-        ("2-1-2", "填空題", "type() 照妖鏡檢驗浮點數 num", 7, ("num",),
+        ("2-1-2", "範例題", "執行範例：type() 照妖鏡檢驗 (demo_nm1, demo_num2)", 6, ("demo_nm1", "demo_num2"),
          lambda g: (
-             (True, f"照妖鏡檢驗成功：num={g.get('num')} 身分型態為 <class 'float'>！")
-             if ("num" in g and g.get("num") == 99.9 and type(g.get("num")) is float)
-             else (False, "找不到變數 num=99.9，請確認在填空處填入 type 並執行！")
+             (True, "已執行 2-1-2 範例：使用 type() 照妖鏡檢驗整數與浮點數！")
+             if (
+                 (g.get("demo_nm1") == 100 and type(g.get("demo_nm1")) is int and
+                  g.get("demo_num2") == 3.14 and type(g.get("demo_num2")) is float)
+                 or _latest_cell(
+                     cells,
+                     lambda c: "demo_nm1" in c["top_names"] and "demo_num2" in c["top_names"],
+                     include_demo=True,
+                 ) is not None
+             )
+             else (False, "請先點擊 2-1-2 範例儲存格的 ▶ 播放鍵執行一次，觀察 type() 輸出！")
          )),
 
-        ("2-1-2", "練習題", "自訂數值型態檢驗 sample_val", 10, ("sample_val",),
+        ("2-1-2", "填空題", "type() 照妖鏡檢驗浮點數 num", 6, ("num",),
+         lambda g: (
+             (True, f"照妖鏡檢驗成功：num={g.get('num')} 身分型態為 <class 'float'>！")
+             if (
+                 "num" in g and g.get("num") == 99.9 and type(g.get("num")) is float
+                 and (
+                     not cells
+                     or (lambda c: c is not None and "type(num)" in c["clean"])(
+                         _latest_cell(cells, lambda c: "num" in c["top_names"])
+                     )
+                 )
+             )
+             else (False, "請在 2-1-2 填空處填入 type，確認使用 print(type(num)) 印出 num=99.9 的型態並執行！")
+         )),
+
+        ("2-1-2", "練習題", "自訂數值型態檢驗 sample_val", 6, ("sample_val",),
          lambda g: (
              (True, f"成功建立數值 sample_val={g.get('sample_val')}，其型態為 {type(g.get('sample_val')).__name__}！")
              if ("sample_val" in g and type(g.get("sample_val")) in [int, float])
              else (False, "找不到數值變數 sample_val，請建立整數或浮點數 sample_val（如 7 或 7.0）！")
          )),
 
-        ("2-1-2", "挑戰題", "三數型態對比 (v1=0, v2=0.0, v3=-50)", 7, ("v1", "v2", "v3"),
+        ("2-1-2", "挑戰題", "三數型態對比 (v1=0, v2=0.0, v3=-50)", 6, ("v1", "v2", "v3"),
          lambda g: (
              (True, f"三數型態透視成功：v1=0 (int), v2=0.0 (float), v3=-50 (int)！")
              if ("v1" in g and "v2" in g and "v3" in g and
@@ -228,9 +342,24 @@ def auto_grade_unit_2_1(env=None):
          )),
 
         # ----------------------------------------------------------------------
-        # 2-1-3 染紅效應——整數與浮點數混合運算自動晉升為浮點數 (共 26 分)
+        # 2-1-3 染紅效應——整數與浮點數混合運算自動晉升為浮點數 (共 24 分)
         # ----------------------------------------------------------------------
-        ("2-1-3", "填空題", "整數乘以 1.0 自動染紅晉升 (up_float = 8.0)", 7, ("up_float",),
+        ("2-1-3", "範例題", "執行範例：整數與浮點混合運算晉升 (demo_sum, demo_prod)", 6, ("demo_sum", "demo_prod"),
+         lambda g: (
+             (True, "已執行 2-1-3 範例：觀察整數與浮點混合運算自動晉升為 float！")
+             if (
+                 (isinstance(g.get("demo_sum"), float) and abs(g.get("demo_sum") - 7.2) < 1e-9 and
+                  g.get("demo_prod") == 4.0 and type(g.get("demo_prod")) is float)
+                 or _latest_cell(
+                     cells,
+                     lambda c: "demo_sum" in c["top_names"] and "demo_prod" in c["top_names"],
+                     include_demo=True,
+                 ) is not None
+             )
+             else (False, "請先點擊 2-1-3 範例儲存格的 ▶ 播放鍵執行一次，觀察染紅晉升效果！")
+         )),
+
+        ("2-1-3", "填空題", "整數乘以 1.0 自動染紅晉升 (up_float = 8.0)", 6, ("up_float",),
          lambda g: (
              (True, "染紅成功！8 * 1.0 晉升為浮點數 up_float = 8.0（<class 'float'>）")
              if ("up_float" in g and g.get("up_float") == 8.0 and type(g.get("up_float")) is float)
@@ -241,7 +370,7 @@ def auto_grade_unit_2_1(env=None):
              )
          )),
 
-        ("2-1-3", "練習題", "整數與浮點數混合相加 mix_sum", 11, ("mix_int", "mix_float", "mix_sum"),
+        ("2-1-3", "練習題", "整數與浮點數混合相加 mix_sum", 6, ("mix_int", "mix_float", "mix_sum"),
          lambda g: (
              (True, f"混合相加染紅成功：mix_sum = {g.get('mix_sum')}（<class 'float'>）")
              if ("mix_sum" in g and type(g.get("mix_sum")) is float and
@@ -258,7 +387,7 @@ def auto_grade_unit_2_1(env=None):
              )
          )),
 
-        ("2-1-3", "挑戰題", "三數混合連加染紅 (ans_float = 10.0)", 8, ("ans_float",),
+        ("2-1-3", "挑戰題", "三數混合連加染紅 (ans_float = 10.0)", 6, ("ans_float",),
          lambda g: (
              (True, "三數連加染紅成功：ans_float = 10.0（整數 5 與 3 被 2.0 染紅為 float）！")
              if ("ans_float" in g and g.get("ans_float") == 10.0 and type(g.get("ans_float")) is float)
@@ -270,9 +399,24 @@ def auto_grade_unit_2_1(env=None):
          )),
 
         # ----------------------------------------------------------------------
-        # 2-1-4 APCS 考場的致命失分陷阱——4.0 與 4 大不相同 (共 26 分)
+        # 2-1-4 APCS 考場的致命失分陷阱——4.0 與 4 大不相同 (共 24 分)
         # ----------------------------------------------------------------------
-        ("2-1-4", "填空題", "修正 3.0 為純整數 3 避免 WA (pure_int = 5)", 7, ("pure_int",),
+        ("2-1-4", "範例題", "執行範例：4 與 4.0 輸出差異對照 (demo_ac, demo_wa)", 6, ("demo_ac", "demo_wa"),
+         lambda g: (
+             (True, "已執行 2-1-4 範例：對照 AC 整數 4 與 WA 浮點數 4.0 的差異！")
+             if (
+                 (g.get("demo_ac") == 4 and type(g.get("demo_ac")) is int and
+                  g.get("demo_wa") == 4.0 and type(g.get("demo_wa")) is float)
+                 or _latest_cell(
+                     cells,
+                     lambda c: "demo_ac" in c["top_names"] and "demo_wa" in c["top_names"],
+                     include_demo=True,
+                 ) is not None
+             )
+             else (False, "請先點擊 2-1-4 範例儲存格的 ▶ 播放鍵執行一次，對照 4 與 4.0！")
+         )),
+
+        ("2-1-4", "填空題", "修正 3.0 為純整數 3 避免 WA (pure_int = 5)", 6, ("pure_int",),
          lambda g: (
              (True, "修正成功！pure_int = 3 + 2 得到純整數 5（<class 'int'>），成功避開 5.0 WA 陷阱！")
              if ("pure_int" in g and g.get("pure_int") == 5 and type(g.get("pure_int")) is int)
@@ -283,7 +427,7 @@ def auto_grade_unit_2_1(env=None):
              )
          )),
 
-        ("2-1-4", "練習題", "長寬與周長純整數運算 (length, width)", 11, ("length", "width"),
+        ("2-1-4", "練習題", "長寬與周長純整數運算 (length, width)", 6, ("length", "width"),
          lambda g: (
              (True, f"長寬與周長計算正確：length={g.get('length')}, width={g.get('width')}（周長 {(g.get('length')+g.get('width'))*2}，純整數）")
              if ("length" in g and "width" in g and
@@ -301,7 +445,7 @@ def auto_grade_unit_2_1(env=None):
              )
          )),
 
-        ("2-1-4", "挑戰題", "破除 100.0 浮點陷阱維持整數 score", 8, ("score",),
+        ("2-1-4", "挑戰題", "破除 100.0 浮點陷阱維持整數 score", 6, ("score",),
          lambda g: (
              (True, "完美修正！score = 100 為純正整數（<class 'int'>），成功避開 APCS 考場的 100.0 WA 陷阱！")
              if ("score" in g and g.get("score") == 100 and type(g.get("score")) is int)

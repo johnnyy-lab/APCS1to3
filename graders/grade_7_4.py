@@ -273,7 +273,7 @@ def auto_grade_unit_7_4(env=None):
         ("7-4-5", "挑戰題", "相鄰重複字元探測器 (dup74[i] == dup74[i+1])", 5, (),
          lambda g: (
              (True, "相鄰字元比對 dup74[i] == dup74[i+1] 與狀態判定正確！")
-             if ("dup74[i] == dup74[i+1]" in history_clean or "dup74[i]==dup74[i+1]" in history_clean) and
+             if ("dup74[i]==dup74[i+1]" in history_clean) and
                 ("FOUND DOUBLE" in history_str or "ALL UNIQUE CONSECUTIVE" in history_str)
              else (False, "請走訪比較相鄰字元 dup74[i] == dup74[i+1]，輸出判定結果！")
          ))

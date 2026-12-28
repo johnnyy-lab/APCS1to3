@@ -24,6 +24,7 @@
 
 import sys
 import os
+import ast
 import json
 import urllib.request
 import urllib.parse
@@ -38,10 +39,6 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
-# 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
-NOTEBOOK_FILE = "PythAPCS123_10-6_set_creation_and_operations.ipynb"
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,6 +72,14 @@ def _student_value(env, names):
             parts.append(f"{name}=缺")
     return ", ".join(parts)[:80]
 
+# ------------------------------------------------------------------------------
+# 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
+# ------------------------------------------------------------------------------
+LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
+# 版次 token。Apps Script 用它確認這次送出的是現行契約。
+GRADER_VERSION = "2026-12-28"
+NOTEBOOK_FILE = "PythAPCS123_10-6_set_creation_and_operations.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -97,6 +102,79 @@ def fetch_google_account_info(env=None):
     google_email = str(env.get("google_email") or os.environ.get("GOOGLE_EMAIL") or "").strip() or None
     google_name = str(env.get("google_name") or os.environ.get("GOOGLE_NAME") or "").strip() or None
     return google_email, google_name
+
+
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
+    raw = env.get("_ih") or env.get("In") or []
+    if not isinstance(raw, list):
+        return []
+
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
+
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
+
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
+        try:
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
+
+
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
 
 
 def auto_grade_unit_10_6(env=None):
@@ -130,180 +208,496 @@ def auto_grade_unit_10_6(env=None):
     else:
         fallback_email = str(env.get("student_email", "")).strip()
         final_email = fallback_email if fallback_email and fallback_email != "student@example.com" else "未綁定 Google"
-        final_google_name = "訪客"
-        combined_display_name = declared_name
+        final_google_name = "未認證"
+        combined_display_name = f"{declared_name} (未認證)"
 
-    tw_tz = timezone(timedelta(hours=8))
-    timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+    # 4. 取得台灣時間（UTC+8）
+    tz_tw = timezone(timedelta(hours=8))
+    timestamp_str = datetime.now(tz_tw).strftime("%Y-%m-%d %H:%M:%S")
 
-    input_history = env.get("_ih", env.get("In", []))
-    history_str = "\n".join(input_history) if isinstance(input_history, list) else ""
-    history_clean = history_str.replace(" ", "")
+    # --------------------------------------------------------------------------
+    # 單元 10-6 專用工具：逐格 AST 定位＋固定變數覆寫沙盒對拍
+    # --------------------------------------------------------------------------
+    import io
+    import re
+    import copy
+    import contextlib
+
+    cells = _parsed_cells(env)
+
+    def _first_line(cell):
+        lines = cell["src"].strip().splitlines()
+        return lines[0] if lines else ""
+
+    def _match_tag(cell, keyword):
+        return keyword in _first_line(cell)
+
+    def _is_tagged(cell):
+        head = _first_line(cell)
+        return any(k in head for k in ("10.6.1", "10.6.2", "10.6.3", "10.6.4", "10.6.5", "10.6.6"))
+
+    def _find_cell(tag, fallback_pred):
+        found = _latest_cell(cells, lambda c: _match_tag(c, tag))
+        if found is not None:
+            return found
+        return _latest_cell(cells, lambda c: not _is_tagged(c) and fallback_pred(c))
+
+    def _has_call(cell, func_name):
+        for node in ast.walk(cell["tree"]):
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name) and node.func.id == func_name:
+                    return True
+                if isinstance(node.func, ast.Attribute) and node.func.attr == func_name:
+                    return True
+        return False
+
+    def _count_call(cell, func_name):
+        cnt = 0
+        for node in ast.walk(cell["tree"]):
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name) and node.func.id == func_name:
+                    cnt += 1
+                elif isinstance(node.func, ast.Attribute) and node.func.attr == func_name:
+                    cnt += 1
+        return cnt
+
+    def _has_node(cell, node_type):
+        return any(isinstance(node, node_type) for node in ast.walk(cell["tree"]))
+
+    def _has_set_usage(cell):
+        return _has_node(cell, ast.Set) or _has_node(cell, ast.SetComp) or _has_call(cell, "set")
+
+    def _collect_assign_names(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_assign_names(elt))
+        return names
+
+    def _run_with_overrides(cell, overrides):
+        tree_copy = copy.deepcopy(cell["tree"])
+        last_pos = {}
+        for idx, stmt in enumerate(tree_copy.body):
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    for nm in _collect_assign_names(t):
+                        if nm in overrides:
+                            last_pos[nm] = idx
+            elif isinstance(stmt, ast.AnnAssign):
+                for nm in _collect_assign_names(stmt.target):
+                    if nm in overrides:
+                        last_pos[nm] = idx
+        insertions = []
+        for nm, lit in overrides.items():
+            assign_stmt = ast.parse(f"{nm} = {lit!r}").body[0]
+            pos = last_pos[nm] + 1 if nm in last_pos else 0
+            insertions.append((pos, assign_stmt))
+        insertions.sort(key=lambda pair: pair[0], reverse=True)
+        for pos, stmt in insertions:
+            tree_copy.body.insert(pos, stmt)
+        ast.fix_missing_locations(tree_copy)
+        buf = io.StringIO()
+        ns = {}
+        try:
+            with contextlib.redirect_stdout(buf):
+                exec(compile(tree_copy, "<student>", "exec"), ns, ns)
+        except Exception as exc:
+            return None, None, f"{type(exc).__name__}: {exc}"
+        return buf.getvalue().replace("\r\n", "\n"), ns, None
+
+    def _non_empty_lines(text):
+        return [ln.strip() for ln in text.splitlines() if ln.strip()]
+
+    def _extract_ints(text):
+        return [int(tok) for tok in re.findall(r"-?\d+", text)]
+
+    def _extract_literal_from_line(ln, expected_type):
+        try:
+            parsed_obj = ast.literal_eval(ln)
+            if type(parsed_obj) is expected_type:
+                return parsed_obj
+        except Exception:
+            pass
+        pairs = {list: ("[", "]"), set: ("{", "}"), dict: ("{", "}")}
+        if expected_type in pairs:
+            left_ch, right_ch = pairs[expected_type]
+            if left_ch in ln and right_ch in ln:
+                start_idx = ln.find(left_ch)
+                end_idx = ln.rfind(right_ch)
+                if start_idx < end_idx:
+                    try:
+                        parsed_obj = ast.literal_eval(ln[start_idx : end_idx + 1])
+                        if type(parsed_obj) is expected_type:
+                            return parsed_obj
+                    except Exception:
+                        pass
+        return None
+
+    # --------------------------------------------------------------------------
+    # 範例題（6 題共 25 分）
+    # --------------------------------------------------------------------------
+    def _chk_ex1(g):
+        if g.get("demo_nsset") == {1, 2, 3, 4, 5, 6, 9}:
+            return True, "已執行範例 10.6.1（集合天然去重與無序特性）！"
+        return False, "請執行上方『10.6.1 範例』儲存格。"
+
+    def _chk_ex2(g):
+        if type(g.get("demo_fkset")) is dict and g.get("demo_fkset") == {} and g.get("demo_rlset") == {100}:
+            return True, "已執行範例 10.6.2（空字典 vs 空集合）！"
+        return False, "請執行上方『10.6.2 範例』儲存格。"
+
+    def _chk_ex3(g):
+        if g.get("demo_dsc") == {78, 85, 90, 92} and g.get("demo_suniq") == [78, 85, 90, 92]:
+            return True, "已執行範例 10.6.3（串列一秒去重）！"
+        return False, "請執行上方『10.6.3 範例』儲存格。"
+
+    def _chk_ex4(g):
+        if g.get("demo_ausrs") == {"Alice", "Charlie", "David"}:
+            return True, "已執行範例 10.6.4（add 與 discard 安全操作）！"
+        return False, "請執行上方『10.6.4 範例』儲存格。"
+
+    def _chk_ex5(g):
+        if g.get("demo_evnsq") == {4, 16, 36, 64, 100} and g.get("demo_wlngt") == {3, 4, 5, 6}:
+            return True, "已執行範例 10.6.5（集合生成式）！"
+        return False, "請執行上方『10.6.5 範例』儲存格。"
+
+    def _chk_ex6(g):
+        if g.get("demo_obst") == {(1, 2), (3, 4), (0, 0)}:
+            return True, "已執行範例 10.6.6（座標元組集合）！"
+        return False, "請執行上方『10.6.6 範例』儲存格。"
+
+    # --------------------------------------------------------------------------
+    # 填空題（6 題共 25 分）
+    # --------------------------------------------------------------------------
+    def _chk_fill1(g):
+        if type(g.get("fruits_set")) is not set or g.get("fruits_set") != {"apple", "banana"}:
+            return False, "請補齊 fruits_set = {'apple', 'banana', 'apple'}。"
+        cell = _find_cell("10.6.1 填空", lambda c: "fruits_set" in c["unparsed"])
+        if cell is not None and not _has_node(cell, ast.Set):
+            return False, "請使用大括號宣告集合。"
+        return True, "集合宣告與去重填空正確！"
+
+    def _chk_fill2(g):
+        if type(g.get("lcky_ns")) is not set or g.get("lcky_ns") != {7, 77}:
+            return False, "請補齊 lcky_ns = set()。"
+        cell = _find_cell("10.6.2 填空", lambda c: "lcky_ns" in c["unparsed"])
+        if cell is not None and not _has_call(cell, "set"):
+            return False, "請使用 set() 建立空集合。"
+        return True, "空集合宣告填空正確！"
+
+    def _chk_fill3(g):
+        if g.get("vis_cnt") != 3:
+            return False, "請補齊 vis_cnt = len(set(chck_lgs))。"
+        cell = _find_cell("10.6.3 填空", lambda c: "vis_cnt" in c["unparsed"] and "chck_lgs" in c["unparsed"])
+        if cell is not None and not (_has_call(cell, "set") and _has_call(cell, "len")):
+            return False, "請使用 len(set(chck_lgs))。"
+        return True, "不重複打卡人數填空正確！"
+
+    def _chk_fill4(g):
+        if g.get("mmbr106") != {"user1", "user2", "user3"}:
+            return False, "請保留 mmbr106 初始集合並呼叫 mmbr106.discard(tg106)。"
+        cell = _find_cell("10.6.4 填空", lambda c: "mmbr106" in c["unparsed"] and "tg106" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.6.4 填空題』儲存格（將 ___ 替換為 discard）。"
+        if not _has_call(cell, "discard"):
+            return False, "請呼叫 mmbr106.discard(tg106) 安全移除成員！"
+        return True, "discard() 安全移除填空正確！"
+
+    def _chk_fill5(g):
+        if g.get("hgh_sc") != {72, 88, 95}:
+            return False, "請補齊集合生成式條件 s > 50。"
+        cell = _find_cell("10.6.5 填空", lambda c: "hgh_sc" in c["unparsed"] and "sc106" in c["unparsed"])
+        if cell is not None and not _has_node(cell, ast.SetComp):
+            return False, "請使用集合生成式完成。"
+        return True, "集合生成式篩選填空正確！"
+
+    def _chk_fill6(g):
+        if g.get("vstd_crds") != {(0, 0), (1, 0)}:
+            return False, "請將 strt_pt 與 next_point 加入 vstd_crds。"
+        cell = _find_cell("10.6.6 填空", lambda c: "vstd_crds" in c["unparsed"] and "strt_pt" in c["unparsed"])
+        if cell is not None and _count_call(cell, "add") < 2:
+            return False, "請使用兩次 .add(...) 加入座標元組。"
+        return True, "座標元組標記填空正確！"
+
+    # --------------------------------------------------------------------------
+    # 練習題（6 題共 25 分，全部固定變數覆寫沙盒對拍）
+    # --------------------------------------------------------------------------
+    def _chk_prac1(g):
+        cell = _find_cell("10.6.1 練習", lambda c: "wrd106" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.6.1 練習題：相異字元統計器』。"
+        if not _has_set_usage(cell):
+            return False, "請使用集合統計相異字母。"
+        cases = [({"wrd106": "banana"}, 3), ({"wrd106": "mississippi"}, 4)]
+        for ov, exp in cases:
+            out, _ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            lines = _non_empty_lines(out)
+            if not lines or _extract_ints(lines[-1]) != [exp]:
+                return False, f"相異字母數不符，預期：{exp}。"
+        return True, "相異字元統計器通過！"
+
+    def _chk_prac2(g):
+        cell = _find_cell("10.6.2 練習", lambda c: "strm_dt" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.6.2 練習題：動態收集非負整數集合』。"
+        if not _has_call(cell, "set"):
+            return False, "請使用 set() 建立空集合。"
+        cases = [
+            ({"strm_dt": [5, -2, 10, 5, 0, -8, 10, 3]}, 4),
+            ({"strm_dt": [-5, -10, -1]}, 0),
+        ]
+        for ov, exp in cases:
+            out, _ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            lines = _non_empty_lines(out)
+            if not lines or _extract_ints(lines[-1]) != [exp]:
+                return False, f"相異非負整數個數不符，預期：{exp}。"
+        return True, "動態收集非負整數集合通過！"
+
+    def _chk_prac3(g):
+        cell = _find_cell("10.6.3 練習", lambda c: "data_list" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.6.3 練習題：相異整數計數與純度檢測』。"
+        cases = [
+            ({"data_list": [10, 20, 30, 40, 50]}, (5, "純淨無重複")),
+            ({"data_list": [1, 2, 3, 2, 1]}, (3, "包含重複項")),
+        ]
+        for ov, (exp_cnt, exp_lbl) in cases:
+            out, _ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            lines = _non_empty_lines(out)
+            if len(lines) < 2 or _extract_ints(lines[0]) != [exp_cnt] or exp_lbl not in lines[1]:
+                return False, f"輸出不符，預期：{exp_cnt} / {exp_lbl}。"
+        return True, "相異整數計數與純度檢測通過！"
+
+    def _chk_prac4(g):
+        cell = _find_cell("10.6.4 練習", lambda c: "actions" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.6.4 練習題：動態聊天室在線名冊維護器』。"
+        if not (_has_call(cell, "add") and _has_call(cell, "discard")):
+            return False, "請同時使用 .add() 與 .discard() 維護名冊。"
+        cases = [
+            ({"actions": [("IN", "Tom"), ("IN", "Jerry"), ("OUT", "Tom"), ("IN", "Spike")]}, (2, ["Jerry", "Spike"])),
+            ({"actions": [("IN", "A"), ("OUT", "B"), ("OUT", "A")]}, (0, [])),
+        ]
+        for ov, (exp_cnt, exp_lst) in cases:
+            out, _ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            lines = _non_empty_lines(out)
+            if len(lines) < 2 or _extract_ints(lines[0]) != [exp_cnt] or _extract_literal_from_line(lines[1], list) != exp_lst:
+                return False, f"在線名冊不符，預期：{exp_cnt} / {exp_lst!r}。"
+        return True, "動態聊天室在線名冊維護器通過！"
+
+    def _chk_prac5(g):
+        cell = _find_cell("10.6.5 練習", lambda c: "text_words" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.6.5 練習題：相異字串首字母集合提取器』。"
+        if not _has_node(cell, ast.SetComp):
+            return False, "請使用集合生成式完成。"
+        cases = [
+            ({"text_words": ["apple", "an", "banana", "bear", "at", "cat"]}, ["A", "B", "C"]),
+            ({"text_words": ["go", "python", "java", "php"]}, ["J", "P"]),
+        ]
+        for ov, exp_lst in cases:
+            out, _ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            lines = _non_empty_lines(out)
+            if not any(_extract_literal_from_line(ln, list) == exp_lst for ln in lines):
+                return False, f"首字母清單不符，預期：{exp_lst!r}。"
+        return True, "相異字串首字母集合提取器通過！"
+
+    def _chk_prac6(g):
+        cell = _find_cell("10.6.6 練習", lambda c: "pth_pt" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.6.6 練習題：網格足跡重複踩踏偵測機』。"
+        cases = [
+            ({"pth_pt": [(0, 0), (0, 1), (1, 1), (0, 1), (2, 2)]}, "(0, 1)"),
+            ({"pth_pt": [(1, 1), (1, 2), (1, 3)]}, "全程無重複踩踏"),
+        ]
+        for ov, exp_sub in cases:
+            out, _ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            if exp_sub not in out:
+                return False, f"偵測結果不符，預期包含 '{exp_sub}'。"
+        return True, "網格足跡重複踩踏偵測機通過！"
+
+    # --------------------------------------------------------------------------
+    # 挑戰題（6 題共 25 分，全部固定變數覆寫沙盒對拍）
+    # --------------------------------------------------------------------------
+    def _chk_chal1(g):
+        cell = _find_cell("10.6.1 挑戰", lambda c: "raw_set" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.6.1 挑戰題：相異整數極值跨距計算』。"
+        if not (_has_call(cell, "max") and _has_call(cell, "min")):
+            return False, "請使用 max() 與 min() 計算全距跨距。"
+        cases = [
+            ({"raw_set": {15, 8, 23, 8, 42, 15, 4}}, (38, 5)),
+            ({"raw_set": {10, 30, 10, 20}}, (20, 3)),
+        ]
+        for ov, (exp_span, exp_cnt) in cases:
+            out, _ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            lines = _non_empty_lines(out)
+            if len(lines) < 2 or _extract_ints(lines[0]) != [exp_span] or _extract_ints(lines[1]) != [exp_cnt]:
+                return False, f"輸出不符，預期跨距 {exp_span}、相異數值量 {exp_cnt}。"
+        return True, "相異整數極值跨距計算通過！"
+
+    def _chk_chal2(g):
+        cell = _find_cell("10.6.2 挑戰", lambda c: "raw_chars" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.6.2 挑戰題：連續字母遇到哨兵字元停機收集』。"
+        if not _has_node(cell, ast.Break):
+            return False, "請在遇到哨兵字元 'X' 時使用 break 立即終止收集！"
+        cases = [
+            ({"raw_chars": ["A", "B", "A", "C", "X", "D", "B"]}, (3, {"A", "B", "C"})),
+            ({"raw_chars": ["M", "N", "X", "Z"]}, (2, {"M", "N"})),
+        ]
+        for ov, (exp_cnt, exp_set) in cases:
+            out, _ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            lines = _non_empty_lines(out)
+            if len(lines) < 2 or _extract_ints(lines[0]) != [exp_cnt] or _extract_literal_from_line(lines[1], set) != exp_set:
+                return False, f"收集結果不符，預期：{exp_cnt} / {exp_set!r}。"
+        return True, "哨兵字元停機收集挑戰通過！"
+
+    def _chk_chal3(g):
+        cell = _find_cell("10.6.3 挑戰", lambda c: "lst_b" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.6.3 挑戰題：兩組輸入相異總個數合併比較』。"
+        if not (_has_call(cell, "set") and _has_call(cell, "sorted")):
+            return False, "請使用 set() 去重與 sorted() 排序輸出。"
+        cases = [
+            ({"lst": ["Math", "English", "Physics"], "lst_b": ["Art", "Math", "Music"]}, (5, ["Art", "English", "Math", "Music", "Physics"])),
+            ({"lst": ["A", "B"], "lst_b": ["B", "C"]}, (3, ["A", "B", "C"])),
+        ]
+        for ov, (exp_cnt, exp_lst) in cases:
+            out, _ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            lines = _non_empty_lines(out)
+            if len(lines) < 2 or _extract_ints(lines[0]) != [exp_cnt] or _extract_literal_from_line(lines[1], list) != exp_lst:
+                return False, f"科目合併結果不符，預期：{exp_cnt} / {exp_lst!r}。"
+        return True, "兩組相異科目合併挑戰通過！"
+
+    def _chk_chal4(g):
+        cell = _find_cell("10.6.4 挑戰", lambda c: "approved" in c["unparsed"] and "blck106" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.6.4 挑戰題：黑名單批次安全過濾』。"
+        if not _has_call(cell, "discard"):
+            return False, "請使用 .discard() 安全移除黑名單帳號。"
+        cases = [
+            ({"approved": {"id_1", "id_2", "id_3", "id_4", "id_5"}, "blck106": ["id_2", "id_999", "id_4"]}, (3, ["id_1", "id_3", "id_5"])),
+            ({"approved": {"a", "b"}, "blck106": ["z", "a"]}, (1, ["b"])),
+        ]
+        for ov, (exp_cnt, exp_lst) in cases:
+            out, _ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            lines = _non_empty_lines(out)
+            if len(lines) < 2 or _extract_ints(lines[0]) != [exp_cnt] or _extract_literal_from_line(lines[1], list) != exp_lst:
+                return False, f"剩餘名單不符，預期：{exp_cnt} / {exp_lst!r}。"
+        return True, "黑名單批次安全過濾通過！"
+
+    def _chk_chal5(g):
+        cell = _find_cell("10.6.5 挑戰", lambda c: "quote" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.6.5 挑戰題：英文句子中相異母音萃取』。"
+        if not _has_node(cell, ast.SetComp):
+            return False, "請使用單行集合生成式完成。"
+        cases = [
+            ({"quote": "The quick brown fox jumps over the lazy dog"}, (5, ["a", "e", "i", "o", "u"])),
+            ({"quote": "Rhythm And Beets"}, (2, ["a", "e"])),
+        ]
+        for ov, (exp_cnt, exp_lst) in cases:
+            out, _ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            lines = _non_empty_lines(out)
+            if len(lines) < 2 or _extract_ints(lines[0]) != [exp_cnt] or _extract_literal_from_line(lines[1], list) != exp_lst:
+                return False, f"母音萃取不符，預期：{exp_cnt} / {exp_lst!r}。"
+        return True, "相異母音集合生成式挑戰通過！"
+
+    def _chk_chal6(g):
+        cell = _find_cell("10.6.6 挑戰", lambda c: "raw_obst" in c["unparsed"] and "R106" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.6.6 挑戰題：稀疏障礙物跨界安全過濾』。"
+        if not _has_node(cell, ast.SetComp):
+            return False, "請使用集合生成式完成。"
+        cases = [
+            ({"raw_obst": {(0, 1), (5, 5), (-1, 2), (3, 2), (2, 8)}, "R106": 4, "C106": 4}, (2, [(0, 1), (3, 2)])),
+            ({"raw_obst": {(1, 1), (2, 0), (0, 2)}, "R106": 2, "C106": 2}, (1, [(1, 1)])),
+        ]
+        for ov, (exp_cnt, exp_lst) in cases:
+            out, _ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            lines = _non_empty_lines(out)
+            if len(lines) < 2 or _extract_ints(lines[0]) != [exp_cnt] or _extract_literal_from_line(lines[1], list) != exp_lst:
+                return False, f"合法障礙物結果不符，預期：{exp_cnt} / {exp_lst!r}。"
+        return True, "稀疏障礙物跨界安全過濾通過！"
 
     test_cases = [
-        # ----------------------------------------------------------------------
-        # 10-6-1 集合概念：無序性與唯一性天然去重 (共 16 分: 5 + 6 + 5)
-        # ----------------------------------------------------------------------
-        ("10-6-1", "填空題", "大括號宣告集合 fruits_set = {'apple', 'banana', 'apple'}", 5, (),
-         lambda g: (
-             (True, "大括號集合宣告填空正確！")
-             if ("fruits_set" in history_str and "banana" in history_str) or ("apple" in history_str and "{" in history_str)
-             else (False, "請在 10-6-1 填空題宣告包含重複水果的集合！")
-         )),
+        ("10-6-1", "範例題", "集合的天然去重與無序特性", 5, ["demo_nsset"], _chk_ex1),
+        ("10-6-1", "填空題", "大括號宣告集合觀察去重", 5, ["fruits_set"], _chk_fill1),
+        ("10-6-1", "練習題", "相異字元統計器", 5, [], _chk_prac1),
+        ("10-6-1", "挑戰題", "相異整數極值跨距計算", 5, [], _chk_chal1),
 
-        ("10-6-1", "練習題", "單字相異字母統計器 unique_chars = set(wrd106)", 6, (),
-         lambda g: (
-             (True, "相異字母集合統計正確！")
-             if ("set(" in history_str or "{" in history_str) and ("unique_chars" in history_str or "wrd106" in history_str)
-             else (False, "請將單字中所有字母放入集合中並統計相異字母個數！")
-         )),
+        ("10-6-2", "範例題", "空字典 vs 空集合對比", 4, ["demo_fkset", "demo_rlset"], _chk_ex2),
+        ("10-6-2", "填空題", "宣告真正的空集合 set()", 4, ["lcky_ns"], _chk_fill2),
+        ("10-6-2", "練習題", "動態收集非負整數集合", 4, [], _chk_prac2),
+        ("10-6-2", "挑戰題", "連續字母哨兵停機收集", 4, [], _chk_chal2),
 
-        ("10-6-1", "挑戰題", "相異整數極值全距計算 max(raw_set) - min(raw_set)", 5, (),
-         lambda g: (
-             (True, "集合極值全距計算正確！")
-             if ("max(" in history_str and "min(" in history_str) and ("raw_set" in history_str or "set" in history_str)
-             else (False, "請計算集合中最大值與最小值的差距！")
-         )),
+        ("10-6-3", "範例題", "串列一秒去重與統計", 4, ["demo_dsc", "demo_suniq"], _chk_ex3),
+        ("10-6-3", "填空題", "計算不重複打卡人數", 4, ["vis_cnt"], _chk_fill3),
+        ("10-6-3", "練習題", "相異整數計數與純度檢測", 4, [], _chk_prac3),
+        ("10-6-3", "挑戰題", "兩組輸入相異總個數合併", 4, [], _chk_chal3),
 
-        # ----------------------------------------------------------------------
-        # 10-6-2 集合建立語法與空集合陷阱 set() (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("10-6-2", "填空題", "宣告真正的空集合 lcky_ns = set()", 5, (),
-         lambda g: (
-             (True, "空集合 set() 填空正確！")
-             if ("set()" in history_clean)
-             else (False, "請在 10-6-2 填空題填入 set() 建立空集合！")
-         )),
+        ("10-6-4", "範例題", "add 與 discard 行為差異", 4, ["demo_ausrs"], _chk_ex4),
+        ("10-6-4", "填空題", "使用 discard 安全移除", 4, ["mmbr106"], _chk_fill4),
+        ("10-6-4", "練習題", "動態聊天室在線名冊維護", 4, [], _chk_prac4),
+        ("10-6-4", "挑戰題", "黑名單批次安全過濾", 4, [], _chk_chal4),
 
-        ("10-6-2", "練習題", "動態收集非負整數集合 (.add())", 6, (),
-         lambda g: (
-             (True, "動態條件 .add() 收集正確！")
-             if (".add(" in history_str and ">= 0" in history_str) or ("nonngtvset" in history_str)
-             else (False, "請建立空集合並使用 .add() 收集非負整數！")
-         )),
+        ("10-6-5", "範例題", "集合生成式篩選與去重", 4, ["demo_evnsq", "demo_wlngt"], _chk_ex5),
+        ("10-6-5", "填空題", "挑選大於 50 的相異數值", 4, ["hgh_sc"], _chk_fill5),
+        ("10-6-5", "練習題", "相異字串首字母提取器", 4, [], _chk_prac5),
+        ("10-6-5", "挑戰題", "英文句子相異母音萃取", 4, [], _chk_chal5),
 
-        ("10-6-2", "挑戰題", "連續字母遇到哨兵字元停機收集", 6, (),
-         lambda g: (
-             (True, "哨兵終止集合收集正確！")
-             if (".add(" in history_str and "break" in history_str) or ("'X'" in history_str or '"X"' in history_str)
-             else (False, "請走訪字母，遇到 'X' 立即中斷迴圈！")
-         )),
+        ("10-6-6", "範例題", "合法座標元組集合", 4, ["demo_obst"], _chk_ex6),
+        ("10-6-6", "填空題", "以元組標記已拜訪座標", 4, ["vstd_crds"], _chk_fill6),
+        ("10-6-6", "練習題", "網格足跡重複踩踏偵測", 4, [], _chk_prac6),
+        ("10-6-6", "挑戰題", "稀疏障礙物跨界安全過濾", 4, [], _chk_chal6),
+    ]
 
-        # ----------------------------------------------------------------------
-        # 10-6-3 可迭代物件快速去重 set(my_list) (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("10-6-3", "填空題", "計算打卡名單不重複人數 len(set(chck_lgs))", 5, (),
-         lambda g: (
-             (True, "set() 快速去重人數統計填空正確！")
-             if ("len(set(chck_lgs))" in history_clean or "set(chck_lgs)" in history_str)
-             else (False, "請在 10-6-3 填空題填入 len(set(chck_lgs))！")
-         )),
-
-        ("10-6-3", "練習題", "相異整數計數與純度檢測 len(s) == len(lst)", 6, (),
-         lambda g: (
-             (True, "去重長度比對純度檢測正確！")
-             if ("len(set(" in history_clean and "len(" in history_str) or ("==" in history_str and "set" in history_str)
-             else (False, "請比較 len(set(lst)) 與 len(lst) 判斷是否完全無重複！")
-         )),
-
-        ("10-6-3", "挑戰題", "兩班選課名冊相加後快速求總科目數", 6, (),
-         lambda g: (
-             (True, "兩名冊串列合併去重正確！")
-             if ("set(" in history_str and ("+" in history_str or "|" in history_str)) and ("lst" in history_str)
-             else (False, "請利用串列相加並轉為 set 求出兩班總科目數！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 10-6-4 元素動態增刪：.add(), .remove(), .discard() (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("10-6-4", "填空題", "使用 discard 安全移除白名單 mmbr106.discard(tg106)", 5, (),
-         lambda g: (
-             (True, "discard() 安全移除填空正確！")
-             if ("discard" in history_str)
-             else (False, "請在 10-6-4 填空題填入 discard(tg106)！")
-         )),
-
-        ("10-6-4", "練習題", "動態聊天室在線名冊維護器 (IN 用 add, OUT 用 discard)", 6, (),
-         lambda g: (
-             (True, "聊天室人員進出維護正確！")
-             if (".add(" in history_str and ".discard(" in history_str) or ("onln_usrs" in history_str)
-             else (False, "請依 IN/OUT 指令分別調用 add() 與 discard() 維護名冊！")
-         )),
-
-        ("10-6-4", "挑戰題", "黑名單批次安全過濾 (遍歷 blck106 執行 discard)", 6, (),
-         lambda g: (
-             (True, "黑名單批次 discard 過濾正確！")
-             if (".discard(" in history_str and "for" in history_str) and ("approved" in history_str)
-             else (False, "請走訪 blck106 帳號使用 .discard() 安全過濾！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 10-6-5 集合生成式（Set Comprehension） (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("10-6-5", "填空題", "集合生成式篩選大於 50 分數 {s for s in sc106 if s > 50}", 5, (),
-         lambda g: (
-             (True, "集合生成式填空正確！")
-             if ("> 50" in history_str or ">50" in history_clean) and ("{" in history_str and "}" in history_str)
-             else (False, "請在 10-6-5 填空題填入 if s > 50 門檻！")
-         )),
-
-        ("10-6-5", "練習題", "相異字串首字母集合提取器 {w[0].upper() for w in words}", 6, (),
-         lambda g: (
-             (True, "單字大寫首字母集合生成式正確！")
-             if ("w[0].upper()" in history_clean or ".upper()" in history_str) and ("for" in history_str and "{" in history_str)
-             else (False, "請以一行集合生成式提取所有單字的大寫首字母！")
-         )),
-
-        ("10-6-5", "挑戰題", "英文句子中相異母音單行萃取 {c for c in quote if c in 'aeiou'}", 6, (),
-         lambda g: (
-             (True, "母音字元集合生成式正確！")
-             if ("'aeiou'" in history_str or '"aeiou"' in history_str or "in vowel" in history_str) and ("{" in history_str)
-             else (False, "請以單行集合生成式篩選出句子中的所有母音！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 10-6-6 集合元素限制：Hashable 限制 (共 16 分: 5 + 6 + 5)
-        # ----------------------------------------------------------------------
-        ("10-6-6", "填空題", "以元組 (r, c) 標記已拜訪座標 vstd_crds.add((r, c))", 5, (),
-         lambda g: (
-             (True, "座標元組放入集合填空正確！")
-             if (".add((" in history_clean or "vstd_crds.add" in history_str)
-             else (False, "請在 10-6-6 填空題將座標元組加到 vstd_crds！")
-         )),
-
-        ("10-6-6", "練習題", "網格足跡重複踩踏偵測機 (pt in vstd106)", 6, (),
-         lambda g: (
-             (True, "網格重複足跡偵測正確！")
-             if ("in vstd106" in history_str and ".add(" in history_str) or ("pth_pt" in history_str)
-             else (False, "請使用集合紀錄走過的座標並回報重複踏足的點！")
-         )),
-
-        ("10-6-6", "挑戰題", "稀疏障礙物跨界安全過濾 (邊界範圍生成式)", 5, (),
-         lambda g: (
-             (True, "合法邊界障礙物過濾正確！")
-             if ("0 <= r <" in history_str and "0 <= c <" in history_str) and ("{" in history_str)
-             else (False, "請使用集合生成式過濾出所有位在合法邊界內的障礙物座標！")
-         ))    ]
-
-    pass_count = 0
     item_results = []
+    pass_count = 0
     item_outputs = []
 
     for uid, qtype, name, pts, watch, checker in test_cases:
         try:
             ok, msg = checker(env)
-        except Exception:
-            ok, msg = False, "執行檢驗時發生異常，請確認程式碼是否可正常執行"
+        except Exception as exc:
+            ok, msg = False, f"檢驗時發生異常：{exc}"
 
         item_score = pts if ok else 0
-        total_score += item_score
         if ok:
+            total_score += pts
             pass_count += 1
             icon = "✅"
             status = f"通過 (+{pts}分)"
         else:
             icon = "❌"
-            status = f"未通過 (0/{pts}分)"
+            status = "未通過 (0分)"
 
         out_lines = [f"{icon} [{uid} {qtype}] {_pad(name, 44)} ➔ {status}"]
         if not ok:
@@ -322,7 +716,7 @@ def auto_grade_unit_10_6(env=None):
         })
 
     if total_score >= 90:
-        badge = '🏆 完美滿分！你已經徹底攻克二維陣列核心技術，具備 APCS 實戰高手水準！'
+        badge = '🏆 完美滿分！你已經徹底攻克集合核心技術，具備 APCS 實戰高手水準！'
     elif total_score >= 80:
         badge = '🌟 優秀！觀念掌握非常扎實，稍微細心檢查即可登峰造極！'
     elif total_score >= 60:
@@ -352,7 +746,6 @@ def auto_grade_unit_10_6(env=None):
             print(line)
     print("=" * 72)
 
-    # 試算表姓名、學號用學生輸入原值。暱稱與 email 在本機填「本機測試」。
     if google_email:
         sheet_google_name = google_name if google_name else declared_name
         sheet_google_email = google_email
@@ -368,11 +761,6 @@ def auto_grade_unit_10_6(env=None):
         for item in item_results
     )
 
-    # --------------------------------------------------------------------------
-    # 📡 雲端後台成績記錄（Google Apps Script 試算表 Webhook）
-    # 欄位拆開送出。相同成績是否寫入由 Apps Script 判斷，這裡只讀回應。
-    # 鐵律：絕不產生任何本地日誌暫存檔。
-    # --------------------------------------------------------------------------
     log_data = {
         "unit": "10-6",
         "unit_title": "集合特性、建立與元素操作",

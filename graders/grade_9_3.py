@@ -24,6 +24,7 @@
 
 import sys
 import os
+import ast
 import json
 import urllib.request
 import urllib.parse
@@ -38,10 +39,6 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
-# 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
-NOTEBOOK_FILE = "PythAPCS123_9-3_2d_array_initialization_and_reference_pitfall.ipynb"
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,6 +72,16 @@ def _student_value(env, names):
             parts.append(f"{name}=缺")
     return ", ".join(parts)[:80]
 
+
+# ------------------------------------------------------------------------------
+# 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
+# ------------------------------------------------------------------------------
+LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
+# 版次 token。Apps Script 用它確認這次送出的是現行契約。
+GRADER_VERSION = "2026-12-28"
+NOTEBOOK_FILE = "PythAPCS123_9-3_2d_array_initialization_and_reference_pitfall.ipynb"
+
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -97,6 +104,79 @@ def fetch_google_account_info(env=None):
     google_email = str(env.get("google_email") or os.environ.get("GOOGLE_EMAIL") or "").strip() or None
     google_name = str(env.get("google_name") or os.environ.get("GOOGLE_NAME") or "").strip() or None
     return google_email, google_name
+
+
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
+    raw = env.get("_ih") or env.get("In") or []
+    if not isinstance(raw, list):
+        return []
+
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
+
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
+
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
+        try:
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
+
+
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
 
 
 def auto_grade_unit_9_3(env=None):
@@ -135,158 +215,432 @@ def auto_grade_unit_9_3(env=None):
 
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+    cells = _parsed_cells(env)
 
-    input_history = env.get("_ih", env.get("In", []))
-    history_str = "\n".join(input_history) if isinstance(input_history, list) else ""
-    history_clean = history_str.replace(" ", "")
+    def _run_cell_sandbox(cell, extra_inputs=None):
+        if cell is None:
+            return None
+        lines = []
+        inp_iter = iter(extra_inputs or [])
 
+        def _fake_print(*args, sep=" ", end="\n", **_kwargs):
+            lines.append(sep.join(str(a) for a in args) + end)
+
+        def _fake_input(_prompt=""):
+            return next(inp_iter)
+
+        sandbox = {"__name__": "__grader_sandbox__", "print": _fake_print}
+        if extra_inputs is not None:
+            sandbox["input"] = _fake_input
+        try:
+            exec(compile(cell["tree"], "<cell>", "exec"), sandbox)
+        except BaseException:
+            return None
+        sandbox["_stdout"] = "".join(lines)
+        sandbox["_lines"] = [ln for ln in "".join(lines).splitlines() if ln.strip()]
+        return sandbox
+
+    def _has_call(tree, name):
+        return any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == name
+            for node in ast.walk(tree)
+        )
+
+    def _rows_independent(mat):
+        ids = [id(r) for r in mat]
+        return len(ids) == len(set(ids))
+
+    def _is_2d(obj):
+        return isinstance(obj, list) and len(obj) >= 1 and all(isinstance(r, list) for r in obj)
+
+    def _has_print_starred(tree):
+        return any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "print"
+            and any(isinstance(a, ast.Starred) for a in node.args)
+            for node in ast.walk(tree)
+        )
+
+    def _check_931_demo(g):
+        obj = g.get("demo_badgd")
+        if _is_2d(obj) and len(obj) == 3 and obj[0][0] == 7 and obj[0] is obj[1]:
+            return True, "已執行 9-3-1 範例：重現淺拷貝參照共用慘劇！"
+        if _latest_cell(cells, lambda c: "demo_badgd" in c["top_names"], include_demo=True) is not None:
+            return True, "已執行 9-3-1 範例：重現淺拷貝參照共用慘劇！"
+        return False, "請先點擊 9-3-1 範例儲存格的 ▶ 播放鍵執行一次！"
+
+    def _check_931_fill(g):
+        expected = [[0, 0, 99], [0, 0, 99], [0, 0, 99]]
+        cell = _latest_cell(cells, lambda c: "trap_grid" in c["top_names"])
+        if cell is not None:
+            sb = _run_cell_sandbox(cell)
+            tg = sb.get("trap_grid") if sb else None
+            if tg == expected and tg[0] is tg[1]:
+                return True, "trap_grid 參照共用連動填空正確！"
+            return False, "請在 9-3-1 填空題補齊索引 2：trap_grid[1][2] = 99！"
+        tg = g.get("trap_grid")
+        if not cells and tg == expected and tg[0] is tg[1]:
+            return True, "trap_grid 參照共用連動填空正確！"
+        return False, "請在 9-3-1 填空題完成 trap_grid 並執行！"
+
+    def _check_931_prac(_g):
+        cell = _latest_cell(cells, lambda c: "trp_mat" in c["top_names"] and _has_call(c["tree"], "print"))
+        sb = _run_cell_sandbox(cell)
+        tm = sb.get("trp_mat") if sb else None
+        if (
+            tm is not None
+            and _is_2d(tm)
+            and len(tm) == 2
+            and tm[0] is tm[1]
+            and any(v != 0 for v in tm[1])
+            and str(tm[1]) in sb["_stdout"]
+        ):
+            return True, "trp_mat 乘法參照共用驗證與輸出正確！"
+        return False, "請用 [[0]*3]*2 建立 trp_mat，修改第 0 列元素後印出 trp_mat[1]！"
+
+    def _check_931_chal(_g):
+        cell = _latest_cell(cells, lambda c: "trap" in c["top_names"] and _has_call(c["tree"], "print"))
+        sb = _run_cell_sandbox(cell)
+        tp = sb.get("trap") if sb else None
+        if tp is not None and _is_2d(tp) and len(tp) >= 4 and tp[3][0] == 15 and "15" in sb["_stdout"]:
+            return True, "trap[3][0] 連動預測與驗證輸出正確（15）！"
+        return False, "請對 trap = [[10, 20]] * 4 執行 trap[0][0] += 5，並印出 trap[3][0]！"
+
+    def _check_932_demo(g):
+        obj = g.get("demo_gd_gd")
+        if _is_2d(obj) and len(obj) == 3 and obj[0][0] == 7 and obj[1][0] == 0:
+            return True, "已執行 9-3-2 範例：列表生成式獨立初始化！"
+        if _latest_cell(cells, lambda c: "demo_gd_gd" in c["top_names"], include_demo=True) is not None:
+            return True, "已執行 9-3-2 範例：列表生成式獨立初始化！"
+        return False, "請先點擊 9-3-2 範例儲存格的 ▶ 播放鍵執行一次！"
+
+    def _check_932_fill(g):
+        expected = [[0, 0], [0, 0], [0, 88]]
+        cell = _latest_cell(cells, lambda c: "gd093" in c["top_names"])
+        if cell is not None:
+            sb = _run_cell_sandbox(cell)
+            gd = sb.get("gd093") if sb else None
+            if gd == expected and _rows_independent(gd):
+                return True, "gd093 列表生成式獨立初始化填空正確！"
+            return False, "請在 9-3-2 填空題補齊 range(R) 完成獨立初始化！"
+        gd = g.get("gd093")
+        if not cells and gd == expected and _rows_independent(gd):
+            return True, "gd093 列表生成式獨立初始化填空正確！"
+        return False, "請在 9-3-2 填空題完成 gd093 並執行！"
+
+    def _check_932_prac(_g):
+        cell = _latest_cell(cells, lambda c: "gd7" in c["top_names"] and _has_call(c["tree"], "print"))
+        sb = _run_cell_sandbox(cell)
+        gd = sb.get("gd7") if sb else None
+        if gd is None or not _is_2d(gd) or not _rows_independent(gd):
+            return False, "請用列表生成式建立獨立全 0 陣列 gd7，修改單點並印出所有列！"
+        non_zero = sum(1 for row in gd for v in row if v != 0)
+        if non_zero == 1 and all(str(row) in sb["_stdout"] for row in gd):
+            return True, "獨立全 0 網格 gd7 單點修改與驗證輸出正確！"
+        return False, "請確認只修改一格（其餘保持 0），各列記憶體獨立並印出每一列！"
+
+    def _check_932_chal(_g):
+        def _pred(c):
+            return (
+                _has_print_starred(c["tree"])
+                and "visited" not in c["top_names"]
+                and "chck" not in c["top_names"]
+                and "r+c" not in c["clean"]
+                and "c+r" not in c["clean"]
+                and "r*c" not in c["clean"]
+                and "c*r" not in c["clean"]
+            )
+        for cell in reversed(cells):
+            if cell["is_demo"] or not _pred(cell):
+                continue
+            sb = _run_cell_sandbox(cell)
+            if sb is None:
+                sb = _run_cell_sandbox(cell, extra_inputs=["3 4", "3", "4"])
+            if sb is None:
+                sb = _run_cell_sandbox(cell, extra_inputs=["3", "4"])
+            if sb is None or not sb["_lines"]:
+                continue
+            mats = [v for k, v in sb.items() if not k.startswith("_") and _is_2d(v) and len(v) >= 2 and len(v[0]) >= 2 and all(isinstance(e, int) and not isinstance(e, bool) for r in v for e in r)]
+            for m in mats:
+                if not _rows_independent(m):
+                    continue
+                r_cnt = len(m)
+                ok_corners = (m[0][0] == 1 and m[0][-1] == 1 and m[-1][0] == 1 and m[-1][-1] == 1)
+                ones = sum(1 for row in m for v in row if v == 1)
+                zeros = sum(1 for row in m for v in row if v == 0)
+                if ok_corners and ones == 4 and zeros == r_cnt * len(m[0]) - 4 and len(sb["_lines"]) >= r_cnt:
+                    return True, "動態全 0 矩陣四角設 1 與解包輸出正確！"
+        return False, "請在 9-3-2 挑戰題初始化 R x C 獨立全 0 矩陣，僅四個角落設為 1 並解包印出！"
+
+    def _check_933_demo(g):
+        b = g.get("demo_b093")
+        gd = g.get("demo_gd0")
+        if _is_2d(b) and _is_2d(gd) and b[0] is b[1] and gd[0] is not gd[1]:
+            return True, "已執行 9-3-3 範例：記憶體位址 id() 科學實測！"
+        if _latest_cell(cells, lambda c: "demo_b093" in c["top_names"] and "demo_gd0" in c["top_names"], include_demo=True) is not None:
+            return True, "已執行 9-3-3 範例：記憶體位址 id() 科學實測！"
+        return False, "請先點擊 9-3-3 範例儲存格的 ▶ 播放鍵執行一次！"
+
+    def _check_933_fill(g):
+        cell = _latest_cell(cells, lambda c: "my_grid" in c["top_names"] and "indp" in c["top_names"])
+        if cell is not None:
+            sb = _run_cell_sandbox(cell)
+            mg = sb.get("my_grid") if sb else None
+            if (
+                sb is not None
+                and _is_2d(mg)
+                and sb.get("indp") is True
+                and sb.get("addr_0") == id(mg[0])
+                and sb.get("addr_1") == id(mg[1])
+                and cell["src"].count("id(") >= 2
+            ):
+                return True, "id() 比對兩列記憶體位址獨立性填空正確！"
+            return False, "請在 9-3-3 填空題填入 id 完成 addr_1 = id(my_grid[1])！"
+        mg = g.get("my_grid")
+        if not cells and _is_2d(mg) and g.get("indp") is True and g.get("addr_0") == id(mg[0]) and g.get("addr_1") == id(mg[1]):
+            return True, "id() 比對兩列記憶體位址獨立性填空正確！"
+        return False, "請在 9-3-3 填空題完成 id() 比對並執行！"
+
+    def _check_933_prac(_g):
+        cell = _latest_cell(cells, lambda c: "test_grid" in c["top_names"] and _has_call(c["tree"], "print"))
+        if cell is None:
+            return False, "請在 9-3-3 練習題使用 is 運算子判斷 test_grid[0] 與 test_grid[1] 是否共用參照！"
+        has_is = any(isinstance(op, (ast.Is, ast.IsNot)) for node in ast.walk(cell["tree"]) if isinstance(node, ast.Compare) for op in node.ops)
+        sb = _run_cell_sandbox(cell)
+        if not has_is or sb is None or not _is_2d(sb.get("test_grid")) or len(sb["test_grid"]) < 2:
+            return False, "請使用 is 運算子比對 test_grid[0] is test_grid[1]！"
+        tg = sb["test_grid"]
+        expected = "警告: 參照共用" if (tg[0] is tg[1]) else "安全: 記憶體獨立"
+        if expected in sb["_stdout"] and "警告: 參照共用" in cell["src"] and "安全: 記憶體獨立" in cell["src"]:
+            return True, f"is 運算子參照共用偵測正確（{expected}）！"
+        return False, f"請確認兩分支文字完整，且本次輸出為「{expected}」！"
+
+    def _check_933_chal(_g):
+        def _pred(c):
+            if not _has_call(c["tree"], "print") or not _has_call(c["tree"], "range"):
+                return False
+            has_cmp = any(isinstance(op, (ast.Is, ast.IsNot, ast.Eq, ast.NotEq)) for node in ast.walk(c["tree"]) if isinstance(node, ast.Compare) for op in node.ops)
+            return has_cmp and "全網格安全" in c["src"]
+        cell = _latest_cell(cells, _pred)
+        sb = _run_cell_sandbox(cell)
+        if sb is None:
+            return False, "請在 9-3-3 挑戰題用迴圈巡檢相鄰列 id，輸出「全網格安全: True」或「False」！"
+        if "全網格安全: True" in sb["_stdout"] or "全網格安全: False" in sb["_stdout"]:
+            return True, "相鄰列記憶體獨立性巡檢正確！"
+        return False, "請確認輸出包含「全網格安全: True」或「全網格安全: False」！"
+
+    def _check_934_demo(g):
+        v = g.get("demo_v093")
+        cnv = g.get("demo_cnvs")
+        if _is_2d(v) and _is_2d(cnv) and v[0][0] is True and cnv[0][3] == "*":
+            return True, "已執行 9-3-4 範例：布林拜訪矩陣與符號畫布！"
+        if _latest_cell(cells, lambda c: "demo_v093" in c["top_names"] and "demo_cnvs" in c["top_names"], include_demo=True) is not None:
+            return True, "已執行 9-3-4 範例：布林拜訪矩陣與符號畫布！"
+        return False, "請先點擊 9-3-4 範例儲存格的 ▶ 播放鍵執行一次！"
+
+    def _check_934_fill(_g):
+        cell = _latest_cell(cells, lambda c: "visited" in c["top_names"] and "[1][3]" in c["clean"])
+        sb = _run_cell_sandbox(cell)
+        vis = sb.get("visited") if sb else None
+        expected = [[False, False, False, False], [False, False, False, True]]
+        if vis == expected and _rows_independent(vis):
+            return True, "visited 布林拜訪矩陣初始化填空正確！"
+        return False, "請在 9-3-4 填空題補齊 False 與 True，建立 2x4 visited 並標記 (1,3)！"
+
+    def _check_934_prac(_g):
+        cell = _latest_cell(cells, lambda c: "gd8" in c["top_names"] and _has_call(c["tree"], "print"))
+        sb = _run_cell_sandbox(cell)
+        gd = sb.get("gd8") if sb else None
+        if gd is None or not _is_2d(gd) or len(gd) != 3 or len(gd[0]) != 3 or not _rows_independent(gd):
+            return False, "請在 9-3-4 練習題建立 3x3 獨立字元陣列 gd8 並以 \"\".join(row) 印出！"
+        lines = [ln.strip() for ln in sb["_lines"]]
+        if lines in (["O..", ".O.", "..O"], ["X.X", "...", "X.X"]):
+            return True, "3x3 字元畫布 gd8 修改與緊密輸出正確！"
+        return False, "請確認對角線改為 \"O\"（或四角改為 \"X\"）並以 \"\".join(row) 印出 3 列！"
+
+    def _check_934_chal(_g):
+        def _pred(c):
+            return "visited" in c["top_names"] and "[1][3]" not in c["clean"] and "4" in c["src"] and "5" in c["src"]
+        cell = _latest_cell(cells, _pred)
+        sb = _run_cell_sandbox(cell)
+        vis = sb.get("visited") if sb else None
+        if (
+            vis is None
+            or not _is_2d(vis)
+            or len(vis) != 4
+            or len(vis[0]) != 5
+            or not _rows_independent(vis)
+        ):
+            return False, "請在 9-3-4 挑戰題建立 4x5 獨立布林陣列 visited，外圍設 True、內部維持 False！"
+        outer_ok = all(
+            vis[r][c] is (r in (0, 3) or c in (0, 4))
+            for r in range(4)
+            for c in range(5)
+        )
+        if outer_ok and len(sb["_lines"]) >= 4:
+            return True, "4x5 布林陣列外圍邊界封閉標記與輸出正確！"
+        return False, "請確認外圍一圈 14 格全為 True、內部 6 格全為 False，並解包印出！"
+
+    def _check_935_demo(g):
+        if g.get("demo_gd093") == [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]]:
+            return True, "已執行 9-3-5 範例：1 到 12 連續編號規律網格！"
+        if _latest_cell(cells, lambda c: "demo_gd093" in c["top_names"], include_demo=True) is not None:
+            return True, "已執行 9-3-5 範例：1 到 12 連續編號規律網格！"
+        return False, "請先點擊 9-3-5 範例儲存格的 ▶ 播放鍵執行一次！"
+
+    def _check_935_fill(g):
+        expected = [[0, 1, 0], [1, 0, 1], [0, 1, 0]]
+        cell = _latest_cell(cells, lambda c: "chck" in c["top_names"])
+        if cell is not None:
+            sb = _run_cell_sandbox(cell)
+            if sb is not None and sb.get("chck") == expected:
+                return True, "黑白棋盤交錯公式 chck 填空正確！"
+            return False, "請在 9-3-5 填空題填入 2：[[(r + c) % 2 for c in range(N093)] for r in range(N093)]！"
+        if not cells and g.get("chck") == expected:
+            return True, "黑白棋盤交錯公式 chck 填空正確！"
+        return False, "請在 9-3-5 填空題完成 chck 宣告並執行！"
+
+    def _check_935_prac(_g):
+        excluded = {
+            "chck", "visited", "trap_grid", "trp_mat", "gd093",
+            "gd7", "gd8", "my_grid", "test_grid", "base_grid",
+            "bckp_gd", "src", "maze_copy",
+        }
+        def _pred(c):
+            if not _has_call(c["tree"], "print"):
+                return False
+            if c["top_names"] & excluded:
+                return False
+            has_loop = any(isinstance(n, (ast.ListComp, ast.For)) for n in ast.walk(c["tree"]))
+            has_mult = any(isinstance(n, ast.Mult) for n in ast.walk(c["tree"]))
+            return has_loop and has_mult
+        cell = _latest_cell(cells, _pred)
+        sb = _run_cell_sandbox(cell)
+        if sb is None or not sb["_lines"]:
+            return False, "請在 9-3-5 練習題用列表生成式建立 r * c 乘積矩陣並解包印出！"
+        mats = [v for k, v in sb.items() if not k.startswith("_") and _is_2d(v) and _rows_independent(v) and all(isinstance(e, int) and not isinstance(e, bool) for r in v for e in r)]
+        for gd in mats:
+            r_cnt, c_cnt = len(gd), len(gd[0])
+            expected = [[r * c for c in range(c_cnt)] for r in range(r_cnt)]
+            expected_lines = [" ".join(str(v) for v in row) for row in expected]
+            if gd == expected and [ln.strip() for ln in sb["_lines"]] == expected_lines:
+                return True, f"r * c 乘積矩陣（{r_cnt}x{c_cnt}）建立與解包輸出正確！"
+        return False, "請確認每格值為 r * c，並以 print(*row) 解包印出每一列！"
+
+    def _check_935_chal(_g):
+        def _pred(c):
+            if not _has_print_starred(c["tree"]):
+                return False
+            if c["top_names"] & {"gd9", "chck", "visited"}:
+                return False
+            has_add = any(isinstance(n, ast.Add) for n in ast.walk(c["tree"]))
+            return has_add
+        cell = _latest_cell(cells, _pred)
+        sb = _run_cell_sandbox(cell)
+        if sb is None or not sb["_lines"]:
+            return False, "請在 9-3-5 挑戰題用列表生成式建立 N x N 座標和矩陣（r + c）並解包印出！"
+        mats = [v for k, v in sb.items() if not k.startswith("_") and _is_2d(v) and len(v) >= 2 and len(v) == len(v[0])]
+        for m in mats:
+            n_sz = len(m)
+            expected = [[r + c for c in range(n_sz)] for r in range(n_sz)]
+            if m == expected and _rows_independent(m) and len(sb["_lines"]) >= n_sz:
+                return True, f"{n_sz}x{n_sz} 座標和矩陣（r + c）建立與解包輸出正確！"
+        return False, "請確認矩陣尺寸為 N x N 且每格值為 r + c！"
+
+    def _check_936_demo(g):
+        o = g.get("demo_o093")
+        dp = g.get("demo_dp")
+        if o == [[1, 2], [3, 4]] and dp == [[888, 2], [3, 4]]:
+            return True, "已執行 9-3-6 範例：淺拷貝 vs 獨立深拷貝對比！"
+        if _latest_cell(cells, lambda c: "demo_dp" in c["top_names"], include_demo=True) is not None:
+            return True, "已執行 9-3-6 範例：淺拷貝 vs 獨立深拷貝對比！"
+        return False, "請先點擊 9-3-6 範例儲存格的 ▶ 播放鍵執行一次！"
+
+    def _check_936_fill(g):
+        cell = _latest_cell(cells, lambda c: "bckp_gd" in c["top_names"])
+        if cell is not None:
+            sb = _run_cell_sandbox(cell)
+            if (
+                sb is not None
+                and sb.get("bckp_gd") == [[9999, 20], [30, 40]]
+                and sb.get("base_grid") == [[10, 20], [30, 40]]
+                and sb["bckp_gd"][0] is not sb["base_grid"][0]
+            ):
+                return True, "切片深拷貝 bckp_gd 填空正確！"
+            return False, "請在 9-3-6 填空題填入切片冒號 : 完成 [row[:] for row in base_grid]！"
+        if not cells and g.get("bckp_gd") == [[9999, 20], [30, 40]] and g.get("base_grid") == [[10, 20], [30, 40]]:
+            return True, "切片深拷貝 bckp_gd 填空正確！"
+        return False, "請在 9-3-6 填空題完成 bckp_gd 深拷貝並執行！"
+
+    def _check_936_prac(_g):
+        cell = _latest_cell(cells, lambda c: "src" in c["top_names"] and "dst" in c["top_names"])
+        sb = _run_cell_sandbox(cell)
+        src = sb.get("src") if sb else None
+        dst = sb.get("dst") if sb else None
+        if not (_is_2d(src) and _is_2d(dst) and len(src) == len(dst)):
+            return False, "請在 9-3-6 練習題用 [row[:] for row in src] 深拷貝建立獨立副本 dst！"
+        indep = all(dst[i] is not src[i] for i in range(len(src)))
+        if indep and dst != src and (str(src[1]) in sb["_stdout"] or str(src[0]) in sb["_stdout"]):
+            return True, "深拷貝獨立副本 dst 修改且 src 未被污染！"
+        return False, "請確認 dst 與 src 每一列記憶體獨立（不可用 src.copy()），修改 dst 後印出原始 src 的列！"
+
+    def _check_936_chal(_g):
+        cell = _latest_cell(cells, lambda c: "maze_copy" in c["top_names"] and _has_call(c["tree"], "print"))
+        sb = _run_cell_sandbox(cell)
+        mz = sb.get("maze") if sb else None
+        mc = sb.get("maze_copy") if sb else None
+        if (
+            _is_2d(mz)
+            and _is_2d(mc)
+            and len(mz) == len(mc)
+            and all(mc[i] is not mz[i] for i in range(len(mz)))
+            and mz == [["S", "."], [".", "E"]]
+            and mc == [["*", "."], [".", "*"]]
+        ):
+            return True, "迷宮深拷貝 maze_copy 與 'S'/'E' 替換為 '*' 正確！"
+        return False, "請確認深拷貝 maze 至 maze_copy，在 maze_copy 將 \"S\" 與 \"E\" 改為 \"*\"，並保持 maze 原樣！"
+
+    # 題目檢驗清單：v2 新制 24 題（範例 25 + 填空 25 + 練習 25 + 挑戰 25 = 100）
     test_cases = [
-        # ----------------------------------------------------------------------
-        # 9-3-1 淺拷貝參照共用致命陷阱 (共 16 分: 5 + 6 + 5)
-        # ----------------------------------------------------------------------
-        ("9-3-1", "填空題", "觀察 trap_grid 參照連動現象", 5, ("trap_grid",),
-         lambda g: (
-             (True, "trap_grid 參照共用現象填空正確！")
-             if ("trap_grid" in history_str and "[0]" in history_str) or ("trap_grid" in g)
-             else (False, "請在 9-3-1 填空題執行並觀察 trap_grid 的參照連動！")
-         )),
+        # 9-3-1 (5/5/5/5 = 20)
+        ("9-3-1", "範例題", "執行範例：重現淺拷貝參照慘劇 (demo_badgd)", 5, ("demo_badgd",), _check_931_demo),
+        ("9-3-1", "填空題", "觀察 trap_grid 參照連動現象", 5, ("trap_grid",), _check_931_fill),
+        ("9-3-1", "練習題", "乘法建立 2x3 trp_mat 並修改驗證", 5, ("trp_mat",), _check_931_prac),
+        ("9-3-1", "挑戰題", "預測 trap[3][0] 連動數值", 5, ("trap",), _check_931_chal),
 
-        ("9-3-1", "練習題", "刻意使用乘號建立 2x3 trp_mat 並修改驗證", 6, ("trp_mat",),
-         lambda g: (
-             (True, "trp_mat 乘法陷阱驗證正確！")
-             if ("trp_mat" in history_str and "* 2" in history_str) or ("trp_mat" in g)
-             else (False, "請故意使用 [[0]*3]*2 建立 trp_mat 並修改第 0 列元素觀察連動！")
-         )),
+        # 9-3-2 (4/4/4/4 = 16)
+        ("9-3-2", "範例題", "執行範例：列表生成式獨立初始化 (demo_gd_gd)", 4, ("demo_gd_gd",), _check_932_demo),
+        ("9-3-2", "填空題", "獨立建立 3x2 全 0 陣列 gd093", 4, ("gd093",), _check_932_fill),
+        ("9-3-2", "練習題", "建立獨立全 0 陣列 gd7 並修改單點", 4, ("gd7",), _check_932_prac),
+        ("9-3-2", "挑戰題", "動態建立 R x C 全 0 陣列並四角設 1", 4, (), _check_932_chal),
 
-        ("9-3-1", "挑戰題", "預測 trap[3][0] 數值", 5, (),
-         lambda g: (
-             (True, "trap 連動預測正確！")
-             if ("15" in history_str or "trap[3][0]" in history_clean)
-             else (False, "請預測執行 trap[0][0] += 5 後 trap[3][0] 的數值（為 15）！")
-         )),
+        # 9-3-3 (4/4/4/4 = 16)
+        ("9-3-3", "範例題", "執行範例：id() 位址實測 (demo_b093, demo_gd0)", 4, ("demo_b093", "demo_gd0"), _check_933_demo),
+        ("9-3-3", "填空題", "使用 id() 比對兩列位址 addr_0, addr_1", 4, ("addr_0", "addr_1", "indp"), _check_933_fill),
+        ("9-3-3", "練習題", "使用 is 判斷 test_grid 兩列參照", 4, ("test_grid",), _check_933_prac),
+        ("9-3-3", "挑戰題", "迴圈巡檢所有相鄰列獨立性", 4, (), _check_933_chal),
 
-        # ----------------------------------------------------------------------
-        # 9-3-2 正確初始化黃金法則 (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("9-3-2", "填空題", "列表生成式建立全 0 陣列 [[0]*C for _ in range(R)]", 5, (),
-         lambda g: (
-             (True, "二維全 0 陣列正確生成式填空正確！")
-             if ("[[0]*Cfor_inrange(R)]" in history_clean or "[[0] * C for _ in range(R)]" in history_str)
-             else (False, "請在 9-3-2 填空題填入 [[0] * C for _ in range(R)]！")
-         )),
+        # 9-3-4 (4/4/4/4 = 16)
+        ("9-3-4", "範例題", "執行範例：布林與畫布地圖 (demo_v093, demo_cnvs)", 4, ("demo_v093", "demo_cnvs"), _check_934_demo),
+        ("9-3-4", "填空題", "初始化 2x4 布林拜訪矩陣 visited", 4, (), _check_934_fill),
+        ("9-3-4", "練習題", "3x3 字元畫布 gd8 修改對角線並輸出", 4, ("gd8",), _check_934_prac),
+        ("9-3-4", "挑戰題", "4x5 布林陣列外圍一圈設為 True", 4, (), _check_934_chal),
 
-        ("9-3-2", "練習題", "正確建立 3x3 全 0 陣列並將 (1, 1) 改為 999", 6, (),
-         lambda g: (
-             (True, "獨立網格建立與單點修改驗證正確！")
-             if ("999" in history_str and "for _ in range(R)" in history_str) or
-                ("grid[1][1] = 999" in history_str or "grid[1][1]=999" in history_clean)
-             else (False, "請使用生成式建立 3x3 全 0 網格，將 (1, 1) 改為 999，並確認其他列未被影響！")
-         )),
+        # 9-3-5 (4/4/4/4 = 16)
+        ("9-3-5", "範例題", "執行範例：規律網格生成 (demo_gd093)", 4, ("demo_gd093",), _check_935_demo),
+        ("9-3-5", "填空題", "棋盤交錯網格公式 chck", 4, ("chck",), _check_935_fill),
+        ("9-3-5", "練習題", "建立 r * c 乘積矩陣並解包印出", 4, (), _check_935_prac),
+        ("9-3-5", "挑戰題", "NxN 座標和矩陣 r + c 並解包印出", 4, (), _check_935_chal),
 
-        ("9-3-2", "挑戰題", "動態讀入 R, C 建立全 0 陣列並解包輸出", 6, (),
-         lambda g: (
-             (True, "動態建立全 0 陣列與解包輸出正確！")
-             if ("print(*row)" in history_str and "for _ in range(R)" in history_str)
-             else (False, "請動態讀入 R, C，使用列表生成式建立全 0 矩陣並逐列解包輸出！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 9-3-3 記憶體指標探測：id() 與 is (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("9-3-3", "填空題", "使用 id() 比對第 0 列與第 1 列記憶體", 5, (),
-         lambda g: (
-             (True, "id() 比對填空正確！")
-             if ("id(my_grid[0])" in history_clean and "id(my_grid[1])" in history_clean)
-             else (False, "請在 9-3-3 填空題填入 id(my_grid[0]) 與 id(my_grid[1])！")
-         )),
-
-        ("9-3-3", "練習題", "使用 is 運算子判斷 row 0 is row 1", 6, (),
-         lambda g: (
-             (True, "is 運算子判斷邏輯正確！")
-             if (" is " in history_str and "test_grid[0]" in history_str) or ("False" in history_str)
-             else (False, "請使用 is 運算子比對第 0 列與第 1 列是否為同一個物件！")
-         )),
-
-        ("9-3-3", "挑戰題", "迴圈巡檢所有相鄰列獨立性", 6, (),
-         lambda g: (
-             (True, "相鄰列 id 比對巡檢正確！")
-             if ("is not" in history_str or "is" in history_str or "!=" in history_str) and "range" in history_str
-             else (False, "請用迴圈巡檢相鄰各列是否全為獨立記憶體位址！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 9-3-4 布林標記地圖與符號地圖 (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("9-3-4", "填空題", "初始化 visited 布林陣列全為 False", 5, (),
-         lambda g: (
-             (True, "visited 布林陣列初始化填空正確！")
-             if ("[[False]*Cfor_inrange(R)]" in history_clean or "[[False] * C for _ in range(R)]" in history_str)
-             else (False, "請在 9-3-4 填空題填入 [[False] * C for _ in range(R)]！")
-         )),
-
-        ("9-3-4", "練習題", "3x3 字元陣列 '.'，對角線改為 'O'", 6, (),
-         lambda g: (
-             (True, "符號地圖初始化與對角線修改正確！")
-             if ("'O'" in history_str or '"O"' in history_str) and ("grid[0][0]" in history_clean or "i == j" in history_str or "range(3)" in history_str)
-             else (False, "請初始化 3x3 '.' 網格，並將對角線三格原地修改為 'O'！")
-         )),
-
-        ("9-3-4", "挑戰題", "4x5 布林陣列最外圍一圈設為 True", 6, (),
-         lambda g: (
-             (True, "外圍邊界布林標記設定正確！")
-             if ("True" in history_str and "False" in history_str) and ("visited" in history_str or "range" in history_str)
-             else (False, "請將 4x5 布林陣列外圍邊界一圈設為 True，內部維持 False！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 9-3-5 動態規律填值 (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("9-3-5", "填空題", "棋盤交錯網格公式 (r + c) % 2", 5, (),
-         lambda g: (
-             (True, "棋盤奇偶交錯公式填空正確！")
-             if ("(r+c)%2" in history_clean or "(r + c) % 2" in history_str)
-             else (False, "請在 9-3-5 填空題填入 (r + c) % 2！")
-         )),
-
-        ("9-3-5", "練習題", "2x3 規律填值 r * C + c + 1", 6, (),
-         lambda g: (
-             (True, "連續編號矩陣規律填值正確！")
-             if ("r * C + c + 1" in history_str or "r*C+c+1" in history_clean or "r * 3 + c + 1" in history_str)
-             else (False, "請建立 2x3 網格，每格填入 r * C + c + 1 並解包印出！")
-         )),
-
-        ("9-3-5", "挑戰題", "NxN 座標和矩陣 r + c", 6, (),
-         lambda g: (
-             (True, "NxN 座標和矩陣建立正確！")
-             if ("r + c" in history_str or "r+c" in history_clean) and "print(*row)" in history_str
-             else (False, "請建立 N093 x N093 矩陣，每格值為 r + c 並解包印出！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 9-3-6 二維獨立深拷貝：[row[:] for row in grid] (共 16 分: 5 + 6 + 5)
-        # ----------------------------------------------------------------------
-        ("9-3-6", "填空題", "切片深拷貝 [row[:] for row in base_grid]", 5, (),
-         lambda g: (
-             (True, "切片深拷貝語法填空正確！")
-             if ("[row[:] for row in base_grid]" in history_str or "[row[:]forrowinbase_grid]" in history_clean or
-                 "row[:]" in history_clean)
-             else (False, "請在 9-3-6 填空題填入 [row[:] for row in base_grid]！")
-         )),
-
-        ("9-3-6", "練習題", "複製 src 至 dst 並修改驗證獨立性", 6, (),
-         lambda g: (
-             (True, "深拷貝獨立副本與修改驗證正確！")
-             if ("dst = [row[:] for row in src]" in history_str or "[row[:] for row in src]" in history_str or
-                 "dst[0][0]" in history_clean)
-             else (False, "請深拷貝 dst = [row[:] for row in src]，修改 dst[0][0] 並確認 src 不受影響！")
-         )),
-
-        ("9-3-6", "挑戰題", "深拷貝迷宮並替換 'S' 與 'E' 為 '*'", 5, (),
-         lambda g: (
-             (True, "迷宮深拷貝與字元替換正確！")
-             if ("maze_copy" in history_str and "*" in history_str and ("S" in history_str or "E" in history_str))
-             else (False, "請深拷貝迷宮為 maze_copy，並將 'S' 與 'E' 替換為 '*'！")
-         ))    ]
+        # 9-3-6 (4/4/4/4 = 16)
+        ("9-3-6", "範例題", "執行範例：淺拷貝 vs 獨立深拷貝 (demo_dp)", 4, ("demo_dp",), _check_936_demo),
+        ("9-3-6", "填空題", "切片深拷貝建立 bckp_gd", 4, ("bckp_gd",), _check_936_fill),
+        ("9-3-6", "練習題", "深拷貝 src 至 dst 並修改驗證獨立性", 4, ("src", "dst"), _check_936_prac),
+        ("9-3-6", "挑戰題", "深拷貝迷宮 maze_copy 並替換 'S' 與 'E'", 4, ("maze_copy",), _check_936_chal),
+    ]
 
     pass_count = 0
     item_results = []
@@ -371,11 +725,6 @@ def auto_grade_unit_9_3(env=None):
         for item in item_results
     )
 
-    # --------------------------------------------------------------------------
-    # 📡 雲端後台成績記錄（Google Apps Script 試算表 Webhook）
-    # 欄位拆開送出。相同成績是否寫入由 Apps Script 判斷，這裡只讀回應。
-    # 鐵律：絕不產生任何本地日誌暫存檔。
-    # --------------------------------------------------------------------------
     log_data = {
         "unit": "9-3",
         "unit_title": "二維陣列初始化與參照共用致命陷阱",

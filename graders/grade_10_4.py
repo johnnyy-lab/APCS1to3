@@ -24,6 +24,7 @@
 
 import sys
 import os
+import ast
 import json
 import urllib.request
 import urllib.parse
@@ -38,10 +39,6 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
-# 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
-NOTEBOOK_FILE = "PythAPCS123_10-4_dictionary_methods_and_traversal.ipynb"
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,6 +72,14 @@ def _student_value(env, names):
             parts.append(f"{name}=缺")
     return ", ".join(parts)[:80]
 
+# ------------------------------------------------------------------------------
+# 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
+# ------------------------------------------------------------------------------
+LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
+# 版次 token。Apps Script 用它確認這次送出的是現行契約。
+GRADER_VERSION = "2026-12-28"
+NOTEBOOK_FILE = "PythAPCS123_10-4_dictionary_methods_and_traversal.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -97,6 +102,79 @@ def fetch_google_account_info(env=None):
     google_email = str(env.get("google_email") or os.environ.get("GOOGLE_EMAIL") or "").strip() or None
     google_name = str(env.get("google_name") or os.environ.get("GOOGLE_NAME") or "").strip() or None
     return google_email, google_name
+
+
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
+    raw = env.get("_ih") or env.get("In") or []
+    if not isinstance(raw, list):
+        return []
+
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
+
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
+
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
+        try:
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
+
+
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
 
 
 def auto_grade_unit_10_4(env=None):
@@ -130,180 +208,560 @@ def auto_grade_unit_10_4(env=None):
     else:
         fallback_email = str(env.get("student_email", "")).strip()
         final_email = fallback_email if fallback_email and fallback_email != "student@example.com" else "未綁定 Google"
-        final_google_name = "訪客"
-        combined_display_name = declared_name
+        final_google_name = "未認證"
+        combined_display_name = f"{declared_name} (未認證)"
 
-    tw_tz = timezone(timedelta(hours=8))
-    timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+    # 4. 取得台灣時間（UTC+8）
+    tz_tw = timezone(timedelta(hours=8))
+    timestamp_str = datetime.now(tz_tw).strftime("%Y-%m-%d %H:%M:%S")
 
-    input_history = env.get("_ih", env.get("In", []))
-    history_str = "\n".join(input_history) if isinstance(input_history, list) else ""
-    history_clean = history_str.replace(" ", "")
+    # --------------------------------------------------------------------------
+    # 單元 10-4 專用工具：逐格 AST 定位＋固定變數覆寫沙盒對拍（防硬印）
+    # --------------------------------------------------------------------------
+    import io
+    import re
+    import copy
+    import contextlib
+
+    cells = _parsed_cells(env)
+
+    def _first_line(cell):
+        lines = cell["src"].strip().splitlines()
+        return lines[0] if lines else ""
+
+    def _match_tag(cell, keyword):
+        return keyword in _first_line(cell)
+
+    def _is_tagged(cell):
+        head = _first_line(cell)
+        return any(k in head for k in ("10.4.1", "10.4.2", "10.4.3", "10.4.4", "10.4.5", "10.4.6"))
+
+    def _find_cell(tag, fallback_pred):
+        found = _latest_cell(cells, lambda c: _match_tag(c, tag))
+        if found is not None:
+            return found
+        return _latest_cell(cells, lambda c: not _is_tagged(c) and fallback_pred(c))
+
+    def _has_call(cell, func_name):
+        for node in ast.walk(cell["tree"]):
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name) and node.func.id == func_name:
+                    return True
+                if isinstance(node.func, ast.Attribute) and node.func.attr == func_name:
+                    return True
+        return False
+
+    def _has_node(cell, node_type):
+        return any(isinstance(node, node_type) for node in ast.walk(cell["tree"]))
+
+    def _collect_assign_names(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_assign_names(elt))
+        return names
+
+    def _run_with_overrides(cell, overrides):
+        tree_copy = copy.deepcopy(cell["tree"])
+        last_pos = {}
+        for idx, stmt in enumerate(tree_copy.body):
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    for nm in _collect_assign_names(t):
+                        if nm in overrides:
+                            last_pos[nm] = idx
+            elif isinstance(stmt, ast.AnnAssign):
+                for nm in _collect_assign_names(stmt.target):
+                    if nm in overrides:
+                        last_pos[nm] = idx
+        insertions = []
+        for nm, lit in overrides.items():
+            assign_stmt = ast.parse(f"{nm} = {lit!r}").body[0]
+            pos = last_pos[nm] + 1 if nm in last_pos else 0
+            insertions.append((pos, assign_stmt))
+        insertions.sort(key=lambda pair: pair[0], reverse=True)
+        for pos, stmt in insertions:
+            tree_copy.body.insert(pos, stmt)
+        ast.fix_missing_locations(tree_copy)
+        buf = io.StringIO()
+        ns = {}
+        try:
+            with contextlib.redirect_stdout(buf):
+                exec(compile(tree_copy, "<student>", "exec"), ns, ns)
+        except Exception as exc:
+            return None, None, f"{type(exc).__name__}: {exc}"
+        return buf.getvalue().replace("\r\n", "\n"), ns, None
+
+    def _non_empty_lines(text):
+        return [ln.strip() for ln in text.splitlines() if ln.strip()]
+
+    def _extract_ints(text):
+        return [int(tok) for tok in re.findall(r"-?\d+", text)]
+
+    def _extract_floats(text):
+        return [float(tok) for tok in re.findall(r"-?\d+(?:\.\d+)?", text)]
+
+    def _extract_dict_from_line(ln):
+        try:
+            parsed_obj = ast.literal_eval(ln)
+            if type(parsed_obj) is dict:
+                return parsed_obj
+        except Exception:
+            pass
+        if "{" in ln and "}" in ln:
+            start_idx = ln.find("{")
+            end_idx = ln.rfind("}")
+            if start_idx < end_idx:
+                try:
+                    parsed_obj = ast.literal_eval(ln[start_idx : end_idx + 1])
+                    if type(parsed_obj) is dict:
+                        return parsed_obj
+                except Exception:
+                    pass
+        return None
+
+    # --------------------------------------------------------------------------
+    # 範例題（6 題共 25 分）
+    # --------------------------------------------------------------------------
+    def _chk_ex1(g):
+        if g.get("demo_alcsc") == 95 and g.get("demo_dvdsc") == 0 and g.get("demo_evasc") is None and g.get("demo_s104") == "未到考":
+            return True, "已執行範例 10.4.1（get() 安全查詢）！"
+        return False, "請執行上方『10.4.1 範例』儲存格。"
+
+    def _chk_ex2(g):
+        if (
+            g.get("demo_vm104") == {"user_101": "Gold", "user_102": "Silver", "user_105": "Platinum"}
+            and g.get("demo_qusr") == "user_102"
+            and g.get("demo_ngst") == "user_999"
+        ):
+            return True, "已執行範例 10.4.2（in / not in 會員檢查）！"
+        return False, "請執行上方『10.4.2 範例』儲存格。"
+
+    def _chk_ex3(g):
+        if g.get("demo_cntc") == {"Charlie": "0933-111", "Alice": "0912-345", "Bob": "0922-888"}:
+            return True, "已執行範例 10.4.3（走訪通訊錄與鍵排序）！"
+        return False, "請執行上方『10.4.3 範例』儲存格。"
+
+    def _chk_ex4(g):
+        avg = g.get("demo_a104")
+        if (
+            g.get("demo_t104") == 82500
+            and g.get("demo_best") == 21000
+            and g.get("demo_worst") == 12000
+            and isinstance(avg, (int, float))
+            and abs(avg - 16500.0) < 1e-6
+        ):
+            return True, "已執行範例 10.4.4（values() 統計與極值）！"
+        return False, "請執行上方『10.4.4 範例』儲存格。"
+
+    def _chk_ex5(g):
+        if g.get("demo_slrs") == {"Alice": 50000, "Bob": 42000, "Charlie": 48000} and g.get("demo_new_pay") == 46200:
+            return True, "已執行範例 10.4.5（items() 雙變數走訪）！"
+        return False, "請執行上方『10.4.5 範例』儲存格。"
+
+    def _chk_ex6(g):
+        if (
+            g.get("demo_dprcs") == {"Apple": 45, "Banana": 27, "Cherry": 108, "Durian": 180}
+            and g.get("demo_lfrts") == {"Cherry": 120, "Durian": 200}
+            and g.get("demo_sqdct") == {1: 1, 2: 4, 3: 9, 4: 16, 5: 25}
+        ):
+            return True, "已執行範例 10.4.6（字典生成式應用）！"
+        return False, "請執行上方『10.4.6 範例』儲存格。"
+
+    # --------------------------------------------------------------------------
+    # 填空題（6 題共 25 分）
+    # --------------------------------------------------------------------------
+    def _chk_fill1(g):
+        if g.get("prc104") != -1:
+            return False, "請使用 menu.get(itm_nm104, -1) 取得預設價格 -1。"
+        cell = _latest_cell(cells, lambda c: _match_tag(c, "10.4.1 填空"))
+        if cell is not None and not _has_call(cell, "get"):
+            return False, "請使用 .get() 方法查詢餐點價格。"
+        return True, "成功使用 get() 查詢餐點價格！"
+
+    def _chk_fill2(g):
+        if g.get("status") != "未上架":
+            return False, "請在 if item ___ invn104: 中填入 not in。"
+        cell = _latest_cell(cells, lambda c: _match_tag(c, "10.4.2 填空"))
+        if cell is not None and not _has_node(cell, ast.NotIn):
+            return False, "請使用 not in 運算子判定不存在於字典。"
+        return True, "成功使用 not in 判斷庫存狀態！"
+
+    def _chk_fill3(g):
+        if g.get("shrt_itms") != ["Pen", "Ruler"]:
+            return False, "請補齊 for item in stck: 與 if stck[item] < 5:。"
+        cell = _latest_cell(cells, lambda c: _match_tag(c, "10.4.3 填空"))
+        if cell is not None and not _has_node(cell, ast.For):
+            return False, "請使用 for 迴圈走訪 stck。"
+        return True, "庫存不足商品清單篩選正確！"
+
+    def _chk_fill4(g):
+        avg = g.get("avg_sc104")
+        if g.get("tot_sc7") != 344 or not isinstance(avg, (int, float)) or abs(avg - 86.0) > 1e-6:
+            return False, "請補齊 sum(exm_sc.values()) 與 len(exm_sc)。"
+        cell = _latest_cell(cells, lambda c: _match_tag(c, "10.4.4 填空"))
+        if cell is not None and not (_has_call(cell, "values") and _has_call(cell, "sum") and _has_call(cell, "len")):
+            return False, "請使用 sum(exm_sc.values()) 與 len(exm_sc)。"
+        return True, "總分與平均分數計算正確！"
+
+    def _chk_fill5(g):
+        if g.get("affr_drnk") != ["Green Tea", "Oolong Tea"]:
+            return False, "請補齊 drink_menu.items() 與 affr_drnk.append(drink)。"
+        cell = _latest_cell(cells, lambda c: _match_tag(c, "10.4.5 填空"))
+        if cell is not None and not (_has_call(cell, "items") and _has_call(cell, "append")):
+            return False, "請使用 drink_menu.items() 與 affr_drnk.append(drink)。"
+        return True, "雙變數解包篩選平價茶飲正確！"
+
+    def _chk_fill6(g):
+        if g.get("pssd_stu") != {"Peter": 85, "John": 72}:
+            return False, "請補齊 raw_scores.items() 與門檻 60。"
+        cell = _latest_cell(cells, lambda c: _match_tag(c, "10.4.6 填空"))
+        if cell is not None and not (_has_node(cell, ast.DictComp) and _has_call(cell, "items")):
+            return False, "請使用字典生成式搭配 raw_scores.items()。"
+        return True, "字典生成式篩選及格學生正確！"
+
+    # --------------------------------------------------------------------------
+    # 練習題（6 題共 25 分，全部固定變數覆寫沙盒對拍，防硬印）
+    # --------------------------------------------------------------------------
+    def _chk_prac1(g):
+        cell = _find_cell("10.4.1 練習", lambda c: "wrd_pt" in c["unparsed"] and "srch_wrds" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.4.1 練習題：單字積分查詢器』。"
+        cases = [
+            ({"wrd_pt": {"cat": 5, "dog": 8, "bird": 12}, "srch_wrds": ["dog", "fish", "cat"]}, 13),
+            ({"wrd_pt": {"apple": 10, "banana": 15}, "srch_wrds": ["orange", "grape"]}, 0),
+            ({"wrd_pt": {"a": 3, "b": 7}, "srch_wrds": ["a", "a", "b", "x", "a"]}, 16),
+        ]
+        for ov, exp in cases:
+            out, _ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            lines = _non_empty_lines(out)
+            if not lines or _extract_ints(lines[-1]) != [exp]:
+                return False, f"覆寫測資後總得分不符，預期：{exp}。"
+        return True, "單字積分查詢器多組測資全數通過！"
+
+    def _chk_prac2(g):
+        cell = _find_cell("10.4.2 練習", lambda c: "blck" in c["unparsed"] and "vis_lgs" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.4.2 練習題：黑名單訪客即時過濾系統』。"
+        cases = [
+            (
+                {"blck": {"192.168.1.10": "濫發請求", "10.0.0.5": "惡意爬蟲"}, "vis_lgs": ["192.168.1.10", "192.168.1.100", "10.0.0.5"]},
+                [("封鎖", "192.168.1.10"), ("放行", "192.168.1.100"), ("封鎖", "10.0.0.5")],
+            ),
+            (
+                {"blck": {"127.0.0.1": "本機測試"}, "vis_lgs": ["172.16.0.1", "127.0.0.1"]},
+                [("放行", "172.16.0.1"), ("封鎖", "127.0.0.1")],
+            ),
+        ]
+        for ov, exp in cases:
+            out, _ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            lines = _non_empty_lines(out)
+            if len(lines) != len(exp):
+                return False, f"輸出行數不符，預期 {len(exp)} 行。"
+            for ln, (label, ip) in zip(lines, exp):
+                if label not in ln or ip not in ln:
+                    return False, f"過濾輸出不符，預期包含 '{label}' 與 '{ip}'。"
+        return True, "黑名單訪客即時過濾系統通過！"
+
+    def _chk_prac3(g):
+        cell = _find_cell("10.4.3 練習", lambda c: "exm_outs" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.4.3 練習題：及格名單公告系統』。"
+        cases = [
+            (
+                {"exm_outs": {"Tom": 75, "Ken": 52, "Amy": 90}},
+                [("[合格]", "Tom", "75"), ("[需加強]", "Ken", "52"), ("[合格]", "Amy", "90")],
+            ),
+            (
+                {"exm_outs": {"Leo": 60, "Zoe": 59}},
+                [("[合格]", "Leo", "60"), ("[需加強]", "Zoe", "59")],
+            ),
+        ]
+        for ov, exp in cases:
+            out, _ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            lines = _non_empty_lines(out)
+            if len(lines) != len(exp):
+                return False, f"輸出行數不符，預期 {len(exp)} 行。"
+            for ln, (tag, stu, sc) in zip(lines, exp):
+                if tag not in ln or stu not in ln or sc not in ln:
+                    return False, f"公告格式不符，預期：{tag} {stu}: {sc}分。"
+        return True, "及格名單公告系統通過！"
+
+    def _chk_prac4(g):
+        cell = _find_cell("10.4.4 練習", lambda c: "sensor_data" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.4.4 練習題：數據離群值計數』。"
+        cases = [
+            ({"sensor_data": {"Mon": 25.0, "Tue": 26.0, "Wed": 30.0, "Thu": 31.0, "Fri": 28.0}}, (28.0, 2)),
+            ({"sensor_data": {"Sat": 20.0, "Sun": 20.0}}, (20.0, 0)),
+            ({"sensor_data": {"D1": 10.0, "D2": 20.0, "D3": 30.0}}, (20.0, 1)),
+        ]
+        for ov, (exp_avg, exp_cnt) in cases:
+            out, _ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            lines = _non_empty_lines(out)
+            if len(lines) < 2:
+                return False, "請輸出兩行：平均溫度 與 高於平均天數。"
+            fvals = _extract_floats(lines[0])
+            ivals = _extract_ints(lines[1])
+            if not fvals or abs(fvals[-1] - exp_avg) > 0.05:
+                return False, f"平均溫度不符，預期：{exp_avg:.1f}。"
+            if ivals != [exp_cnt]:
+                return False, f"嚴格高於平均天數不符，預期：{exp_cnt}。"
+        return True, "數據離群值計數多組測資通過！"
+
+    def _chk_prac5(g):
+        cell = _find_cell("10.4.5 練習", lambda c: "board104" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.4.5 練習題：最高分得主尋找』。"
+        if not _has_call(cell, "items"):
+            return False, "請使用 board104.items() 走訪玩家與分數。"
+        cases = [
+            ({"board104": {"player_A": 1500, "player_B": 2850, "player_C": 2100}}, ("player_B", 2850)),
+            ({"board104": {"IronMan": 98, "Thor": 95, "Hulk": 92}}, ("IronMan", 98)),
+            ({"board104": {"First": 50, "Second": 50, "Third": 10}}, ("First", 50)),
+        ]
+        for ov, (exp_name, exp_score) in cases:
+            out, _ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            lines = _non_empty_lines(out)
+            if not lines or exp_name not in lines[-1] or _extract_ints(lines[-1]) != [exp_score]:
+                return False, f"冠軍輸出不符，預期：{exp_name}（{exp_score} 分）。"
+        return True, "最高分得主尋找（含同分保留首位）通過！"
+
+    def _chk_prac6(g):
+        cell = _find_cell("10.4.6 練習", lambda c: "wrds104" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.4.6 練習題：字串長度索引字典』。"
+        if not _has_node(cell, ast.DictComp):
+            return False, "請使用字典生成式 {w: len(w) for ...} 完成。"
+        cases = [
+            ({"wrds104": ["cat", "elephant", "dog", "tiger"]}, {"elephant": 8, "tiger": 5}),
+            ({"wrds104": ["hi", "apcs", "python", "go"]}, {"apcs": 4, "python": 6}),
+        ]
+        for ov, exp_dct in cases:
+            out, ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            matched = False
+            for key_nm, obj in ns.items():
+                if key_nm != "wrds104" and not key_nm.startswith("__") and type(obj) is dict and obj == exp_dct:
+                    matched = True
+                    break
+            if not matched:
+                for ln in _non_empty_lines(out):
+                    parsed_obj = _extract_dict_from_line(ln)
+                    if parsed_obj == exp_dct:
+                        matched = True
+                        break
+            if not matched:
+                return False, f"結果字典不符，預期：{exp_dct!r}。"
+        return True, "字串長度索引字典生成式通過！"
+
+    # --------------------------------------------------------------------------
+    # 挑戰題（6 題共 25 分，全部固定變數覆寫沙盒對拍＋技法檢查）
+    # --------------------------------------------------------------------------
+    def _chk_chal1(g):
+        cell = _find_cell("10.4.1 挑戰", lambda c: "tokens" in c["unparsed"] and "cnts" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.4.1 挑戰題：計數器累加實戰』。"
+        if not _has_call(cell, "get"):
+            return False, "請使用 cnts.get(ch, 0) + 1 累加。"
+        if _has_node(cell, ast.If) or _has_node(cell, ast.IfExp):
+            return False, "本題要求不使用 if-else，請純用 cnts.get(ch, 0) + 1 完成！"
+        if "Counter" in cell["unparsed"]:
+            return False, "本題禁止使用 collections.Counter！"
+        cases = [
+            ({"tokens": ["a", "b", "a", "c", "b", "a"]}, {"a": 3, "b": 2, "c": 1}),
+            ({"tokens": ["x", "y", "x", "x", "z", "y"]}, {"x": 3, "y": 2, "z": 1}),
+        ]
+        for ov, exp_dct in cases:
+            out, ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            if ns.get("cnts") != exp_dct:
+                return False, f"統計結果 cnts 不符，預期：{exp_dct!r}。"
+        return True, "get() 無 if-else 計數器挑戰通過！"
+
+    def _chk_chal2(g):
+        cell = _find_cell("10.4.2 挑戰", lambda c: "ns104" in c["unparsed"] and "tg104" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.4.2 挑戰題：兩數之和 Two Sum』。"
+        if not _has_node(cell, ast.In):
+            return False, "請使用 in 運算子搭配 seen 字典達成 O(N) 查詢。"
+        cases = [
+            ({"ns104": [2, 7, 11, 15], "tg104": 9}, [0, 1]),
+            ({"ns104": [3, 2, 4, 8], "tg104": 6}, [1, 2]),
+        ]
+        for ov, exp_pair in cases:
+            out, ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            seen_obj = ns.get("seen")
+            if type(seen_obj) is not dict or not seen_obj:
+                return False, "請將走訪過的數值與索引存入 seen 字典。"
+            lines = _non_empty_lines(out)
+            if not lines or _extract_ints(lines[-1]) != exp_pair:
+                return False, f"組合索引不符，預期：{tuple(exp_pair)}。"
+        return True, "Two Sum 雜湊解法多組測資通過！"
+
+    def _chk_chal3(g):
+        cell = _find_cell("10.4.3 挑戰", lambda c: "cafe_menu" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.4.3 挑戰題：依字母順序格式化輸出菜單』。"
+        if not _has_call(cell, "sorted"):
+            return False, "請使用 sorted(cafe_menu.keys()) 依字母排序。"
+        cases = [
+            (
+                {"cafe_menu": {"Mocha": 130, "Latte": 120, "Americano": 85, "Espresso": 75}},
+                [(1, "Americano", 85), (2, "Espresso", 75), (3, "Latte", 120), (4, "Mocha", 130)],
+            ),
+            (
+                {"cafe_menu": {"Tea": 40, "Cocoa": 90, "Juice": 60}},
+                [(1, "Cocoa", 90), (2, "Juice", 60), (3, "Tea", 40)],
+            ),
+        ]
+        for ov, exp_rows in cases:
+            out, _ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            lines = _non_empty_lines(out)
+            if len(lines) != len(exp_rows):
+                return False, f"輸出行數不符，預期 {len(exp_rows)} 行。"
+            for ln, (num, item_nm, price) in zip(lines, exp_rows):
+                if not ln.startswith(f"{num}.") or item_nm not in ln or f"${price}" not in ln:
+                    return False, f"格式不符，預期：{num}. {item_nm} : ${price}。"
+        return True, "字母排序菜單格式化輸出通過！"
+
+    def _chk_chal4(g):
+        cell = _find_cell("10.4.4 挑戰", lambda c: "portfolio" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.4.4 挑戰題：極值差（全距 Range）計算』。"
+        if _has_node(cell, ast.For) or _has_node(cell, ast.While):
+            return False, "本題禁止手動迴圈比大小，請直接使用 max() 與 min() 搭配 values()！"
+        if not (_has_call(cell, "max") and _has_call(cell, "min") and _has_call(cell, "values")):
+            return False, "請使用 max(portfolio.values()) - min(portfolio.values())。"
+        cases = [
+            ({"portfolio": {"AAPL": 180, "TSLA": 240, "NVDA": 460, "MSFT": 330}}, 280),
+            ({"portfolio": {"A": 50, "B": 125, "C": 90}}, 75),
+        ]
+        for ov, exp in cases:
+            out, _ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            lines = _non_empty_lines(out)
+            if not lines or _extract_ints(lines[-1]) != [exp]:
+                return False, f"價格全距不符，預期：{exp}。"
+        return True, "極值全距計算挑戰通過！"
+
+    def _chk_chal5(g):
+        cell = _find_cell("10.4.5 挑戰", lambda c: "cd_cntr" in c["unparsed"] and "cntr_cd" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.4.5 挑戰題：反轉字典』。"
+        if not _has_call(cell, "items"):
+            return False, "請使用 cd_cntr.items() 走訪並反轉字典。"
+        cases = [
+            ({"cd_cntr": {"TW": "Taiwan", "JP": "Japan", "US": "USA"}}, {"Taiwan": "TW", "Japan": "JP", "USA": "US"}),
+            ({"cd_cntr": {"KR": "Korea", "FR": "France"}}, {"Korea": "KR", "France": "FR"}),
+        ]
+        for ov, exp_dct in cases:
+            out, ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            if ns.get("cntr_cd") != exp_dct:
+                return False, f"反轉字典 cntr_cd 不符，預期：{exp_dct!r}。"
+        return True, "反轉字典挑戰多組測資通過！"
+
+    def _chk_chal6(g):
+        cell = _find_cell("10.4.6 挑戰", lambda c: "mapping" in c["unparsed"])
+        if cell is None:
+            return False, "請完成並執行『10.4.6 挑戰題：單行字典反轉與大寫轉換』。"
+        if not (_has_node(cell, ast.DictComp) and _has_call(cell, "upper")):
+            return False, "請使用單行字典生成式並呼叫 .upper()。"
+        cases = [
+            ({"mapping": {"a": 1, "b": 2, "c": 3, "d": 4}}, {2: "B", 4: "D"}),
+            ({"mapping": {"x": 6, "y": 7, "z": 8}}, {6: "X", 8: "Z"}),
+        ]
+        for ov, exp_dct in cases:
+            out, ns, err = _run_with_overrides(cell, ov)
+            if err is not None:
+                return False, f"執行失敗（{err}）。"
+            matched = False
+            for key_nm, obj in ns.items():
+                if key_nm != "mapping" and not key_nm.startswith("__") and type(obj) is dict and obj == exp_dct:
+                    matched = True
+                    break
+            if not matched:
+                for ln in _non_empty_lines(out):
+                    parsed_obj = _extract_dict_from_line(ln)
+                    if parsed_obj == exp_dct:
+                        matched = True
+                        break
+            if not matched:
+                return False, f"反轉大寫偶數篩選結果不符，預期：{exp_dct!r}。"
+        return True, "單行字典反轉與大寫轉換挑戰通過！"
 
     test_cases = [
-        # ----------------------------------------------------------------------
-        # 10-4-1 安全取值神器：d.get(key, default) (共 16 分: 5 + 6 + 5)
-        # ----------------------------------------------------------------------
-        ("10-4-1", "填空題", "使用 get() 查詢餐點價格 menu.get(item, -1)", 5, (),
-         lambda g: (
-             (True, "get() 安全取值填空正確！")
-             if ("menu.get" in history_str and "-1" in history_str) or ("get(" in history_str and "-1" in history_str)
-             else (False, "請在 10-4-1 填空題填入 menu.get(itm_nm104, -1)！")
-         )),
+        ("10-4-1", "範例題", "安全查詢學生成績 get()", 5, ["demo_alcsc", "demo_dvdsc", "demo_evasc", "demo_s104"], _chk_ex1),
+        ("10-4-1", "填空題", "使用 get() 查詢餐點價格", 5, ["prc104"], _chk_fill1),
+        ("10-4-1", "練習題", "單字積分查詢器", 5, [], _chk_prac1),
+        ("10-4-1", "挑戰題", "計數器累加實戰（無 if-else）", 5, [], _chk_chal1),
 
-        ("10-4-1", "練習題", "單字積分查詢器 (wrd_pt.get(w, 0))", 6, (),
-         lambda g: (
-             (True, "單字積分安全累加正確！")
-             if (".get(" in history_str and "0" in history_str) or ("wrd_pt" in history_str)
-             else (False, "請使用 .get(w, 0) 累加查詢單字的分數！")
-         )),
+        ("10-4-2", "範例題", "會員權限檢查與 O(1) 判定", 4, ["demo_vm104", "demo_qusr", "demo_ngst"], _chk_ex2),
+        ("10-4-2", "填空題", "快速庫存判定 not in", 4, ["status"], _chk_fill2),
+        ("10-4-2", "練習題", "黑名單訪客即時過濾系統", 4, [], _chk_prac2),
+        ("10-4-2", "挑戰題", "兩數之和 Two Sum 雜湊解法", 4, [], _chk_chal2),
 
-        ("10-4-1", "挑戰題", "不使用 if-else 之計數器累加 cnts[w] = cnts.get(w, 0) + 1", 5, (),
-         lambda g: (
-             (True, "一行 get() 計數器實作正確！")
-             if ("get(" in history_str and "+ 1" in history_str) or ("get(" in history_str and "+1" in history_clean)
-             else (False, "請使用 cnts[w] = cnts.get(w, 0) + 1 實現無分支計數！")
-         )),
+        ("10-4-3", "範例題", "走訪通訊錄與依鍵排序", 4, ["demo_cntc"], _chk_ex3),
+        ("10-4-3", "填空題", "走訪印出庫存不足商品", 4, ["shrt_itms"], _chk_fill3),
+        ("10-4-3", "練習題", "及格名單公告系統", 4, [], _chk_prac3),
+        ("10-4-3", "挑戰題", "依字母順序格式化輸出菜單", 4, [], _chk_chal3),
 
-        # ----------------------------------------------------------------------
-        # 10-4-2 成員檢查：key in d 與 key not in d (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("10-4-2", "填空題", "使用 not in 檢查庫存 item not in invn104", 5, (),
-         lambda g: (
-             (True, "not in 成員檢查填空正確！")
-             if ("not in invn104" in history_str or "notin invn104" in history_clean or "not in" in history_str)
-             else (False, "請在 10-4-2 填空題填入 not in invn104！")
-         )),
+        ("10-4-4", "範例題", "月度銷售額極值與統計", 4, ["demo_t104", "demo_best", "demo_worst", "demo_a104"], _chk_ex4),
+        ("10-4-4", "填空題", "計算平均考卷分數", 4, ["tot_sc7", "avg_sc104"], _chk_fill4),
+        ("10-4-4", "練習題", "數據離群值計數", 4, [], _chk_prac4),
+        ("10-4-4", "挑戰題", "極值差全距計算", 4, [], _chk_chal4),
 
-        ("10-4-2", "練習題", "黑名單訪客即時過濾系統 (ip in blck)", 6, (),
-         lambda g: (
-             (True, "黑名單即時判定正確！")
-             if ("in blck" in history_str or "not in blck" in history_str)
-             else (False, "請以 O(1) in 運算子檢查訪客 IP 是否在黑名單中！")
-         )),
+        ("10-4-5", "範例題", "員工考績調整與雙變數走訪", 4, ["demo_slrs", "demo_new_pay"], _chk_ex5),
+        ("10-4-5", "填空題", "雙變數解包列印菜單", 4, ["affr_drnk"], _chk_fill5),
+        ("10-4-5", "練習題", "最高分得主尋找", 4, [], _chk_prac5),
+        ("10-4-5", "挑戰題", "反轉字典（鍵值互換）", 4, [], _chk_chal5),
 
-        ("10-4-2", "挑戰題", "兩數之和（Two Sum）O(N) 雜湊字典解法", 6, (),
-         lambda g: (
-             (True, "Two Sum 字典雜湊解法正確！")
-             if ("tg104 - num" in history_str or "tg104 - x" in history_str or "tg104-num" in history_clean) and ("in seen" in history_str)
-             else (False, "請使用 seen 字典記錄數值與索引，以 O(N) 找出兩數之和目標！")
-         )),
+        ("10-4-6", "範例題", "字典生成式多樣應用", 4, ["demo_dprcs", "demo_lfrts", "demo_sqdct"], _chk_ex6),
+        ("10-4-6", "填空題", "生成及格學生字典", 4, ["pssd_stu"], _chk_fill6),
+        ("10-4-6", "練習題", "字串長度索引字典", 4, [], _chk_prac6),
+        ("10-4-6", "挑戰題", "單行字典反轉與大寫轉換", 4, [], _chk_chal6),
+    ]
 
-        # ----------------------------------------------------------------------
-        # 10-4-3 鍵走訪：for k in d 或 d.keys() (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("10-4-3", "填空題", "走訪庫存不足商品 for item in stck", 5, (),
-         lambda g: (
-             (True, "鍵走訪與條件篩選填空正確！")
-             if ("in stck" in history_str and "shrt_itms" in history_str)
-             else (False, "請在 10-4-3 填空題走訪 stck 並篩選庫存 < 5 的商品！")
-         )),
-
-        ("10-4-3", "練習題", "及格名單公告系統 (走訪 exm_outs 鍵)", 6, (),
-         lambda g: (
-             (True, "學生成績及格名單走訪正確！")
-             if ("for name in exm_outs" in history_str or "for student in" in history_str or "in exm_outs" in history_str) and (">= 60" in history_str)
-             else (False, "請走訪學生姓名並篩選成績 >= 60 的學生！")
-         )),
-
-        ("10-4-3", "挑戰題", "依字母順序排序走訪菜單 sorted(cafe_menu.keys())", 6, (),
-         lambda g: (
-             (True, "菜單鍵字母排序走訪正確！")
-             if ("sorted(" in history_str and "cafe_menu" in history_str)
-             else (False, "請使用 sorted(cafe_menu) 依字母順序印出品項與價格！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 10-4-4 值走訪：d.values() 與極值統計 (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("10-4-4", "填空題", "sum(exm_sc.values()) 計算總分與平均", 5, (),
-         lambda g: (
-             (True, "values() 總和統計填空正確！")
-             if ("values()" in history_clean)
-             else (False, "請在 10-4-4 填空題填入 exm_sc.values()！")
-         )),
-
-        ("10-4-4", "練習題", "數據離群值計數 (sum/len 計算平均溫度)", 6, (),
-         lambda g: (
-             (True, "平均值計算與離群統計正確！")
-             if ("sensor_data.values()" in history_clean or "values()" in history_str) and ("sum(" in history_str)
-             else (False, "請使用 values() 計算平均溫度並統計高於平均的天數！")
-         )),
-
-        ("10-4-4", "挑戰題", "股票收盤價極值全距 max(values) - min(values)", 6, (),
-         lambda g: (
-             (True, "極值全距計算正確！")
-             if ("max(" in history_str and "min(" in history_str and "values()" in history_str)
-             else (False, "請使用 max(portfolio.values()) - min(portfolio.values()) 一行算出全距！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 10-4-5 鍵值對走訪：for k, v in d.items() (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("10-4-5", "填空題", "雙變數解包走訪 for drink, prc104 in drink_menu.items()", 5, (),
-         lambda g: (
-             (True, "items() 雙變數解包走訪填空正確！")
-             if ("drink_menu.items()" in history_clean or "items()" in history_str)
-             else (False, "請在 10-4-5 填空題填入 drink_menu.items()！")
-         )),
-
-        ("10-4-5", "練習題", "最高分得主尋找 (items 走訪維護 max_player)", 6, (),
-         lambda g: (
-             (True, "最高分得主走訪搜尋正確！")
-             if ("items()" in history_str and "board104" in history_str) and ("> max_score" in history_str or "> max" in history_str)
-             else (False, "請透過 items() 走訪找出獲得最高分的玩家！")
-         )),
-
-        ("10-4-5", "挑戰題", "反轉字典（鍵值互換 Invert Dictionary）", 6, (),
-         lambda g: (
-             (True, "鍵值互換反轉字典正確！")
-             if ("items()" in history_str and ("country" in history_str or "code" in history_str)) and ("[" in history_str and "]=" in history_clean)
-             else (False, "請透過 items() 將國碼與國家名稱互換鍵值！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 10-4-6 字典生成式 (Dictionary Comprehension) (共 16 分: 5 + 6 + 5)
-        # ----------------------------------------------------------------------
-        ("10-4-6", "填空題", "生成及格學生字典 {k: v for k, v in scores.items() if v >= 60}", 5, (),
-         lambda g: (
-             (True, "字典生成式填空正確！")
-             if ("items()" in history_str and ">= 60" in history_str) or (">=60" in history_clean)
-             else (False, "請在 10-4-6 填空題填入 raw_scores.items() 與 60！")
-         )),
-
-        ("10-4-6", "練習題", "字串長度索引字典 {w: len(w) for w in wrds104 if len(w) >= 4}", 6, (),
-         lambda g: (
-             (True, "字串長度生成式字典正確！")
-             if ("len(" in history_str and "for" in history_str and "wrds104" in history_str)
-             else (False, "請以字典生成式挑選長度 >= 4 的單字建立字典！")
-         )),
-
-        ("10-4-6", "挑戰題", "單行字典反轉與大寫轉換 {v: k.upper() for k, v in mapping.items()}", 5, (),
-         lambda g: (
-             (True, "單行字典生成式反轉與大寫正確！")
-             if ("upper()" in history_str and "items()" in history_str and "mapping" in history_str)
-             else (False, "請只用一行字典生成式完成數值鍵與大寫字串值的建立！")
-         ))    ]
-
-    pass_count = 0
     item_results = []
+    pass_count = 0
     item_outputs = []
 
     for uid, qtype, name, pts, watch, checker in test_cases:
         try:
             ok, msg = checker(env)
-        except Exception:
-            ok, msg = False, "執行檢驗時發生異常，請確認程式碼是否可正常執行"
+        except Exception as exc:
+            ok, msg = False, f"檢驗時發生異常：{exc}"
 
         item_score = pts if ok else 0
-        total_score += item_score
         if ok:
+            total_score += pts
             pass_count += 1
             icon = "✅"
             status = f"通過 (+{pts}分)"
         else:
             icon = "❌"
-            status = f"未通過 (0/{pts}分)"
+            status = "未通過 (0分)"
 
         out_lines = [f"{icon} [{uid} {qtype}] {_pad(name, 44)} ➔ {status}"]
         if not ok:
@@ -322,7 +780,7 @@ def auto_grade_unit_10_4(env=None):
         })
 
     if total_score >= 90:
-        badge = '🏆 完美滿分！你已經徹底攻克二維陣列核心技術，具備 APCS 實戰高手水準！'
+        badge = '🏆 完美滿分！你已經徹底攻克字典核心技術，具備 APCS 實戰高手水準！'
     elif total_score >= 80:
         badge = '🌟 優秀！觀念掌握非常扎實，稍微細心檢查即可登峰造極！'
     elif total_score >= 60:

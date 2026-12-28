@@ -24,6 +24,7 @@
 
 import sys
 import os
+import ast
 import json
 import urllib.request
 import urllib.parse
@@ -38,10 +39,6 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
-# 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
-NOTEBOOK_FILE = "PythAPCS123_9-8_grid_raycasting_and_apcs_g596.ipynb"
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,6 +72,14 @@ def _student_value(env, names):
             parts.append(f"{name}=缺")
     return ", ".join(parts)[:80]
 
+# ------------------------------------------------------------------------------
+# 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
+# ------------------------------------------------------------------------------
+LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
+# 版次 token。Apps Script 用它確認這次送出的是現行契約。
+GRADER_VERSION = "2026-12-28"
+NOTEBOOK_FILE = "PythAPCS123_9-8_grid_raycasting_and_apcs_g596.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -97,6 +102,79 @@ def fetch_google_account_info(env=None):
     google_email = str(env.get("google_email") or os.environ.get("GOOGLE_EMAIL") or "").strip() or None
     google_name = str(env.get("google_name") or os.environ.get("GOOGLE_NAME") or "").strip() or None
     return google_email, google_name
+
+
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
+    raw = env.get("_ih") or env.get("In") or []
+    if not isinstance(raw, list):
+        return []
+
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
+
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
+
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
+        try:
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
+
+
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
 
 
 def auto_grade_unit_9_8(env=None):
@@ -135,160 +213,455 @@ def auto_grade_unit_9_8(env=None):
 
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+    cells = _parsed_cells(env)
 
-    input_history = env.get("_ih", env.get("In", []))
-    history_str = "\n".join(input_history) if isinstance(input_history, list) else ""
-    history_clean = history_str.replace(" ", "")
+    def _run_cell_sandbox(cell, extra_inputs=None, pre_env=None):
+        import io, copy
+        if cell is None:
+            return None
+        lines = []
+        inp_iter = iter(extra_inputs or [])
+        inp_calls = [0]
 
+        def _fake_print(*args, sep=" ", end="\n", **_kwargs):
+            lines.append(sep.join(str(a) for a in args) + end)
+
+        def _fake_input(_prompt=""):
+            inp_calls[0] += 1
+            if inp_calls[0] > 200:
+                raise EOFError("EOF")
+            try:
+                return next(inp_iter)
+            except StopIteration:
+                raise EOFError("EOF")
+
+        sandbox = {"__name__": "__grader_sandbox__", "print": _fake_print}
+        if pre_env:
+            for k, v in pre_env.items():
+                sandbox[k] = copy.deepcopy(v)
+        old_stdin = sys.stdin
+        if extra_inputs is not None:
+            sandbox["input"] = _fake_input
+            sys.stdin = io.StringIO("\n".join(extra_inputs) + "\n")
+        try:
+            exec(compile(cell["tree"], "<cell>", "exec"), sandbox)
+        except BaseException:
+            return None
+        finally:
+            if extra_inputs is not None:
+                sys.stdin = old_stdin
+        stdout = "".join(lines)
+        sandbox["_stdout"] = stdout
+        sandbox["_lines"] = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
+        return sandbox
+
+    def _has_call(tree, name):
+        return any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == name
+            for node in ast.walk(tree)
+        )
+
+    def _has_io(tree):
+        has_in = _has_call(tree, "input") or "stdin" in ast.unparse(tree)
+        return has_in and _has_call(tree, "print")
+
+    def _is_tagged(src):
+        first = src.strip().splitlines()[0] if src.strip() else ""
+        return any(f"9.8.{i}" in first for i in range(1, 7))
+
+    def _match_tag(src, tag_keywords):
+        first = src.strip().splitlines()[0] if src.strip() else ""
+        return all(k in first for k in tag_keywords)
+
+    def _match_cases(cell, cases, order_insensitive=False):
+        for inp_lines, expect_lines in cases:
+            sb = _run_cell_sandbox(cell, extra_inputs=inp_lines)
+            if sb is None:
+                return False
+            got = sb["_lines"]
+            if len(got) != len(expect_lines):
+                return False
+            for g_ln, e_ln in zip(got, expect_lines):
+                gt, et = g_ln.split(), e_ln.split()
+                if (sorted(gt) != sorted(et)) if order_insensitive else (gt != et):
+                    return False
+        return True
+
+    def _eval_io_cases(cell, cases, extra_ast_ok=None, alt_cases_list=None, order_insensitive=False):
+        if cell is None:
+            return False
+        if extra_ast_ok is not None and not extra_ast_ok(cell):
+            return False
+        if _match_cases(cell, cases, order_insensitive=order_insensitive):
+            return True
+        if alt_cases_list:
+            for alt in alt_cases_list:
+                if _match_cases(cell, alt, order_insensitive=order_insensitive):
+                    return True
+        return False
+
+    def _check_io_problem(tag_keywords, cases, ok_msg, fail_msg, extra_ast_ok=None, alt_cases_list=None, order_insensitive=False):
+        tagged_cell = _latest_cell(
+            cells,
+            lambda c: _match_tag(c["src"], tag_keywords) and _has_io(c["tree"]),
+        )
+        if tagged_cell is not None:
+            if _eval_io_cases(tagged_cell, cases, extra_ast_ok=extra_ast_ok, alt_cases_list=alt_cases_list, order_insensitive=order_insensitive):
+                return True, ok_msg
+            return False, fail_msg
+        for c in reversed(cells):
+            if c["is_demo"] or not _has_io(c["tree"]) or _is_tagged(c["src"]):
+                continue
+            if _eval_io_cases(c, cases, extra_ast_ok=extra_ast_ok, alt_cases_list=alt_cases_list, order_insensitive=order_insensitive):
+                return True, ok_msg
+        return False, fail_msg
+
+    # 9-8-1
+    def _check_981_demo(g):
+        if g.get("demo_s098") == 5:
+            return True, "已執行 9-8-1 範例：向右發射射線軌跡推進！"
+        if _latest_cell(cells, lambda c: "demo_crr_r" in c["top_names"], include_demo=True) is not None:
+            return True, "已執行 9-8-1 範例：向右發射射線軌跡推進！"
+        return False, "請先點擊 9-8-1 範例儲存格的 ▶ 播放鍵執行一次！"
+
+    def _check_981_fill(g):
+        cell = _latest_cell(cells, lambda c: "dr098" in c["top_names"] and "dc098" in c["top_names"])
+        if cell is not None:
+            sb = _run_cell_sandbox(cell)
+            out = sb["_stdout"] if sb else ""
+            if (
+                sb is not None
+                and sb.get("dr098") == 1
+                and sb.get("curr_r") == 6
+                and all(p in out for p in ("(2, 3)", "(3, 3)", "(4, 3)", "(5, 3)"))
+            ):
+                return True, "向下發射射線向量與推進更新填空正確！"
+            return False, "請在 9-8-1 填空題補齊 1、R、dr098 與 dc098！"
+        if not cells and g.get("dr098") == 1 and g.get("curr_r") == 6:
+            return True, "向下發射射線向量與推進更新填空正確！"
+        return False, "請在 9-8-1 填空題完成填空並執行！"
+
+    def _check_981_prac(_g):
+        return _check_io_problem(
+            ("9.8.1", "練習"),
+            [
+                (["3 4", "1 2 3 4", "5 6 7 8", "9 1 2 3", "1 0 0"], ["21"]),
+                (["3 3", "10 20 30", "40 50 60", "70 80 90", "0 1 1"], ["130"]),
+                (["2 2", "5 6", "7 8", "0 1 0"], ["0"]),
+            ],
+            "單向射線點數累加器對拍完全正確！",
+            "請在 9-8-1 練習題沿指定方向發射射線並累加穿透格子數值（不含起點）！",
+        )
+
+    def _check_981_chal(_g):
+        return _check_io_problem(
+            ("9.8.1", "挑戰"),
+            [
+                (["3 3", "1 20 3", "4 5 6", "7 8 9", "2 1"], ["25"]),
+                (["2 3", "10 20 1", "1 1 1", "0 2"], ["30"]),
+            ],
+            "向左與向上雙向射線取大對拍完全正確！",
+            "請在 9-8-1 挑戰題比較向左與向上兩條射線總和並輸出較大值！",
+        )
+
+    # 9-8-2
+    def _check_982_demo(g):
+        if g.get("demo_cr098") == 4 and g.get("demo_cc098") == 4:
+            return True, "已執行 9-8-2 範例：通用邊界防護斜角射線！"
+        if _latest_cell(cells, lambda c: "demo_cr098" in c["top_names"], include_demo=True) is not None:
+            return True, "已執行 9-8-2 範例：通用邊界防護斜角射線！"
+        return False, "請先點擊 9-8-2 範例儲存格的 ▶ 播放鍵執行一次！"
+
+    def _check_982_fill(g):
+        cell = _latest_cell(cells, lambda c: "crr_r098" in c["top_names"] and "crr_c098" in c["top_names"])
+        if cell is not None:
+            sb = _run_cell_sandbox(cell)
+            out = sb["_stdout"] if sb else ""
+            if (
+                sb is not None
+                and sb.get("crr_r098") == -1
+                and sb.get("crr_c098") == 2
+                and "撞牆" in out
+                and all(p in out for p in ("(2, 2)", "(1, 2)", "(0, 2)"))
+            ):
+                return True, "向上射線撞牆終止 break 填空正確！"
+            return False, "請在 9-8-2 填空題補齊 R、C 與 break！"
+        if not cells and g.get("crr_r098") == -1 and g.get("crr_c098") == 2:
+            return True, "向上射線撞牆終止填空正確！"
+        return False, "請在 9-8-2 填空題完成填空並執行！"
+
+    def _check_982_prac(_g):
+        return _check_io_problem(
+            ("9.8.2", "練習"),
+            [
+                (["5 5", "2 2", "0 1"], ["2"]),
+                (["4 6", "0 3", "-1 0"], ["0"]),
+                (["4 5", "1 1", "1 1"], ["2"]),
+            ],
+            "邊界阻斷射線長度計數器對拍完全正確！",
+            "請在 9-8-2 練習題輸出射線在地圖內能跨出的有效步數（不含起點）！",
+        )
+
+    def _check_982_chal(_g):
+        return _check_io_problem(
+            ("9.8.2", "挑戰"),
+            [
+                (["5 6", "1 2"], ["1 3 2 3"]),
+                (["3 4", "0 0"], ["0 2 0 3"]),
+            ],
+            "四邊界撞擊距離雷達對拍完全正確！",
+            "請在 9-8-2 挑戰題依序輸出上、下、左、右至邊界的有效步數！",
+        )
+
+    # 9-8-3
+    def _check_983_demo(g):
+        if g.get("demo_hfnd") is True and g.get("demo_hpos") == (1, 2):
+            return True, "已執行 9-8-3 範例：向右發射雷射擊中障礙物！"
+        if _latest_cell(cells, lambda c: "demo_hfnd" in c["top_names"], include_demo=True) is not None:
+            return True, "已執行 9-8-3 範例：向右發射雷射擊中障礙物！"
+        return False, "請先點擊 9-8-3 範例儲存格的 ▶ 播放鍵執行一次！"
+
+    def _check_983_fill(g):
+        cell = _latest_cell(cells, lambda c: "brd098" in c["top_names"] and "hit_row" in c["top_names"])
+        if cell is not None:
+            sb = _run_cell_sandbox(cell)
+            if sb is not None and sb.get("hit_row") == 2 and sb.get("curr_r") == 2:
+                return True, "向下探測第一個障礙物 break 中斷填空正確！"
+            return False, "請在 9-8-3 填空題補齊 break、dr 與 dc（遇第一個障礙物必須停止）！"
+        if not cells and g.get("hit_row") == 2:
+            return True, "向下探測第一個障礙物填空正確！"
+        return False, "請在 9-8-3 填空題完成填空並執行！"
+
+    def _check_983_prac(_g):
+        return _check_io_problem(
+            ("9.8.3", "練習"),
+            [
+                (["3 5", "0 0 0 0 0", "0 0 0 1 0", "0 0 0 0 0", "1 1", "0 1"], ["2"]),
+                (["3 3", "0 1 0", "0 0 0", "0 0 0", "2 0", "-1 0"], ["-1"]),
+            ],
+            "尋找最近障礙物距離對拍完全正確！",
+            "請在 9-8-3 練習題輸出擊中第一個石頭的步數距離，出界輸出 -1！",
+            alt_cases_list=[[
+                (["3 5", "0 0 0 0 0", "0 0 0 1 0", "0 0 0 0 0", "1 1 0 1"], ["2"]),
+                (["3 3", "0 1 0", "0 0 0", "0 0 0", "2 0 -1 0"], ["-1"]),
+            ]],
+        )
+
+    def _check_983_chal(_g):
+        return _check_io_problem(
+            ("9.8.3", "挑戰"),
+            [
+                (["1 5", "0 1 0 1 0", "0 0", "0 1"], ["0 3"]),
+                (["1 5", "0 0 2 1 0", "0 0", "0 1"], ["0 2"]),
+                (["1 4", "0 1 0 0", "0 0", "0 1"], ["Out of Bounds"]),
+            ],
+            "射線穿透 1 次普通障礙測試員對拍完全正確！",
+            "請在 9-8-3 挑戰題實作穿透 1 次普通障礙(1)、遇第 2 個 1 或鋼鐵牆(2)停止，出界輸出 Out of Bounds！",
+            alt_cases_list=[[
+                (["1 5", "0 1 0 1 0", "0 0 0 1"], ["0 3"]),
+                (["1 5", "0 0 2 1 0", "0 0 0 1"], ["0 2"]),
+                (["1 4", "0 1 0 0", "0 0 0 1"], ["Out of Bounds"]),
+            ]],
+        )
+
+    # 9-8-4
+    def _check_984_demo(g):
+        obj = g.get("demo_gd11")
+        if isinstance(obj, list) and len(obj) == 4 and all(isinstance(r, list) and len(r) == 4 for r in obj):
+            return True, "已執行 9-8-4 範例：十字雷射四方向最近目標掃描！"
+        if _latest_cell(cells, lambda c: "demo_gd11" in c["top_names"], include_demo=True) is not None:
+            return True, "已執行 9-8-4 範例：十字雷射四方向最近目標掃描！"
+        return False, "請先點擊 9-8-4 範例儲存格的 ▶ 播放鍵執行一次！"
+
+    def _check_984_fill(g):
+        cell = _latest_cell(cells, lambda c: "dr12" in c["top_names"] and "dc12" in c["top_names"] and "lit_count" in c["top_names"])
+        if cell is not None:
+            sb = _run_cell_sandbox(cell)
+            if sb is not None and sb.get("lit_count") == 8:
+                return True, "十字四方向照射空地格數 lit_count 填空正確！"
+            return False, "請在 9-8-4 填空題填入方向索引 d（dr12[d] 與 dc12[d]）！"
+        if not cells and g.get("lit_count") == 8:
+            return True, "十字四方向照射空地格數填空正確！"
+        return False, "請在 9-8-4 填空題完成填空並執行！"
+
+    def _check_984_prac(_g):
+        return _check_io_problem(
+            ("9.8.4", "練習"),
+            [
+                (["3 5", "0 1 0 1 0", "1 0 1 1 0", "0 1 0 0 0", "1 1"], ["5"]),
+                (["3 3", "0 0 0", "0 0 0", "0 0 0", "1 1"], ["0"]),
+                (["3 3", "0 1 0", "0 1 0", "0 0 0", "1 1"], ["1"]),
+            ],
+            "十字雷射滅怪器對拍完全正確！",
+            "請在 9-8-4 練習題統計從 (r, c) 向四向穿透消滅的怪物總數（不含起點）！",
+        )
+
+    def _check_984_chal(_g):
+        return _check_io_problem(
+            ("9.8.4", "挑戰"),
+            [
+                (["3 3", "0 1 0", "1 0 1", "0 1 0"], ["4"]),
+                (["2 2", "1 1", "1 1"], ["0"]),
+            ],
+            "最佳雷射塔選址對拍完全正確！",
+            "請在 9-8-4 挑戰題只在平地 (0) 建塔，輸出最大擊殺數（全無平地輸出 0）！",
+        )
+
+    # 9-8-5
+    def _check_985_demo(g):
+        obj = g.get("demo_gd12")
+        if isinstance(obj, list) and len(obj) == 3 and obj[1] == [0, 9, 1, 1, 9, 0]:
+            return True, "已執行 9-8-5 範例：同列雙柱區間連線染色！"
+        if _latest_cell(cells, lambda c: "demo_gd12" in c["top_names"], include_demo=True) is not None:
+            return True, "已執行 9-8-5 範例：同列雙柱區間連線染色！"
+        return False, "請先點擊 9-8-5 範例儲存格的 ▶ 播放鍵執行一次！"
+
+    def _check_985_fill(g):
+        cell = _latest_cell(cells, lambda c: "brd5" in c["top_names"])
+        if cell is not None:
+            sb = _run_cell_sandbox(cell)
+            b = sb.get("brd5") if sb else None
+            if (
+                isinstance(b, list)
+                and len(b) == 6
+                and b[1][1] == 9
+                and b[2][1] == 1
+                and b[3][1] == 1
+                and b[4][1] == 9
+            ):
+                return True, "垂直兩柱區間連線染色 brd5 填空正確！"
+            return False, "請在 9-8-5 填空題補齊 max(r1, r2) 與 col！"
+        b = g.get("brd5")
+        if not cells and isinstance(b, list) and len(b) == 6 and b[2][1] == 1 and b[3][1] == 1:
+            return True, "垂直兩柱區間連線染色填空正確！"
+        return False, "請在 9-8-5 填空題完成填空並執行！"
+
+    def _check_985_prac(_g):
+        return _check_io_problem(
+            ("9.8.5", "練習"),
+            [
+                (["2 5", "0 1 0 4"], ["0 9 1 1 9", "0 0 0 0 0"]),
+                (["3 4", "2 3 2 0"], ["0 0 0 0", "0 0 0 0", "9 1 1 9"]),
+            ],
+            "水平連線安全染色員對拍完全正確！",
+            "請在 9-8-5 練習題將兩柱設為 9、中間填為 1（注意 c1 > c2 的情況）並輸出！",
+        )
+
+    def _check_985_chal(_g):
+        return _check_io_problem(
+            ("9.8.5", "挑戰"),
+            [
+                (["5 5", "1 1 1 4", "1 2"], ["Blocked"]),
+                (["5 5", "4 2 1 2", "2 2"], ["Blocked"]),
+                (["5 5", "1 1 1 4", "2 2"], ["Connected"]),
+            ],
+            "第三柱阻擋判定對拍完全正確！",
+            "請在 9-8-5 挑戰題判斷第三柱是否卡在兩柱正中間線上，輸出 Blocked 或 Connected！",
+        )
+
+    # 9-8-6
+    def _check_986_demo(g):
+        if g.get("demo_tcvrd") == 6:
+            return True, "已執行 9-8-6 範例：APCS g596 四方向射線連線模擬！"
+        if _latest_cell(cells, lambda c: "demo_tcvrd" in c["top_names"], include_demo=True) is not None:
+            return True, "已執行 9-8-6 範例：APCS g596 四方向射線連線模擬！"
+        return False, "請先點擊 9-8-6 範例儲存格的 ▶ 播放鍵執行一次！"
+
+    def _check_986_fill(_g):
+        def _pred(c):
+            return (
+                not _has_io(c["tree"])
+                and any(isinstance(n, ast.While) for n in ast.walk(c["tree"]))
+                and "posts[curr_r][curr_c]" in c["clean"]
+                and "covered[mark_r][mark_c]" in c["clean"]
+            )
+        cell = _latest_cell(cells, _pred)
+        if cell is None:
+            return False, "請在 9-8-6 填空題補齊 K 與 break！"
+        base1 = {
+            "R": 1, "C": 5, "r": 0, "c": 0, "d": 0,
+            "dr": [0], "dc": [1], "curr_r": 0, "curr_c": 1, "steps": 1, "K": 3,
+            "posts": [[True, False, False, True, True]],
+            "covered": [[True, False, False, True, True]],
+        }
+        base2 = {
+            "R": 1, "C": 5, "r": 0, "c": 0, "d": 0,
+            "dr": [0], "dc": [1], "curr_r": 0, "curr_c": 1, "steps": 1, "K": 2,
+            "posts": [[True, False, False, True, True]],
+            "covered": [[True, False, False, True, True]],
+        }
+        sb1 = _run_cell_sandbox(cell, pre_env=base1)
+        sb2 = _run_cell_sandbox(cell, pre_env=base2)
+        ok1 = sb1 is not None and sb1["covered"][0] == [True, True, True, True, True] and sb1.get("curr_c") == 3
+        ok2 = sb2 is not None and sb2["covered"][0][1] is False and sb2["covered"][0][2] is False
+        if ok1 and ok2:
+            return True, "APCS g596 跨距限制 K 與 break 阻擋片段填空正確！"
+        return False, "請確認第一空填入 K（steps <= K），第二空填入 break！"
+
+    def _check_986_prac(_g):
+        return _check_io_problem(
+            ("9.8.6", "練習"),
+            [
+                (["4 5 4 3", "1 1 0", "1 4 0", "3 1 0"], ["6"]),
+                (["3 3 2 2", "0 0 0", "2 2 0"], ["2"]),
+                (["1 6 2 2", "0 0 0", "0 4 0"], ["2"]),
+            ],
+            "APCS g596 單純立柱版對拍完全正確！",
+            "請在 9-8-6 練習題實作 APCS g596 立柱與跨距 <= K 連線覆蓋總格數！",
+        )
+
+    def _check_986_chal(_g):
+        return _check_io_problem(
+            ("9.8.6", "挑戰"),
+            [
+                (["4 5 4 4", "1 1 0", "1 4 0", "3 1 0", "1 1 1"], ["2", "6"]),
+                (["1 5 4 4", "0 0 0", "0 2 0", "0 4 0", "0 2 1"], ["5", "5"]),
+                (["1 5 2 4", "0 0 0", "0 2 0", "0 4 0", "0 2 1"], ["2", "5"]),
+            ],
+            "APCS g596 完整版（含拔柱與歷史最大）對拍完全正確！",
+            "請在 9-8-6 挑戰題支援 t=1 拔柱，並兩行輸出最終覆蓋格數與歷史最大覆蓋格數！",
+        )
+
+    # 題目檢驗清單：v2 新制 24 題（範例 25 + 填空 25 + 練習 25 + 挑戰 25 = 100）
     test_cases = [
-        # ----------------------------------------------------------------------
-        # 9-8-1 沿單一方向連續推進模型 (while 迴圈) (共 16 分: 5 + 6 + 5)
-        # ----------------------------------------------------------------------
-        ("9-8-1", "填空題", "射線連續步進 while 邊界條件", 5, (),
-         lambda g: (
-             (True, "射線步進 while 條件填空正確！")
-             if ("while 0 <= curr_r < R098" in history_str or "while 0<=curr_r<R098" in history_clean or
-                 "0 <= curr_r < R098 and 0 <= curr_c < C098" in history_str)
-             else (False, "請在 9-8-1 填空題填入 while 邊界守護推進條件！")
-         )),
+        # 9-8-1 (5/5/5/5 = 20)
+        ("9-8-1", "範例題", "執行範例：向右發射射線軌跡推進", 5, ("demo_s098",), _check_981_demo),
+        ("9-8-1", "填空題", "向下發射射線向量與推進更新", 5, ("dr098", "curr_r"), _check_981_fill),
+        ("9-8-1", "練習題", "單向射線點數累加器", 5, (), _check_981_prac),
+        ("9-8-1", "挑戰題", "向左與向上雙向反向射線", 5, (), _check_981_chal),
 
-        ("9-8-1", "練習題", "朝右方射線掃描直至出界並印出軌跡", 6, (),
-         lambda g: (
-             (True, "單向射線掃描軌跡正確！")
-             if ("crr_c += 1" in history_str or "crr_c+=1" in history_clean) and "while" in history_str
-             else (False, "請使用 while 迴圈連續向右推進並印出經由座標！")
-         )),
+        # 9-8-2 (4/4/4/4 = 16)
+        ("9-8-2", "範例題", "執行範例：通用邊界防護斜角射線", 4, ("demo_cr098", "demo_cc098"), _check_982_demo),
+        ("9-8-2", "填空題", "向上射線撞牆終止 break", 4, ("crr_r098", "crr_c098"), _check_982_fill),
+        ("9-8-2", "練習題", "邊界阻斷射線長度計數器", 4, (), _check_982_prac),
+        ("9-8-2", "挑戰題", "四邊界撞擊距離雷達", 4, (), _check_982_chal),
 
-        ("9-8-1", "挑戰題", "射線行進步數累加統計", 5, (),
-         lambda g: (
-             (True, "射線步數累加正確！")
-             if ("stps098 += 1" in history_str or "stps098+=1" in history_clean or "step_count" in history_str)
-             else (False, "請統計射線自起點出發至出界前的總步數！")
-         )),
+        # 9-8-3 (4/4/4/4 = 16)
+        ("9-8-3", "範例題", "執行範例：向右雷射擊中障礙物", 4, ("demo_hfnd", "demo_hpos"), _check_983_demo),
+        ("9-8-3", "填空題", "向下探測第一個障礙物 break 中斷", 4, ("brd098", "hit_row"), _check_983_fill),
+        ("9-8-3", "練習題", "尋找最近障礙物距離", 4, (), _check_983_prac),
+        ("9-8-3", "挑戰題", "射線穿透 1 次普通障礙測試員", 4, (), _check_983_chal),
 
-        # ----------------------------------------------------------------------
-        # 9-8-2 射線撞牆邊界終止條件 (Boundary Stop) (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("9-8-2", "填空題", "撞牆判定與終止條件", 5, (),
-         lambda g: (
-             (True, "撞牆終止條件填空正確！")
-             if ("not (0 <= next_r < R098 and 0 <= next_c < C098)" in history_str or "break" in history_str or
-                 "0 <= next_r < R098" in history_str)
-             else (False, "請在 9-8-2 填空題填入撞牆終止防禦！")
-         )),
+        # 9-8-4 (4/4/4/4 = 16)
+        ("9-8-4", "範例題", "執行範例：十字雷射四方向掃描", 4, ("demo_gd11",), _check_984_demo),
+        ("9-8-4", "填空題", "統計十字四方向照射空地格數 lit_count", 4, ("lit_count",), _check_984_fill),
+        ("9-8-4", "練習題", "十字雷射滅怪器", 4, (), _check_984_prac),
+        ("9-8-4", "挑戰題", "最佳雷射塔選址", 4, (), _check_984_chal),
 
-        ("9-8-2", "練習題", "朝指定方向射線掃描回傳撞牆前最後合法座標", 6, (),
-         lambda g: (
-             (True, "撞牆極限座標鎖定正確！")
-             if ("last_r" in history_str or "last_c" in history_str or "crr_r2" in history_str) and "while" in history_str
-             else (False, "請掃描並回傳撞牆前的最後一個合法內部座標！")
-         )),
+        # 9-8-5 (4/4/4/4 = 16)
+        ("9-8-5", "範例題", "執行範例：同列雙柱區間連線染色", 4, ("demo_gd12",), _check_985_demo),
+        ("9-8-5", "填空題", "垂直兩柱區間連線染色 brd5", 4, ("brd5",), _check_985_fill),
+        ("9-8-5", "練習題", "水平連線安全染色員", 4, (), _check_985_prac),
+        ("9-8-5", "挑戰題", "第三柱阻擋判定", 4, (), _check_985_chal),
 
-        ("9-8-2", "挑戰題", "四方向撞牆距離計算 (上下左右距邊界長度)", 6, (),
-         lambda g: (
-             (True, "四向撞牆距離計算正確！")
-             if ("r" in history_str and "R098 - 1 - r" in history_str or "c" in history_str and "C098 - 1 - c" in history_str)
-             else (False, "請計算當前點至上下左右四面牆壁的步數距離！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 9-8-3 射線遇障礙物阻擋機制 (Obstacle Stop) (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("9-8-3", "填空題", "障礙物阻擋中斷 if grid[r][c] == '#': break", 5, (),
-         lambda g: (
-             (True, "障礙物阻擋中斷填空正確！")
-             if ("grid[curr_r][curr_c] == '#'" in history_str or "grid[curr_r][curr_c]=='#'" in history_clean or
-                 "grid[curr_r][curr_c] == 1" in history_str) and "break" in history_str
-             else (False, "請在 9-8-3 填空題填入遇障礙物 break 中斷！")
-         )),
-
-        ("9-8-3", "練習題", "射線搜尋最近障礙物座標與距離", 6, (),
-         lambda g: (
-             (True, "最近障礙物搜尋正確！")
-             if ("==" in history_str and "break" in history_str and "while" in history_str)
-             else (False, "請沿射線推進，回傳遭遇的第一個障礙物座標與距離！")
-         )),
-
-        ("9-8-3", "挑戰題", "被障礙物阻擋後將沿途格子染為指定符號", 6, (),
-         lambda g: (
-             (True, "射線沿途染色正確！")
-             if ("gd55[r][c] =" in history_str or "board[r][c] =" in history_str or "=" in history_str) and "while" in history_str
-             else (False, "請將射線前進路徑上的所有空格染色！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 9-8-4 十字四方向雷射掃描器 (Cross Laser Scanner) (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("9-8-4", "填空題", "十字四方向雷射掃描外層 for d in range(4)", 5, (),
-         lambda g: (
-             (True, "十字四方向雷射掃描填空正確！")
-             if ("for d in range(4)" in history_str or "for d in range(4):" in history_str or
-                 "range(4)" in history_clean)
-             else (False, "請在 9-8-4 填空題填入 for d in range(4) 驅動四向射線！")
-         )),
-
-        ("9-8-4", "練習題", "在 (r, c) 放置雷射塔並向四向射擊染色", 6, (),
-         lambda g: (
-             (True, "四向十字雷射染色正確！")
-             if ("range(4)" in history_str and "while" in history_str and ("+" in history_str or "*" in history_str))
-             else (False, "請以 (r, c) 為中心向四個方向發射雷射並標記軌跡！")
-         )),
-
-        ("9-8-4", "挑戰題", "多座雷射塔同時照射之覆蓋格子總數統計", 6, (),
-         lambda g: (
-             (True, "多塔覆蓋面積統計正確！")
-             if ("towers" in history_str or "tower" in history_str or "for" in history_str) and "count" in history_str
-             else (False, "請統計多座雷射塔共同覆蓋的所有不重複格子數！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 9-8-5 雙柱連線與網格區間染色 (Line Segment Marking) (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("9-8-5", "填空題", "同列水平連線染色 for c in range(c1 + 1, c2)", 5, (),
-         lambda g: (
-             (True, "水平區間染色填空正確！")
-             if ("range(c1 + 1, c2)" in history_str or "range(c1+1,c2)" in history_clean or
-                 "range(min(c1, c2) + 1, max(c1, c2))" in history_str)
-             else (False, "請在 9-8-5 填空題填入連線區間 range(c1 + 1, c2)！")
-         )),
-
-        ("9-8-5", "練習題", "給定兩柱座標，若在同行或同列則連線染色", 6, (),
-         lambda g: (
-             (True, "同行同列雙柱連線判斷正確！")
-             if ("r1 == r2" in history_str or "c1 == c2" in history_str) and "range" in history_str
-             else (False, "請判斷兩柱是否在同一行或同一直列，若是則將其中間格子染色！")
-         )),
-
-        ("9-8-5", "挑戰題", "若兩柱中間夾有障礙物則阻斷連線", 6, (),
-         lambda g: (
-             (True, "障礙物阻斷連線模擬正確！")
-             if ("blocked" in history_str or "break" in history_str or "is_blocked" in history_str)
-             else (False, "請檢查兩柱之間是否有障礙物，有障礙物時不可連線！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 9-8-6 APCS g596 骨牌遊戲：柱子拔除與連線阻擋動態模擬 (共 16 分: 5 + 6 + 5)
-        # ----------------------------------------------------------------------
-        ("9-8-6", "填空題", "APCS g596 跨距限制 stps098 <= K", 5, (),
-         lambda g: (
-             (True, "APCS g596 跨距限制填空正確！")
-             if ("stps098 <= K" in history_str or "stps098<=K" in history_clean or "step <= K" in history_str)
-             else (False, "請在 9-8-6 填空題填入 stps098 <= K！")
-         )),
-
-        ("9-8-6", "練習題", "APCS g596 單次加柱與四向連線模擬", 6, (),
-         lambda g: (
-             (True, "APCS g596 加柱連線模擬正確！")
-             if ("posts[r][c] = True" in history_str or "posts" in history_str) and "range(4)" in history_str
-             else (False, "請實作 APCS g596 加柱後的四向射線搜尋並連線！")
-         )),
-
-        ("9-8-6", "挑戰題", "APCS g596 柱子拔除與全地圖連線覆蓋結算", 5, (),
-         lambda g: (
-             (True, "APCS g596 拔柱與全地圖連線結算正確！")
-             if ("posts[r][c] = False" in history_str or "posts" in history_str) and "sum" in history_str
-             else (False, "請實作拔柱後重新連線並統計全圖被連線覆蓋的格子總數！")
-         ))    ]
+        # 9-8-6 (4/4/4/4 = 16)
+        ("9-8-6", "範例題", "執行範例：APCS g596 核心連線模擬", 4, ("demo_tcvrd",), _check_986_demo),
+        ("9-8-6", "填空題", "APCS g596 跨距限制 K 與 break 片段", 4, (), _check_986_fill),
+        ("9-8-6", "練習題", "APCS g596 骨牌遊戲（單純立柱版）", 4, (), _check_986_prac),
+        ("9-8-6", "挑戰題", "APCS g596 完整版（含拔柱與歷史最大）", 4, (), _check_986_chal),
+    ]
 
     pass_count = 0
     item_results = []

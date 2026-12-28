@@ -245,7 +245,7 @@ def auto_grade_unit_8_2(env=None):
         ("8-2-4", "挑戰題", "區間字串批次大翻轉 (mid_words[1:4] = mid_words[1:4][::-1])", 5, (),
          lambda g: (
              (True, "子區間切片提取、反轉與回填輸出正確！")
-             if ("mid_words[1:4] = mid_words[1:4][::-1]" in history_clean or "mid_words[1:4]=mid_words[1:4][::-1]" in history_clean) or
+             if ("mid_words[1:4]=mid_words[1:4][::-1]" in history_clean) or
                 ("A D C B E" in history_str)
              else (False, "請以 mid_words[1:4] = mid_words[1:4][::-1] 將中間 3 元素就地反轉回填並印出！")
          )),
@@ -272,7 +272,7 @@ def auto_grade_unit_8_2(env=None):
         ("8-2-5", "挑戰題", "緩衝區消費循環模擬器 (buffer[:2] = [] 與 buffer[:] = [])", 5, (),
          lambda g: (
              (True, "局部消費與全面清空兩階段切片刪除正確！")
-             if ("buffer[:2] = []" in history_clean or "buffer[:]=[]" in history_clean or "buffer[:] = []" in history_clean) or
+             if ("buffer[:2]=[]" in history_clean or "buffer[:]=[]" in history_clean) or
                 ("Buffer len: 0, content: []" in history_str or "content: []" in history_str)
              else (False, "請依序執行局部消費與全清空切片賦值，輸出最終緩衝區狀態！")
          ))

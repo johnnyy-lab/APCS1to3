@@ -24,6 +24,7 @@
 
 import sys
 import os
+import ast
 import json
 import urllib.request
 import urllib.parse
@@ -38,10 +39,6 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
-# 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
-NOTEBOOK_FILE = "PythAPCS123_7-5_string_slicing_and_reversal.ipynb"
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,6 +72,14 @@ def _student_value(env, names):
             parts.append(f"{name}=缺")
     return ", ".join(parts)[:80]
 
+# ------------------------------------------------------------------------------
+# 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
+# ------------------------------------------------------------------------------
+LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
+# 版次 token。Apps Script 用它確認這次送出的是現行契約。
+GRADER_VERSION = "2026-12-28"
+NOTEBOOK_FILE = "PythAPCS123_7-5_string_slicing_and_reversal.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -99,7 +104,84 @@ def fetch_google_account_info(env=None):
     return google_email, google_name
 
 
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
+    raw = env.get("_ih") or env.get("In") or []
+    if not isinstance(raw, list):
+        return []
+
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
+
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
+
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
+        try:
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
+
+
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
+
+
 def auto_grade_unit_7_5(env=None):
+    import io
+    import re
+    import copy
+
     env = _student_env(env)
     total_score = 0
     max_score = 100
@@ -136,152 +218,446 @@ def auto_grade_unit_7_5(env=None):
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
 
-    input_history = env.get("_ih", env.get("In", []))
-    history_str = "\n".join(input_history) if isinstance(input_history, list) else ""
-    history_clean = history_str.replace(" ", "")
+    cells = _parsed_cells(env)
+
+    def _comment_lines(src):
+        return "\n".join(
+            ln.lstrip() for ln in src.splitlines() if ln.lstrip().startswith("#")
+        )
+
+    def _has_comment(cell, marker):
+        return marker in _comment_lines(cell["src"])
+
+    ALL_TAGS = (
+        "生日年月日字串解析器",
+        "子字串雷達滑動切片比對",
+        "敏感資訊遮罩產生器",
+        "前後截斷對齊器",
+        "雙軌字串分離器",
+        "秘密差",
+        "整數反轉相加器",
+        "前半段保持、後半段反轉魔術",
+        "迴文判定與長度通報",
+        "最少追加字元構造迴文",
+    )
+
+    def _is_tagged_other(cell, own_tag):
+        cm = _comment_lines(cell["src"])
+        return any(t != own_tag and t in cm for t in ALL_TAGS)
+
+    def _find_by_tag_or_fallback(tag, fallback_pred):
+        c = _latest_cell(cells, lambda c: _has_comment(c, tag))
+        if c is not None:
+            return c
+        return _latest_cell(cells, lambda c: not _is_tagged_other(c, tag) and fallback_pred(c))
+
+    def _str_literals(tree):
+        return [
+            n.value for n in ast.walk(tree)
+            if isinstance(n, ast.Constant) and isinstance(n.value, str)
+        ]
+
+    def _has_str_lit(tree, token):
+        return any(token in s for s in _str_literals(tree))
+
+    def _has_node(tree, node_types):
+        return any(isinstance(n, node_types) for n in ast.walk(tree))
+
+    def _has_call_name(tree, name):
+        return any(
+            isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == name
+            for n in ast.walk(tree)
+        )
+
+    def _run_sandbox(tree, stdin_text=""):
+        lines_iter = iter(stdin_text.splitlines())
+
+        def _fake_input(prompt=""):
+            try:
+                return next(lines_iter)
+            except StopIteration:
+                raise EOFError("EOF when reading a line")
+
+        buf = io.StringIO()
+        old_stdout = sys.stdout
+        old_stdin = sys.stdin
+        ns = {"__name__": "__main__", "input": _fake_input}
+        try:
+            sys.stdout = buf
+            sys.stdin = io.StringIO(stdin_text)
+            exec(compile(tree, "<student>", "exec"), ns, ns)
+            return True, buf.getvalue(), ns
+        except Exception:
+            return False, buf.getvalue(), ns
+        finally:
+            sys.stdout = old_stdout
+            sys.stdin = old_stdin
+
+    def _run_with_overrides(tree, overrides):
+        t = copy.deepcopy(tree)
+        replaced = set()
+        new_body = []
+        for stmt in t.body:
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                nm = stmt.targets[0].id
+                if nm in overrides and nm not in replaced:
+                    replaced.add(nm)
+                    new_stmt = ast.Assign(
+                        targets=[ast.Name(id=nm, ctx=ast.Store())],
+                        value=ast.Constant(value=overrides[nm]),
+                    )
+                    ast.copy_location(new_stmt, stmt)
+                    ast.fix_missing_locations(new_stmt)
+                    new_body.append(new_stmt)
+                    continue
+            new_body.append(stmt)
+        t.body = new_body
+        ast.fix_missing_locations(t)
+        return _run_sandbox(t)
+
+    def _demo_check(names, value_check, ok_msg, fail_msg):
+        if value_check(env):
+            return (True, ok_msg)
+        c = _latest_cell(cells, lambda c: names <= c["top_names"], include_demo=True)
+        if c is not None:
+            ok, _, ns = _run_sandbox(c["tree"])
+            if ok and value_check(ns):
+                return (True, ok_msg)
+        return (False, fail_msg)
+
+    # --- 填空題 ---
+    def _fill_slice(var_names, orig_check, ov_map, ov_check, ok_msg, fail_msg):
+        c = _latest_cell(cells, lambda c: var_names <= c["top_names"])
+        if c is not None:
+            if not _has_node(c["tree"], ast.Slice):
+                return (False, fail_msg)
+            ok1, _, ns1 = _run_sandbox(c["tree"])
+            ok2, _, ns2 = _run_with_overrides(c["tree"], ov_map)
+            if ok1 and orig_check(ns1) and ok2 and ov_check(ns2):
+                return (True, ok_msg)
+            return (False, fail_msg)
+        if orig_check(env):
+            return (True, ok_msg)
+        return (False, fail_msg)
+
+    # --- 練習題 ---
+    def _chk_751_prac(g):
+        c = _find_by_tag_or_fallback(
+            "生日年月日字串解析器",
+            lambda c: _has_str_lit(c["tree"], "Year:") and _has_str_lit(c["tree"], "Month:") and _has_str_lit(c["tree"], "Day:"),
+        )
+        if c is None or not _has_node(c["tree"], ast.Slice):
+            return (False, "請使用切片分別截取前 4 碼、中 2 碼與後 2 碼並依格式輸出！")
+        cases = [
+            ("20080512\n", "Year: 2008, Month: 05, Day: 12"),
+            ("20111009\n", "Year: 2011, Month: 10, Day: 09"),
+            ("19991231\n", "Year: 1999, Month: 12, Day: 31"),
+        ]
+        for inp, exp in cases:
+            ok, out, _ = _run_sandbox(c["tree"], inp)
+            norm = re.sub(r"\s*,\s*", ", ", out.strip())
+            if not ok or norm != exp:
+                return (False, "生日解析格式不符：請輸出 Year: [年], Month: [月], Day: [日]！")
+        return (True, "生日 8 碼切片解析西元、月份與日期輸出完全正確！")
+
+    def _chk_752_prac(g):
+        c = _find_by_tag_or_fallback(
+            "敏感資訊遮罩產生器",
+            lambda c: _has_str_lit(c["tree"], "*****") and _has_node(c["tree"], ast.Slice),
+        )
+        if c is None or not _has_node(c["tree"], ast.Slice):
+            return (False, "請以切片保留前 2 碼與後 3 碼，中間替換為 ***** 輸出！")
+        cases = [
+            ("A123456789\n", "A1*****789"),
+            ("B987654321\n", "B9*****321"),
+            ("C011111222\n", "C0*****222"),
+        ]
+        for inp, exp in cases:
+            ok, out, _ = _run_sandbox(c["tree"], inp)
+            if not ok or out.strip() != exp:
+                return (False, "身分代號遮罩輸出不符，請確認前 2 碼＋*****＋後 3 碼！")
+        return (True, "身分代號前後保留與中間星號遮罩拼接完全正確！")
+
+    def _chk_753_prac(g):
+        c = _find_by_tag_or_fallback(
+            "雙軌字串分離器",
+            lambda c: _has_str_lit(c["tree"], "Track A:") and _has_str_lit(c["tree"], "Track B:"),
+        )
+        if c is None or not _has_node(c["tree"], ast.Slice):
+            return (False, "請分別以 s[::2] 與 s[1::2] 輸出 Track A 與 Track B！")
+        cases = [
+            ("1a2b3c4d\n", ["Track A: 1234", "Track B: abcd"]),
+            ("HELLOWORLD\n", ["Track A: HLOOL", "Track B: ELWRD"]),
+            ("AbCd\n", ["Track A: AC", "Track B: bd"]),
+        ]
+        for inp, exp in cases:
+            ok, out, _ = _run_sandbox(c["tree"], inp)
+            lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+            if not ok or lines != exp:
+                return (False, "雙軌分離輸出不符：第一行 Track A: [偶數索引]，第二行 Track B: [奇數索引]！")
+        return (True, "偶數軌 [::2] 與奇數軌 [1::2] 雙軌分離輸出完全正確！")
+
+    def _chk_754_prac(g):
+        c = _find_by_tag_or_fallback(
+            "整數反轉相加器",
+            lambda c: (_has_node(c["tree"], ast.Slice)
+                       and _has_call_name(c["tree"], "int")
+                       and _has_node(c["tree"], ast.BinOp)
+                       and not _has_str_lit(c["tree"], "Result:")
+                       and not _has_str_lit(c["tree"], "Secret Diff:")
+                       and not _has_str_lit(c["tree"], "Track A:")
+                       and not _has_str_lit(c["tree"], "YES")
+                       and not _has_str_lit(c["tree"], "Palindrome:")
+                       and not _has_str_lit(c["tree"], "Count:")
+                       and "cndd075" not in c["top_names"]
+                       and "wrd075" not in c["top_names"]
+                       and "code" not in c["top_names"]
+                       and "url" not in c["top_names"]
+                       and "secret" not in c["top_names"]),
+        )
+        if c is None or not _has_node(c["tree"], ast.Slice):
+            return (False, "請讀入數字字串 num754，以 [::-1] 反轉後轉為整數計算兩者總和！")
+        cases = [("123\n", "444"), ("105\n", "606"), ("12\n", "33")]
+        for inp, exp in cases:
+            ok, out, _ = _run_sandbox(c["tree"], inp)
+            if not ok or out.strip() != exp:
+                return (False, "整數反轉相加結果不符（例如 123 + 321 = 444）！")
+        return (True, "數字字串反轉 [::-1] 與整數總和計算完全正確！")
+
+    def _chk_755_prac(g):
+        c = _find_by_tag_or_fallback(
+            "迴文判定與長度通報",
+            lambda c: (_has_str_lit(c["tree"], "YES")
+                       and _has_str_lit(c["tree"], "NO")
+                       and "cndd075" not in c["top_names"]),
+        )
+        if c is None or not _has_node(c["tree"], ast.Slice):
+            return (False, "請檢測單字是否為迴文，依規格輸出 YES [長度] 或 NO [長度]！")
+        cases = [("madam\n", "YES 5"), ("apple\n", "NO 5"), ("a\n", "YES 1")]
+        for inp, exp in cases:
+            ok, out, _ = _run_sandbox(c["tree"], inp)
+            if not ok or out.strip() != exp:
+                return (False, "迴文判定輸出不符：必須為 'YES [長度]' 或 'NO [長度]'！")
+        return (True, "迴文檢測與字串長度格式通報完全正確！")
+
+    # --- 挑戰題 ---
+    def _chk_751_chal(g):
+        c = _find_by_tag_or_fallback(
+            "子字串雷達滑動切片比對",
+            lambda c: _has_str_lit(c["tree"], "Count:"),
+        )
+        if c is None or not (_has_node(c["tree"], (ast.For, ast.While)) and _has_node(c["tree"], ast.Slice)):
+            return (False, "請以迴圈搭配滑動切片 s[i:i+3] 統計 target 出現次數！")
+        cases = [
+            ("BANANANA\nANA\n", "Count: 3"),
+            ("AAAA\nAAA\n", "Count: 2"),
+            ("HELLO\nXYZ\n", "Count: 0"),
+        ]
+        for inp, exp in cases:
+            ok, out, _ = _run_sandbox(c["tree"], inp)
+            if not ok or out.strip() != exp:
+                return (False, "滑動切片統計結果不符（注意需允許重疊計數，例如 AAAA 中 AAA 出現 2 次）！")
+        return (True, "滑動切片 s[i:i+3] 子字串次數統計完全正確！")
+
+    def _chk_752_chal(g):
+        c = _find_by_tag_or_fallback(
+            "前後截斷對齊器",
+            lambda c: _has_str_lit(c["tree"], "---") and _has_node(c["tree"], ast.Slice),
+        )
+        if c is None or not _has_node(c["tree"], ast.Slice):
+            return (False, "請截取 word752 前 k 個字元與後 k 個字元，以 --- 連接輸出！")
+        cases = [
+            ("INTERNATIONAL\n3\n", "INT---NAL"),
+            ("ABCDEFGHIJ\n2\n", "AB---IJ"),
+        ]
+        for inp, exp in cases:
+            ok, out, _ = _run_sandbox(c["tree"], inp)
+            if not ok or out.strip() != exp:
+                return (False, "截斷拼接結果不符：請確認輸出為 '[前k]---[後k]'！")
+        return (True, "前 k 個字元與後 k 個字元截取與 --- 拼接完全正確！")
+
+    def _chk_753_chal(g):
+        c = _find_by_tag_or_fallback(
+            "秘密差",
+            lambda c: _has_str_lit(c["tree"], "Secret Diff:"),
+        )
+        if c is None or not (_has_call_name(c["tree"], "abs") and _has_node(c["tree"], ast.Slice)):
+            return (False, "請利用切片分別求奇偶位數字和，並以 abs() 印出 Secret Diff: [差值]！")
+        cases = [
+            ("1357\n", "Secret Diff: 4"),
+            ("263541\n", "Secret Diff: 3"),
+            ("4444\n", "Secret Diff: 0"),
+        ]
+        for inp, exp in cases:
+            ok, out, _ = _run_sandbox(c["tree"], inp)
+            if not ok or out.strip() != exp:
+                return (False, "秘密差輸出不符：請確認格式為 'Secret Diff: [絕對值差]'！")
+        return (True, "奇偶位步進切片取和與 abs() 差值計算完全正確！")
+
+    def _chk_754_chal(g):
+        c = _find_by_tag_or_fallback(
+            "前半段保持、後半段反轉魔術",
+            lambda c: _has_str_lit(c["tree"], "Result:") and _has_node(c["tree"], ast.Slice),
+        )
+        if c is None or not _has_node(c["tree"], ast.Slice):
+            return (False, "請將單字對半切分，前半段保持、後半段反轉後拼裝印出 Result: [結果]！")
+        cases = [
+            ("ABCDEF\n", "Result: ABCFED"),
+            ("ORANGE\n", "Result: ORAEGN"),
+        ]
+        for inp, exp in cases:
+            ok, out, _ = _run_sandbox(c["tree"], inp)
+            if not ok or out.strip() != exp:
+                return (False, "輸出不符：請確認前半段保持原樣、後半段反轉後輸出 'Result: [結果]'！")
+        return (True, "中點分割與後半段反轉拼裝輸出完全正確！")
+
+    def _chk_755_chal(g):
+        c = _find_by_tag_or_fallback(
+            "最少追加字元構造迴文",
+            lambda c: _has_str_lit(c["tree"], "ALREADY PALINDROME") or _has_str_lit(c["tree"], "Palindrome:"),
+        )
+        if c is None or not _has_node(c["tree"], ast.Slice):
+            return (False, "請檢驗 fix75 及 fix75[1:] 是否為迴文，構造出最短迴文字串！")
+        cases = [
+            ("noon\n", "ALREADY PALINDROME"),
+            ("raceca\n", "Palindrome: racecar"),
+            ("abcb\n", "Palindrome: abcba"),
+        ]
+        for inp, exp in cases:
+            ok, out, _ = _run_sandbox(c["tree"], inp)
+            if not ok or out.strip() != exp:
+                return (False, "構造迴文輸出不符：已為迴文輸出 ALREADY PALINDROME，否則輸出 Palindrome: [補完字]！")
+        return (True, "經典最少字元構造迴文邏輯判斷完全正確！")
 
     test_cases = [
         # ----------------------------------------------------------------------
-        # 7-5-1 左閉右開基礎切片 s[start:stop] (共 20 分)
+        # 7-5-1 左閉右開基礎切片 s[start:stop] (20 分)
         # ----------------------------------------------------------------------
-        ("7-5-1", "填空題", "左閉右開基礎切片 code[1:5] (sub_code)", 6, ("sub_code",),
-         lambda g: (
-             (True, "基礎切片 code[1:5] 提取 '1234' 完全正確！")
-             if g.get("sub_code") == "1234" or
-                ("code[1:5]" in history_clean)
-             else (False, "請在 7-5-1 填空題空格填入起點 1 與終點 5！")
+        ("7-5-1", "範例題", "左閉右開切片範例 (demo_ettl, demo_exmyr, demo_sfslc)", 5, ("demo_ettl", "demo_exmyr", "demo_sfslc"),
+         lambda g: _demo_check(
+             {"demo_ettl", "demo_exmyr", "demo_sfslc"},
+             lambda ns: (ns.get("demo_ettl") == "APCS"
+                         and ns.get("demo_exmyr") == "2026"
+                         and ns.get("demo_sfslc") == "PYTHON"),
+             "已成功執行 7-5-1 範例程式！",
+             "請點擊 7-5-1 範例儲存格的『▶ 播放鍵』執行！"
          )),
 
-        ("7-5-1", "練習題", "生日年月日字串解析器 (Year, Month, Day)", 9, (),
-         lambda g: (
-             (True, "生日 8 碼切片解析西元、月份與日期輸出正確！")
-             if (("[:4]" in history_str or "[0:4]" in history_str) and
-                 ("[4:6]" in history_str) and
-                 ("[6:8]" in history_str or "[6:]" in history_str)) or
-                ("Year: 2008, Month: 05, Day: 12" in history_str or "Year: 2011, Month: 10, Day: 09" in history_str)
-             else (False, "請使用切片分別截取前 4 碼、中 2 碼與後 2 碼並依格式輸出！")
+        ("7-5-1", "填空題", "左閉右開基礎切片 code[1:5] (sub_code)", 5, ("sub_code",),
+         lambda g: _fill_slice(
+             {"code", "sub_code"},
+             lambda ns: ns.get("sub_code") == "1234",
+             {"code": "X9876Z"},
+             lambda ns: ns.get("sub_code") == "9876",
+             "基礎切片 code[1:5] 提取 '1234' 完全正確！",
+             "請在 7-5-1 填空題空格填入起點 1 與終點 5！"
          )),
 
-        ("7-5-1", "挑戰題", "子字串雷達滑動切片比對 (Count: 3)", 5, (),
-         lambda g: (
-             (True, "滑動切片 s[i:i+3] 子字串次數統計正確！")
-             if ("[i:i+3]" in history_clean or "[i:i+len(" in history_clean) and
-                ("Count:" in history_str or "target" in history_str)
-             else (False, "請以迴圈搭配滑動切片 s[i:i+3] 統計 target 出現次數！")
-         )),
+        ("7-5-1", "練習題", "生日年月日字串解析器 (Year, Month, Day)", 5, (), _chk_751_prac),
+
+        ("7-5-1", "挑戰題", "子字串雷達滑動切片比對 (Count: 3)", 5, (), _chk_751_chal),
 
         # ----------------------------------------------------------------------
-        # 7-5-2 省略起點或終點的俐落切片 (共 20 分)
+        # 7-5-2 省略起點或終點的俐落切片 (20 分)
         # ----------------------------------------------------------------------
-        ("7-5-2", "填空題", "省略終點之截取切片 url[8:] (domain)", 6, ("domain",),
-         lambda g: (
-             (True, "省略終點之切片 url[8:] 提取成功！")
-             if g.get("domain") == "apcs.tw" or
-                ("url[8:]" in history_clean)
-             else (False, "請在 7-5-2 填空題填入起點 8 截取到字串結尾！")
+        ("7-5-2", "範例題", "省略起點與終點切片範例 (demo_prfx, demo_sffx)", 5, ("demo_prfx", "demo_sffx"),
+         lambda g: _demo_check(
+             {"demo_prfx", "demo_sffx"},
+             lambda ns: ns.get("demo_prfx") == "Amazing" and ns.get("demo_sffx") == "Python",
+             "已成功執行 7-5-2 範例程式！",
+             "請點擊 7-5-2 範例儲存格的『▶ 播放鍵』執行！"
          )),
 
-        ("7-5-2", "練習題", "身分資訊遮罩產生器 (id_str[:2] + '*****' + id_str[7:])", 9, (),
-         lambda g: (
-             (True, "身分代號前後保留與中間星號遮罩拼接正確！")
-             if (("[:2]" in history_str or "[0:2]" in history_str) and
-                 ("*****" in history_str) and
-                 ("[7:]" in history_str or "[-3:]" in history_str)) or
-                ("A1*****789" in history_str or "B9*****321" in history_str)
-             else (False, "請以切片保留前 2 碼與後 3 碼，中間替換為 ***** 輸出！")
+        ("7-5-2", "填空題", "省略終點之截取切片 url[8:] (domain)", 5, ("domain",),
+         lambda g: _fill_slice(
+             {"url", "domain"},
+             lambda ns: ns.get("domain") == "apcs.tw",
+             {"url": "https://test.org"},
+             lambda ns: ns.get("domain") == "test.org",
+             "省略終點之切片 url[8:] 提取成功！",
+             "請在 7-5-2 填空題填入起點 8 截取到字串結尾！"
          )),
 
-        ("7-5-2", "挑戰題", "前後截斷對齊器 (前 k 與後 k 字元以 --- 串接)", 5, (),
-         lambda g: (
-             (True, "前 k 個字元與後 k 個字元截取與 --- 拼接正確！")
-             if ("[:k]" in history_str or "[: k]" in history_str) and
-                ("[-k:]" in history_str or "[len(word752)-k:]" in history_clean) and
-                ("---" in history_str)
-             else (False, "請截取 word752 前 k 個字元與後 k 個字元，以 --- 連接輸出！")
-         )),
+        ("7-5-2", "練習題", "敏感資訊遮罩產生器 (id_str)", 5, (), _chk_752_prac),
+
+        ("7-5-2", "挑戰題", "前後截斷對齊器 (前 k 與後 k 字元以 --- 串接)", 5, (), _chk_752_chal),
 
         # ----------------------------------------------------------------------
-        # 7-5-3 步進切片 s[start:stop:step] (共 20 分)
+        # 7-5-3 步進切片 s[start:stop:step] (20 分)
         # ----------------------------------------------------------------------
-        ("7-5-3", "填空題", "奇數索引跳躍步進切片 secret[1::2] (real_info)", 6, ("real_info",),
-         lambda g: (
-             (True, "步進切片 secret[1::2] 解鎖情報成功！")
-             if g.get("real_info") == "APCS!" or
-                ("secret[1::2]" in history_clean)
-             else (False, "請在 7-5-3 填空題空格填入起點 1 與步進值 2！")
+        ("7-5-3", "範例題", "步進切片範例 (demo_echrs, demo_ochrs, demo_sc075)", 5, ("demo_echrs", "demo_ochrs", "demo_sc075"),
+         lambda g: _demo_check(
+             {"demo_echrs", "demo_ochrs", "demo_sc075"},
+             lambda ns: (ns.get("demo_echrs") == "ACEGI"
+                         and ns.get("demo_ochrs") == "BDFHJ"
+                         and ns.get("demo_sc075") == "ADGJ"),
+             "已成功執行 7-5-3 範例程式！",
+             "請點擊 7-5-3 範例儲存格的『▶ 播放鍵』執行！"
          )),
 
-        ("7-5-3", "練習題", "雙軌字串分離器 (Track A [::2] 與 Track B [1::2])", 9, (),
-         lambda g: (
-             (True, "偶數軌 [::2] 與奇數軌 [1::2] 雙軌分離輸出正確！")
-             if ("[::2]" in history_str and "[1::2]" in history_str and
-                 ("Track A:" in history_str and "Track B:" in history_str)) or
-                ("1234" in history_str and "abcd" in history_str)
-             else (False, "請分別以 s[::2] 與 s[1::2] 輸出 Track A 與 Track B！")
+        ("7-5-3", "填空題", "奇數索引跳躍步進切片 secret[1::2] (real_info)", 5, ("real_info",),
+         lambda g: _fill_slice(
+             {"secret", "real_info"},
+             lambda ns: ns.get("real_info") == "APCS!",
+             {"secret": "0A1B2C"},
+             lambda ns: ns.get("real_info") == "ABC",
+             "步進切片 secret[1::2] 解鎖情報成功！",
+             "請在 7-5-3 填空題空格填入起點 1 與步進值 2！"
          )),
 
-        ("7-5-3", "挑戰題", "APCS 經典秘密差計算 (abs(odd_sum - even_sum))", 5, (),
-         lambda g: (
-             (True, "奇偶位步進切片取和與 abs() 差值計算正確！")
-             if ("abs(" in history_str and ("[1::2]" in history_str or "[::2]" in history_str)) or
-                ("Secret Diff:" in history_str)
-             else (False, "請利用切片分別求奇偶位數字和，並以 abs() 印出秘密差！")
-         )),
+        ("7-5-3", "練習題", "雙軌字串分離器 (Track A [::2] 與 Track B [1::2])", 5, (), _chk_753_prac),
 
-        # ----------------------------------------------------------------------
-        # 7-5-4 步進為負之字串全反轉 s[::-1] (共 20 分)
-        # ----------------------------------------------------------------------
-        ("7-5-4", "填空題", "全字串反轉切片 wrd075[::-1] (dessert)", 6, ("dessert",),
-         lambda g: (
-             (True, "字串全反轉 wrd075[::-1] 成功將 stressed 翻轉為 desserts！")
-             if g.get("dessert") == "desserts" or
-                ("wrd075[::-1]" in history_clean)
-             else (False, "請在 7-5-4 填空題空格填入 ::-1 進行全字串反轉！")
-         )),
-
-        ("7-5-4", "練習題", "整數反轉相加器 (num754 + int(rev_n))", 9, (),
-         lambda g: (
-             (True, "數字字串反轉 [::-1] 與整數總和計算正確！")
-             if (("[::-1]" in history_str and "int(" in history_str and "+" in history_str)) or
-                ("444" in history_str or "606" in history_str)
-             else (False, "請讀入數字字串 num754，以 [::-1] 反轉後轉為整數計算兩者總和！")
-         )),
-
-        ("7-5-4", "挑戰題", "前半段保持後半段反轉拼接 (word754[:mid] + word754[mid:][::-1])", 5, (),
-         lambda g: (
-             (True, "中點分割與後半段反轉拼裝輸出正確！")
-             if ("// 2" in history_str or "//2" in history_clean) and
-                ("[:" in history_str and "[::-1]" in history_str)
-             else (False, "請將單字對半切分，前半段保持、後半段反轉後拼裝印出！")
-         )),
+        ("7-5-3", "挑戰題", "APCS 經典秘密差計算 (abs(odd_sum - even_sum))", 5, (), _chk_753_chal),
 
         # ----------------------------------------------------------------------
-        # 7-5-5 迴文判定（Palindrome）與進階應用 (共 20 分)
+        # 7-5-4 步進為負之字串全反轉 s[::-1] (20 分)
         # ----------------------------------------------------------------------
-        ("7-5-5", "填空題", "切片迴文快速判定 cndd075 == cndd075[::-1] (verdict)", 6, ("verdict",),
-         lambda g: (
-             (True, "cndd075[::-1] 迴文比對判定正確！")
-             if g.get("verdict") == "YES" or
-                ("cndd075[::-1]" in history_clean)
-             else (False, "請在 7-5-5 填空題中括號內填入 ::-1！")
+        ("7-5-4", "範例題", "反轉與局部倒退切片範例 (demo_rw075, demo_prev)", 5, ("demo_rw075", "demo_prev"),
+         lambda g: _demo_check(
+             {"demo_rw075", "demo_prev"},
+             lambda ns: ns.get("demo_rw075") == "NOHTYP" and ns.get("demo_prev") == "OHT",
+             "已成功執行 7-5-4 範例程式！",
+             "請點擊 7-5-4 範例儲存格的『▶ 播放鍵』執行！"
          )),
 
-        ("7-5-5", "練習題", "迴文判定與長度通報 (YES [len] / NO [len])", 9, (),
-         lambda g: (
-             (True, "迴文檢測與字串長度格式通報正確！")
-             if (("[::-1]" in history_str or "==" in history_str) and
-                 ("YES" in history_str or "NO" in history_str) and "len(" in history_str) or
-                ("YES 5" in history_str or "NO 5" in history_str)
-             else (False, "請檢測單字是否為迴文，依規格輸出 YES [長度] 或 NO [長度]！")
+        ("7-5-4", "填空題", "全字串反轉切片 wrd075[::-1] (dessert)", 5, ("dessert",),
+         lambda g: _fill_slice(
+             {"wrd075", "dessert"},
+             lambda ns: ns.get("dessert") == "desserts",
+             {"wrd075": "abc"},
+             lambda ns: ns.get("dessert") == "cba",
+             "字串全反轉 wrd075[::-1] 成功將 stressed 翻轉為 desserts！",
+             "請在 7-5-4 填空題空格填入 ::-1 進行全字串反轉！"
          )),
 
-        ("7-5-5", "挑戰題", "最少追加字元構造迴文 (ALREADY / Palindrome)", 5, (),
-         lambda g: (
-             (True, "經典最少字元構造迴文邏輯判斷完整！")
-             if ("ALREADY PALINDROME" in history_str or "Palindrome:" in history_str) or
-                ("fix75[1:]" in history_clean and "[::-1]" in history_str)
-             else (False, "請檢驗 fix75 及 fix75[1:] 是否為迴文，構造出最短迴文字串！")
-         ))
+        ("7-5-4", "練習題", "整數反轉相加器 (num754 + int(rev_n))", 5, (), _chk_754_prac),
+
+        ("7-5-4", "挑戰題", "前半段保持後半段反轉拼接 (word754)", 5, (), _chk_754_chal),
+
+        # ----------------------------------------------------------------------
+        # 7-5-5 迴文判定（Palindrome）與進階應用 (20 分)
+        # ----------------------------------------------------------------------
+        ("7-5-5", "範例題", "極速迴文檢測範例 (demo_words)", 5, ("demo_words",),
+         lambda g: _demo_check(
+             {"demo_words"},
+             lambda ns: ns.get("demo_words") == ["level", "radar", "python", "12321"],
+             "已成功執行 7-5-5 範例程式！",
+             "請點擊 7-5-5 範例儲存格的『▶ 播放鍵』執行！"
+         )),
+
+        ("7-5-5", "填空題", "切片迴文快速判定 cndd075 == cndd075[::-1] (verdict)", 5, ("verdict",),
+         lambda g: _fill_slice(
+             {"cndd075", "verdict"},
+             lambda ns: ns.get("verdict") == "YES",
+             {"cndd075": "hello"},
+             lambda ns: ns.get("verdict") == "NO",
+             "cndd075[::-1] 迴文比對判定正確！",
+             "請在 7-5-5 填空題中括號內填入 ::-1！"
+         )),
+
+        ("7-5-5", "練習題", "迴文判定與長度通報 (YES [len] / NO [len])", 5, (), _chk_755_prac),
+
+        ("7-5-5", "挑戰題", "最少追加字元構造迴文 (ALREADY / Palindrome)", 5, (), _chk_755_chal),
     ]
 
     pass_count = 0
@@ -347,8 +723,8 @@ def auto_grade_unit_7_5(env=None):
     print("=" * 72)
     print(" 📝 題目作答細項檢驗：")
     for lines in item_outputs:
-        for line in lines:
-            print(line)
+        for l in lines:
+            print(l)
     print("=" * 72)
 
     # 試算表姓名、學號用學生輸入原值。暱稱與 email 在本機填「本機測試」。
@@ -370,7 +746,6 @@ def auto_grade_unit_7_5(env=None):
     # --------------------------------------------------------------------------
     # 📡 雲端後台成績記錄（Google Apps Script 試算表 Webhook）
     # 欄位拆開送出。相同成績是否寫入由 Apps Script 判斷，這裡只讀回應。
-    # 鐵律：絕不產生任何本地日誌暫存檔。
     # --------------------------------------------------------------------------
     log_data = {
         "unit": "7-5",
@@ -431,7 +806,6 @@ def auto_grade_unit_7_5(env=None):
         print("\n💡 小技巧：若有題目顯示 ❌ 未通過，請回到上方對應題目的儲存格修改程式碼，")
         print("   並務必重新點擊該題的『▶ 播放鍵』執行，再回來執行此評分儲存格就可以刷新成績與紀錄囉！")
         print("=" * 72)
-
 
 # 執行評分
 auto_grade_unit_7_5()

@@ -24,6 +24,7 @@
 
 import sys
 import os
+import ast
 import json
 import urllib.request
 import urllib.parse
@@ -38,10 +39,6 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
-# 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
-NOTEBOOK_FILE = "PythAPCS123_8-7_list_comprehension_and_dynamic_input.ipynb"
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,6 +72,14 @@ def _student_value(env, names):
             parts.append(f"{name}=缺")
     return ", ".join(parts)[:80]
 
+# ------------------------------------------------------------------------------
+# 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
+# ------------------------------------------------------------------------------
+LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
+# 版次 token。Apps Script 用它確認這次送出的是現行契約。
+GRADER_VERSION = "2026-12-28"
+NOTEBOOK_FILE = "PythAPCS123_8-7_list_comprehension_and_dynamic_input.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -97,6 +102,79 @@ def fetch_google_account_info(env=None):
     google_email = str(env.get("google_email") or os.environ.get("GOOGLE_EMAIL") or "").strip() or None
     google_name = str(env.get("google_name") or os.environ.get("GOOGLE_NAME") or "").strip() or None
     return google_email, google_name
+
+
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
+    raw = env.get("_ih") or env.get("In") or []
+    if not isinstance(raw, list):
+        return []
+
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
+
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
+
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
+        try:
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
+
+
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
 
 
 def auto_grade_unit_8_7(env=None):
@@ -136,7 +214,6 @@ def auto_grade_unit_8_7(env=None):
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
 
-    import ast
 
     def _collect_target_names(target):
         names = set()
@@ -333,32 +410,20 @@ def auto_grade_unit_8_7(env=None):
 
     input_history = env.get("_ih", env.get("In", []))
     has_ih = isinstance(input_history, list) and len(input_history) > 0
+    cells = _parsed_cells(env)
     valid_cells = []
-    if has_ih:
-        for raw_cell in input_history:
-            if not isinstance(raw_cell, str) or not raw_cell.strip():
-                continue
-            try:
-                tree = ast.parse(raw_cell)
-            except SyntaxError:
-                continue
-            if not tree.body:
-                continue
-            if any(isinstance(n, ast.Name) and n.id == "___" for n in ast.walk(tree)):
-                continue
-            top_assigned = _top_assigned_names(tree)
-            if any(nm.startswith("demo_") for nm in top_assigned):
-                continue
-            unparsed = ast.unparse(tree)
-            all_names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
-            valid_cells.append({
-                "tree": tree,
-                "code": unparsed,
-                "compact": unparsed.replace(" ", ""),
-                "top_assigned": top_assigned,
-                "assigned": _all_assigned_names(tree),
-                "names": all_names,
-            })
+    for cell in cells:
+        if cell["is_demo"]:
+            continue
+        tree = cell["tree"]
+        valid_cells.append({
+            "tree": tree,
+            "code": cell["unparsed"],
+            "compact": cell["clean"],
+            "top_assigned": cell["top_names"],
+            "assigned": _all_assigned_names(tree),
+            "names": {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)},
+        })
 
     def _last_cell(predicate):
         for entry in reversed(valid_cells):
@@ -630,6 +695,52 @@ def auto_grade_unit_8_7(env=None):
             expected = sorted([v for v in ns6 if v % 2 == 0 and v > 50], reverse=True)
             if g["filtered"] != expected:
                 return (False, "filtered 的內容或排序順序不正確，請確認篩選偶數且 > 50 並由大到小排序！")
+        # 輕量隔離沙盒：覆寫頂層 ns6 驗證雙測資輸出（防改變數名但誤寫 or 或升序排序）
+        import io as _io_875
+        import copy as _copy_875
+        for _test_ns6, _exp_out in (
+            ([12, 45, 68, 73, 90, 31, 24], "[90, 68]"),
+            ([52, 60, 10], "[60, 52]"),
+            ([70, 52, 90, 60, 11], "[90, 70, 60, 52]"),
+        ):
+            _t = _copy_875.deepcopy(tree)
+            _replaced = False
+            _new_body = []
+            for _stmt in _t.body:
+                if (
+                    not _replaced
+                    and isinstance(_stmt, ast.Assign)
+                    and len(_stmt.targets) == 1
+                    and isinstance(_stmt.targets[0], ast.Name)
+                    and _stmt.targets[0].id == "ns6"
+                ):
+                    _replaced = True
+                    _val_node = ast.parse(repr(_test_ns6), mode="eval").body
+                    _ns_stmt = ast.Assign(
+                        targets=[ast.Name(id="ns6", ctx=ast.Store())],
+                        value=_val_node,
+                    )
+                    ast.copy_location(_ns_stmt, _stmt)
+                    ast.fix_missing_locations(_ns_stmt)
+                    _new_body.append(_ns_stmt)
+                    continue
+                _new_body.append(_stmt)
+            if not _replaced:
+                break
+            _t.body = _new_body
+            ast.fix_missing_locations(_t)
+            _buf = _io_875.StringIO()
+            _old_out = sys.stdout
+            _ns = {"__name__": "__main__"}
+            try:
+                sys.stdout = _buf
+                exec(compile(_t, "<student>", "exec"), _ns, _ns)
+            except Exception:
+                return (False, "執行 8-7-5 練習題時發生錯誤，請檢查篩選與排序邏輯！")
+            finally:
+                sys.stdout = _old_out
+            if _exp_out not in _buf.getvalue():
+                return (False, f"8-7-5 練習題輸出不符預期：當 ns6={_test_ns6} 時應輸出 {_exp_out}（偶數且 > 50，由大到小）！")
         return (True, "複合條件 (偶數且 > 50) 篩選與降序排序輸出正確！")
 
     def _check_8_7_5_challenge(g):
@@ -659,40 +770,108 @@ def auto_grade_unit_8_7(env=None):
             return (True, "字串拆分、及格篩選、人數與平均計算綜合通關！")
         return (False, "請完成整數轉型、及格（>= 60）列表生成式篩選並計算及格人數與平均！")
 
+    def _demo_check(names, value_check, ok_msg, fail_msg):
+        if value_check(env):
+            return (True, ok_msg)
+        return (False, fail_msg)
+
+    def _chk_871_demo(g):
+        return _demo_check(
+            ("demo_tsq", "demo_csq", "demo_lngt"),
+            lambda e: (
+                e.get("demo_tsq") == [1, 4, 9, 16, 25]
+                and e.get("demo_csq") == [1, 4, 9, 16, 25]
+                and e.get("demo_lngt") == [5, 6, 3, 8]
+            ),
+            "範例 8-7-1 已執行！",
+            "請先執行 8-7-1 的範例儲存格（▶ 播放鍵）。",
+        )
+
+    def _chk_872_demo(g):
+        return _demo_check(
+            ("demo_evns", "demo_hbig", "demo_lf087"),
+            lambda e: (
+                e.get("demo_evns") == [12, 18, 24, 30]
+                and e.get("demo_hbig") == [6, 9, 12, 15]
+                and e.get("demo_lf087") == ["apple", "banana", "watermelon"]
+            ),
+            "範例 8-7-2 已執行！",
+            "請先執行 8-7-2 的範例儲存格（▶ 播放鍵）。",
+        )
+
+    def _chk_873_demo(g):
+        return _demo_check(
+            ("demo_sinpt", "demo_sc087"),
+            lambda e: (
+                e.get("demo_sinpt") == "25 80 15 90 60"
+                and e.get("demo_sc087") == [25, 80, 15, 90, 60]
+            ),
+            "範例 8-7-3 已執行！",
+            "請先執行 8-7-3 的範例儲存格（▶ 播放鍵）。",
+        )
+
+    def _chk_874_demo(g):
+        return _demo_check(
+            ("demo_stgs", "demo_clpp", "demo_ponly"),
+            lambda e: (
+                e.get("demo_stgs") == ["Pass", "Fail", "Pass", "Fail", "Pass"]
+                and e.get("demo_clpp") == [15, 0, 28, 0, 0, 7]
+                and e.get("demo_ponly") == [85, 92, 70]
+            ),
+            "範例 8-7-4 已執行！",
+            "請先執行 8-7-4 的範例儲存格（▶ 播放鍵）。",
+        )
+
+    def _chk_875_demo(g):
+        return _demo_check(
+            ("demo_clnd", "demo_tchrs"),
+            lambda e: (
+                e.get("demo_clnd") == ["ALICE", "BOB", "CHARLIE", "DAVID"]
+                and e.get("demo_tchrs") == 17
+            ),
+            "範例 8-7-5 已執行！",
+            "請先執行 8-7-5 的範例儲存格（▶ 播放鍵）。",
+        )
+
     test_cases = [
         # ----------------------------------------------------------------------
         # 8-7-1 列表生成式基礎語法：[運算式 for 變數 in 迭代對象] (共 20 分)
         # ----------------------------------------------------------------------
-        ("8-7-1", "填空題", "列表生成式立方數計算 ([x ** 3 for x in range(1, 6)])", 6, ("cubes",), _check_8_7_1_fill),
-        ("8-7-1", "練習題", "整數兩倍串列生成 (doubled = [x * 2 for x in ns4])", 9, ("ns4", "doubled"), _check_8_7_1_practice),
+        ("8-7-1", "範例題", "執行傳統寫法 vs 列表生成式對照範例", 5, ("demo_tsq", "demo_csq", "demo_lngt"), _chk_871_demo),
+        ("8-7-1", "填空題", "列表生成式立方數計算 ([x ** 3 for x in range(1, 6)])", 5, ("cubes",), _check_8_7_1_fill),
+        ("8-7-1", "練習題", "整數兩倍串列生成 (doubled = [x * 2 for x in ns4])", 5, ("ns4", "doubled"), _check_8_7_1_practice),
         ("8-7-1", "挑戰題", "前 8 個正偶數一行生成 ([2, 4, ... 16])", 5, (), _check_8_7_1_challenge),
 
         # ----------------------------------------------------------------------
         # 8-7-2 列表生成式搭配條件篩選：[... if 條件] (共 20 分)
         # ----------------------------------------------------------------------
-        ("8-7-2", "填空題", "末端 if 篩選不及格分數 ([s for s in sc087 if s < 60])", 6, ("failed", "sc087"), _check_8_7_2_fill),
-        ("8-7-2", "練習題", "正整數平方篩選 ([x ** 2 for x in raw_numbers if x > 0])", 9, ("raw_numbers", "positive_squares"), _check_8_7_2_practice),
+        ("8-7-2", "範例題", "執行末端 if 過濾元素範例", 5, ("demo_evns", "demo_hbig", "demo_lf087"), _chk_872_demo),
+        ("8-7-2", "填空題", "末端 if 篩選不及格分數 ([s for s in sc087 if s < 60])", 5, ("failed", "sc087"), _check_8_7_2_fill),
+        ("8-7-2", "練習題", "正整數平方篩選 ([x ** 2 for x in raw_numbers if x > 0])", 5, ("raw_numbers", "positive_squares"), _check_8_7_2_practice),
         ("8-7-2", "挑戰題", "A 開頭名字字首過濾 (a_names 篩選)", 5, ("names", "a_names"), _check_8_7_2_challenge),
 
         # ----------------------------------------------------------------------
         # 8-7-3 APCS 必備同行數值動態輸入 (共 20 分)
         # ----------------------------------------------------------------------
-        ("8-7-3", "填空題", "逗號切分浮點數轉型 ([float(x) for x in ...])", 6, ("float_nums", "raw_text"), _check_8_7_3_fill),
-        ("8-7-3", "練習題", "同行整數輸入轉換與總和平均 ([int(x) for x in ln.split()])", 9, ("ln",), _check_8_7_3_practice),
+        ("8-7-3", "範例題", "執行同行多筆整數輸入統計範例", 5, ("demo_sinpt", "demo_sc087"), _chk_873_demo),
+        ("8-7-3", "填空題", "逗號切分浮點數轉型 ([float(x) for x in ...])", 5, ("float_nums", "raw_text"), _check_8_7_3_fill),
+        ("8-7-3", "練習題", "同行整數輸入轉換與總和平均 ([int(x) for x in ln.split()])", 5, ("ln",), _check_8_7_3_practice),
         ("8-7-3", "挑戰題", "同行輸入正整數過濾與極值總和統計", 5, ("raw_input",), _check_8_7_3_challenge),
 
         # ----------------------------------------------------------------------
         # 8-7-4 雙重分支與三元運算生成式：[值A if 條件 else 值B for ...] (共 20 分)
         # ----------------------------------------------------------------------
-        ("8-7-4", "填空題", "三元運算前置 if-else 奇偶標籤生成 (parity)", 6, ("parity", "ns087"), _check_8_7_4_fill),
-        ("8-7-4", "練習題", "滿百折 20 前置三元折扣計算 (dscn_prcs)", 9, ("prcs", "dscn_prcs"), _check_8_7_4_practice),
+        ("8-7-4", "範例題", "執行前置三元 vs 末端過濾範例", 5, ("demo_stgs", "demo_clpp", "demo_ponly"), _chk_874_demo),
+        ("8-7-4", "填空題", "三元運算前置 if-else 奇偶標籤生成 (parity)", 5, ("parity", "ns087"), _check_8_7_4_fill),
+        ("8-7-4", "練習題", "滿百折 20 前置三元折扣計算 (dscn_prcs)", 5, ("prcs", "dscn_prcs"), _check_8_7_4_practice),
         ("8-7-4", "挑戰題", "負分歸零與總分加總 (safe_scores 與 sum)", 5, ("scores", "safe_scores"), _check_8_7_4_challenge),
 
         # ----------------------------------------------------------------------
         # 8-7-5 列表生成式實戰綜合特訓 (共 20 分)
         # ----------------------------------------------------------------------
-        ("8-7-5", "填空題", "攝氏轉華氏溫度生成式公式填空 (fahrenheit)", 6, ("fahrenheit", "celsius"), _check_8_7_5_fill),
-        ("8-7-5", "練習題", "偶數且大於 50 數值過濾與降序排序 (filtered.sort)", 9, ("ns6",), _check_8_7_5_practice),
+        ("8-7-5", "範例題", "執行文字清洗與嵌套統計範例", 5, ("demo_clnd", "demo_tchrs"), _chk_875_demo),
+        ("8-7-5", "填空題", "攝氏轉華氏溫度生成式公式填空 (fahrenheit)", 5, ("fahrenheit", "celsius"), _check_8_7_5_fill),
+        ("8-7-5", "練習題", "偶數且大於 50 數值過濾與降序排序 (filtered.sort)", 5, ("ns6",), _check_8_7_5_practice),
         ("8-7-5", "挑戰題", "APCS 及格人數與及格平均綜合解題", 5, ("data_str",), _check_8_7_5_challenge),
     ]
 

@@ -24,6 +24,7 @@
 
 import sys
 import os
+import ast
 import json
 import urllib.request
 import urllib.parse
@@ -38,10 +39,6 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
-# 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
-NOTEBOOK_FILE = "PythAPCS123_8-6_list_reference_and_shallow_copy.ipynb"
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,6 +72,14 @@ def _student_value(env, names):
             parts.append(f"{name}=缺")
     return ", ".join(parts)[:80]
 
+# ------------------------------------------------------------------------------
+# 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
+# ------------------------------------------------------------------------------
+LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
+# 版次 token。Apps Script 用它確認這次送出的是現行契約。
+GRADER_VERSION = "2026-12-28"
+NOTEBOOK_FILE = "PythAPCS123_8-6_list_reference_and_shallow_copy.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -97,6 +102,79 @@ def fetch_google_account_info(env=None):
     google_email = str(env.get("google_email") or os.environ.get("GOOGLE_EMAIL") or "").strip() or None
     google_name = str(env.get("google_name") or os.environ.get("GOOGLE_NAME") or "").strip() or None
     return google_email, google_name
+
+
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
+    raw = env.get("_ih") or env.get("In") or []
+    if not isinstance(raw, list):
+        return []
+
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
+
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
+
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
+        try:
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
+
+
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
 
 
 def auto_grade_unit_8_6(env=None):
@@ -136,7 +214,6 @@ def auto_grade_unit_8_6(env=None):
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
 
-    import ast
 
     def _collect_target_names(target):
         names = set()
@@ -359,32 +436,20 @@ def auto_grade_unit_8_6(env=None):
 
     input_history = env.get("_ih", env.get("In", []))
     has_ih = isinstance(input_history, list) and len(input_history) > 0
+    cells = _parsed_cells(env)
     valid_cells = []
-    if has_ih:
-        for raw_cell in input_history:
-            if not isinstance(raw_cell, str) or not raw_cell.strip():
-                continue
-            try:
-                tree = ast.parse(raw_cell)
-            except SyntaxError:
-                continue
-            if not tree.body:
-                continue
-            if any(isinstance(n, ast.Name) and n.id == "___" for n in ast.walk(tree)):
-                continue
-            top_assigned = _top_assigned_names(tree)
-            if any(nm.startswith("demo_") for nm in top_assigned):
-                continue
-            unparsed = ast.unparse(tree)
-            all_names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
-            valid_cells.append({
-                "tree": tree,
-                "code": unparsed,
-                "compact": unparsed.replace(" ", ""),
-                "top_assigned": top_assigned,
-                "assigned": _all_assigned_names(tree),
-                "names": all_names,
-            })
+    for cell in cells:
+        if cell["is_demo"]:
+            continue
+        tree = cell["tree"]
+        valid_cells.append({
+            "tree": tree,
+            "code": cell["unparsed"],
+            "compact": cell["clean"],
+            "top_assigned": cell["top_names"],
+            "assigned": _all_assigned_names(tree),
+            "names": {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)},
+        })
 
     def _last_cell(predicate):
         for entry in reversed(valid_cells):
@@ -699,40 +764,110 @@ def auto_grade_unit_8_6(env=None):
             return (True, "安全副本資料防護與總和比對正確！")
         return (False, "請建立獨立副本 working_points，加入 100 分並使用 sum() 輸出比對！")
 
+    def _demo_check(names, value_check, ok_msg, fail_msg):
+        if value_check(env):
+            return (True, ok_msg)
+        return (False, fail_msg)
+
+    def _chk_861_demo(g):
+        return _demo_check(
+            ("demo_osc", "demo_bsc"),
+            lambda e: (
+                e.get("demo_osc") == [100, 85, 78]
+                and e.get("demo_bsc") is e.get("demo_osc")
+            ),
+            "範例 8-6-1 已執行！",
+            "請先執行 8-6-1 的範例儲存格（▶ 播放鍵）。",
+        )
+
+    def _chk_862_demo(g):
+        return _demo_check(
+            ("demo_x086", "demo_y086", "demo_z"),
+            lambda e: (
+                e.get("demo_x086") == [1, 2, 3]
+                and e.get("demo_y086") is e.get("demo_x086")
+                and e.get("demo_z") == [1, 2, 3]
+                and e.get("demo_z") is not e.get("demo_x086")
+            ),
+            "範例 8-6-2 已執行！",
+            "請先執行 8-6-2 的範例儲存格（▶ 播放鍵）。",
+        )
+
+    def _chk_863_demo(g):
+        return _demo_check(
+            ("demo_mdt", "demo_wcpy"),
+            lambda e: (
+                e.get("demo_mdt") == [100, 200, 300]
+                and e.get("demo_wcpy") == [999, 200, 300, 400]
+                and e.get("demo_wcpy") is not e.get("demo_mdt")
+            ),
+            "範例 8-6-3 已執行！",
+            "請先執行 8-6-3 的範例儲存格（▶ 播放鍵）。",
+        )
+
+    def _chk_864_demo(g):
+        return _demo_check(
+            ("demo_rawdt", "demo_cpddt"),
+            lambda e: (
+                e.get("demo_rawdt") == ["alpha", "beta", "gamma"]
+                and e.get("demo_cpddt") == ["gamma", "beta", "alpha"]
+                and e.get("demo_cpddt") is not e.get("demo_rawdt")
+            ),
+            "範例 8-6-4 已執行！",
+            "請先執行 8-6-4 的範例儲存格（▶ 播放鍵）。",
+        )
+
+    def _chk_865_demo(g):
+        return _demo_check(
+            ("demo_db", "demo_sdspl"),
+            lambda e: (
+                e.get("demo_db") == [88, 95, 72, 60, 99]
+                and e.get("demo_sdspl") == []
+                and e.get("demo_sdspl") is not e.get("demo_db")
+            ),
+            "範例 8-6-5 已執行！",
+            "請先執行 8-6-5 的範例儲存格（▶ 播放鍵）。",
+        )
+
     test_cases = [
         # ----------------------------------------------------------------------
         # 8-6-1 變數賦值的大陷阱：b = a 只是共用同一張標籤 (共 20 分)
         # ----------------------------------------------------------------------
-        ("8-6-1", "填空題", "串列參照賦值共用 (shrd_crt = crt)", 6, ("crt", "shrd_crt"), _check_8_6_1_fill),
-        ("8-6-1", "練習題", "別名共用污染首尾修改印出 orig_list (alias_list = orig_list 修改輸出)", 9, ("orig_list", "alias_list"), _check_8_6_1_practice),
+        ("8-6-1", "範例題", "執行 b = a 共用參照副作用範例", 5, ("demo_osc", "demo_bsc"), _chk_861_demo),
+        ("8-6-1", "填空題", "串列參照賦值共用 (shrd_crt = crt)", 5, ("crt", "shrd_crt"), _check_8_6_1_fill),
+        ("8-6-1", "練習題", "別名共用污染首尾修改印出 orig_list (alias_list = orig_list 修改輸出)", 5, ("orig_list", "alias_list"), _check_8_6_1_practice),
         ("8-6-1", "挑戰題", "被污染的遊戲存檔情境模擬 (backup = player_stats)", 5, ("player_stats", "backup"), _check_8_6_1_challenge),
 
         # ----------------------------------------------------------------------
         # 8-6-2 身分證驗證：id() 函式與 is 運算子 (共 20 分)
         # ----------------------------------------------------------------------
-        ("8-6-2", "填空題", "is 運算子與 == 運算子身分對決填空", 6, ("list1", "list2", "list3"), _check_8_6_2_fill),
-        ("8-6-2", "練習題", "同一物件性判定印出 (p is q 為 True, p is r086 為 False)", 9, ("p", "q", "r086"), _check_8_6_2_practice),
+        ("8-6-2", "範例題", "執行 id() 與 is 身分檢驗範例", 5, ("demo_x086", "demo_y086", "demo_z"), _chk_862_demo),
+        ("8-6-2", "填空題", "is 運算子與 == 運算子身分對決填空", 5, ("list1", "list2", "list3"), _check_8_6_2_fill),
+        ("8-6-2", "練習題", "同一物件性判定印出 (p is q 為 True, p is r086 為 False)", 5, ("p", "q", "r086"), _check_8_6_2_practice),
         ("8-6-2", "挑戰題", "別名與獨立拷貝三變數檢驗 (alias is True, clone is False)", 5, ("items", "alias", "clone"), _check_8_6_2_challenge),
 
         # ----------------------------------------------------------------------
         # 8-6-3 製作真正的獨立副本：copy() 方法 (共 20 分)
         # ----------------------------------------------------------------------
-        ("8-6-3", "填空題", "呼叫 copy() 方法建立獨立副本 (safe_cart)", 6, ("safe_cart", "orgn_crt"), _check_8_6_3_fill),
-        ("8-6-3", "練習題", "獨立副本調分輸出 (sc086.copy() 加分獨立不連動)", 9, ("sc086", "crvd_sc"), _check_8_6_3_practice),
+        ("8-6-3", "範例題", "執行 copy() 獨立副本範例", 5, ("demo_mdt", "demo_wcpy"), _chk_863_demo),
+        ("8-6-3", "填空題", "呼叫 copy() 方法建立獨立副本 (safe_cart)", 5, ("safe_cart", "orgn_crt"), _check_8_6_3_fill),
+        ("8-6-3", "練習題", "獨立副本調分輸出 (sc086.copy() 加分獨立不連動)", 5, ("sc086", "crvd_sc"), _check_8_6_3_practice),
         ("8-6-3", "挑戰題", "商品調價模擬器 (promo_prices = original_prices.copy())", 5, ("original_prices", "promo_prices"), _check_8_6_3_challenge),
 
         # ----------------------------------------------------------------------
         # 8-6-4 切片複製經典技法：b = a[:] (共 20 分)
         # ----------------------------------------------------------------------
-        ("8-6-4", "填空題", "全範圍切片複製語法 words[:]", 6, ("new_words", "words"), _check_8_6_4_fill),
-        ("8-6-4", "練習題", "切片複製獨立性與 pop 移除印出長度", 9, ("ns086", "fltr_ns"), _check_8_6_4_practice),
+        ("8-6-4", "範例題", "執行 a[:] 切片拷貝範例", 5, ("demo_rawdt", "demo_cpddt"), _chk_864_demo),
+        ("8-6-4", "填空題", "全範圍切片複製語法 words[:]", 5, ("new_words", "words"), _check_8_6_4_fill),
+        ("8-6-4", "練習題", "切片複製獨立性與 pop 移除印出長度", 5, ("ns086", "fltr_ns"), _check_8_6_4_practice),
         ("8-6-4", "挑戰題", "參照、copy() 與 [:] 三重同一性驗證", 5, ("ref_src", "ref_alias", "ref_copy", "ref_slice"), _check_8_6_4_challenge),
 
         # ----------------------------------------------------------------------
         # 8-6-5 淺拷貝（Shallow Copy）的核心本質與防禦實踐 (共 20 分)
         # ----------------------------------------------------------------------
-        ("8-6-5", "填空題", "list() 型態建構函式淺拷貝 (indp_tgs)", 6, ("indp_tgs", "orgn_tgs"), _check_8_6_5_fill),
-        ("8-6-5", "練習題", "副本清空測試 (test_stock.clear() 原始長度不受影響)", 9, ("stock", "test_stock"), _check_8_6_5_practice),
+        ("8-6-5", "範例題", "執行拷貝防禦實踐範例", 5, ("demo_db", "demo_sdspl"), _chk_865_demo),
+        ("8-6-5", "填空題", "list() 型態建構函式淺拷貝 (indp_tgs)", 5, ("indp_tgs", "orgn_tgs"), _check_8_6_5_fill),
+        ("8-6-5", "練習題", "副本清空測試 (test_stock.clear() 原始長度不受影響)", 5, ("stock", "test_stock"), _check_8_6_5_practice),
         ("8-6-5", "挑戰題", "模擬資料防護系統 (加獎勵積分 100 原總和保持 60)", 5, ("base_points", "working_points"), _check_8_6_5_challenge),
     ]
 

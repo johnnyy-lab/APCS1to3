@@ -24,6 +24,7 @@
 
 import sys
 import os
+import ast
 import json
 import urllib.request
 import urllib.parse
@@ -38,10 +39,6 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
-# 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
-NOTEBOOK_FILE = "PythAPCS123_8-5_list_traversal_and_membership.ipynb"
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,6 +72,14 @@ def _student_value(env, names):
             parts.append(f"{name}=缺")
     return ", ".join(parts)[:80]
 
+# ------------------------------------------------------------------------------
+# 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
+# ------------------------------------------------------------------------------
+LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
+# 版次 token。Apps Script 用它確認這次送出的是現行契約。
+GRADER_VERSION = "2026-12-28"
+NOTEBOOK_FILE = "PythAPCS123_8-5_list_traversal_and_membership.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -97,6 +102,79 @@ def fetch_google_account_info(env=None):
     google_email = str(env.get("google_email") or os.environ.get("GOOGLE_EMAIL") or "").strip() or None
     google_name = str(env.get("google_name") or os.environ.get("GOOGLE_NAME") or "").strip() or None
     return google_email, google_name
+
+
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
+    raw = env.get("_ih") or env.get("In") or []
+    if not isinstance(raw, list):
+        return []
+
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
+
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
+
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
+        try:
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
+
+
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
 
 
 def auto_grade_unit_8_5(env=None):
@@ -136,7 +214,6 @@ def auto_grade_unit_8_5(env=None):
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
 
-    import ast
 
     def _collect_target_names(target):
         names = set()
@@ -360,32 +437,20 @@ def auto_grade_unit_8_5(env=None):
 
     input_history = env.get("_ih", env.get("In", []))
     has_ih = isinstance(input_history, list) and len(input_history) > 0
+    cells = _parsed_cells(env)
     valid_cells = []
-    if has_ih:
-        for raw_cell in input_history:
-            if not isinstance(raw_cell, str) or not raw_cell.strip():
-                continue
-            try:
-                tree = ast.parse(raw_cell)
-            except SyntaxError:
-                continue
-            if not tree.body:
-                continue
-            if any(isinstance(n, ast.Name) and n.id == "___" for n in ast.walk(tree)):
-                continue
-            top_assigned = _top_assigned_names(tree)
-            if any(nm.startswith("demo_") for nm in top_assigned):
-                continue
-            unparsed = ast.unparse(tree)
-            all_names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
-            valid_cells.append({
-                "tree": tree,
-                "code": unparsed,
-                "compact": unparsed.replace(" ", ""),
-                "top_assigned": top_assigned,
-                "assigned": _all_assigned_names(tree),
-                "names": all_names,
-            })
+    for cell in cells:
+        if cell["is_demo"]:
+            continue
+        tree = cell["tree"]
+        valid_cells.append({
+            "tree": tree,
+            "code": cell["unparsed"],
+            "compact": cell["clean"],
+            "top_assigned": cell["top_names"],
+            "assigned": _all_assigned_names(tree),
+            "names": {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)},
+        })
 
     def _last_cell(predicate):
         for entry in reversed(valid_cells):
@@ -724,40 +789,105 @@ def auto_grade_unit_8_5(env=None):
             return (True, "選手名次安全定位與查無紀錄邏輯正確！")
         return (False, "請安全查詢選手是否在 runners 名單中，在則輸出名次（index+1）否則輸出查無紀錄！")
 
+    def _demo_check(names, value_check, ok_msg, fail_msg):
+        if value_check(env):
+            return (True, ok_msg)
+        return (False, fail_msg)
+
+    def _chk_851_demo(g):
+        return _demo_check(
+            ("demo_frts", "demo_sc085", "demo_t085"),
+            lambda e: (
+                e.get("demo_frts") == ["蘋果", "香蕉", "奇異果", "芒果"]
+                and e.get("demo_sc085") == [85, 92, 78, 90, 88]
+                and e.get("demo_t085") == 433
+            ),
+            "範例 8-5-1 已執行！",
+            "請先執行 8-5-1 的範例儲存格（▶ 播放鍵）。",
+        )
+
+    def _chk_852_demo(g):
+        return _demo_check(
+            ("demo_sc4",),
+            lambda e: e.get("demo_sc4") == [83, 90, 100, 59, 67],
+            "範例 8-5-2 已執行！",
+            "請先執行 8-5-2 的範例儲存格（▶ 播放鍵）。",
+        )
+
+    def _chk_853_demo(g):
+        return _demo_check(
+            ("demo_plr", "demo_sc5"),
+            lambda e: (
+                e.get("demo_plr") == ["櫻木", "流川", "赤木", "宮城", "三井"]
+                and e.get("demo_sc5") == [65, 82, 94, 88, 91]
+            ),
+            "範例 8-5-3 已執行！",
+            "請先執行 8-5-3 的範例儲存格（▶ 播放鍵）。",
+        )
+
+    def _chk_854_demo(g):
+        return _demo_check(
+            ("demo_vmmbr", "demo_user1", "demo_user2"),
+            lambda e: (
+                e.get("demo_vmmbr") == ["Alice", "Bob", "Charlie", "David"]
+                and e.get("demo_user1") == "Charlie"
+                and e.get("demo_user2") == "Eve"
+            ),
+            "範例 8-5-4 已執行！",
+            "請先執行 8-5-4 的範例儲存格（▶ 播放鍵）。",
+        )
+
+    def _chk_855_demo(g):
+        return _demo_check(
+            ("demo_clrs", "demo_fyllw", "demo_tg085"),
+            lambda e: (
+                e.get("demo_clrs") == ["紅色", "藍色", "黃色", "綠色", "黃色"]
+                and e.get("demo_fyllw") == 2
+                and e.get("demo_tg085") == "紫色"
+            ),
+            "範例 8-5-5 已執行！",
+            "請先執行 8-5-5 的範例儲存格（▶ 播放鍵）。",
+        )
+
     test_cases = [
         # ----------------------------------------------------------------------
         # 8-5-1 直接元素走訪：for item in my_list: (共 20 分)
         # ----------------------------------------------------------------------
-        ("8-5-1", "填空題", "直接元素走訪統計及格人數 (for num in ns)", 6, ("pss_cnt085", "ns"), _check_8_5_1_fill),
-        ("8-5-1", "練習題", "問候語依序走訪輸出 (Hello, <名字>!)", 9, ("names",), _check_8_5_1_practice),
+        ("8-5-1", "範例題", "執行 for ... in 直接走訪範例", 5, ("demo_frts", "demo_sc085", "demo_t085"), _chk_851_demo),
+        ("8-5-1", "填空題", "直接元素走訪統計及格人數 (for num in ns)", 5, ("pss_cnt085", "ns"), _check_8_5_1_fill),
+        ("8-5-1", "練習題", "問候語依序走訪輸出 (Hello, <名字>!)", 5, ("names",), _check_8_5_1_practice),
         ("8-5-1", "挑戰題", "一週步數資料走訪統計達標天數 (>= 10000 步)", 5, ("daily_steps",), _check_8_5_1_challenge),
 
         # ----------------------------------------------------------------------
         # 8-5-2 索引走訪與元素更新：for i in range(len(my_list)): (共 20 分)
         # ----------------------------------------------------------------------
-        ("8-5-2", "填空題", "索引走訪負數轉正數 (range(len(ns085)) 與 -ns085[i])", 6, ("ns085",), _check_8_5_2_fill),
-        ("8-5-2", "練習題", "整數串列平方就地更新 (values[i] = values[i] ** 2)", 9, ("values",), _check_8_5_2_practice),
+        ("8-5-2", "範例題", "執行 range(len(a)) 就地更新範例", 5, ("demo_sc4",), _chk_852_demo),
+        ("8-5-2", "填空題", "索引走訪負數轉正數 (range(len(ns085)) 與 -ns085[i])", 5, ("ns085",), _check_8_5_2_fill),
+        ("8-5-2", "練習題", "整數串列平方就地更新 (values[i] = values[i] ** 2)", 5, ("values",), _check_8_5_2_practice),
         ("8-5-2", "挑戰題", "週年慶折扣活動 (滿千九折 price * 9 // 10 就地更新)", 5, ("prices",), _check_8_5_2_challenge),
 
         # ----------------------------------------------------------------------
         # 8-5-3 雙軌資訊走訪：同時掌握索引與數值 (共 20 分)
         # ----------------------------------------------------------------------
-        ("8-5-3", "填空題", "偶數索引位置與數值雙重判定 (% 2 == 0)", 6, ("num_lst",), _check_8_5_3_fill),
-        ("8-5-3", "練習題", "一週氣溫天數格式輸出 (第 i+1 天氣溫為 Y 度)", 9, ("temps",), _check_8_5_3_practice),
+        ("8-5-3", "範例題", "執行同時輸出索引與數值範例", 5, ("demo_plr", "demo_sc5"), _chk_853_demo),
+        ("8-5-3", "填空題", "偶數索引位置與數值雙重判定 (% 2 == 0)", 5, ("num_lst",), _check_8_5_3_fill),
+        ("8-5-3", "練習題", "一週氣溫天數格式輸出 (第 i+1 天氣溫為 Y 度)", 5, ("temps",), _check_8_5_3_practice),
         ("8-5-3", "挑戰題", "超重貨物箱號與超重公斤數查詢 (箱號 i+1, weight-50)", 5, ("weights",), _check_8_5_3_challenge),
 
         # ----------------------------------------------------------------------
         # 8-5-4 成員查詢與存在性判斷：in 與 not in (共 20 分)
         # ----------------------------------------------------------------------
-        ("8-5-4", "填空題", "成員運算子 in 黑名單判定", 6, ("blacklist", "filename"), _check_8_5_4_fill),
-        ("8-5-4", "練習題", "帳號註冊重複查詢 (if new_user in rgst_usrs)", 9, ("rgst_usrs", "new_user"), _check_8_5_4_practice),
+        ("8-5-4", "範例題", "執行 in 與 not in 成員判定範例", 5, ("demo_vmmbr", "demo_user1", "demo_user2"), _chk_854_demo),
+        ("8-5-4", "填空題", "成員運算子 in 黑名單判定", 5, ("blacklist", "filename"), _check_8_5_4_fill),
+        ("8-5-4", "練習題", "帳號註冊重複查詢 (if new_user in rgst_usrs)", 5, ("rgst_usrs", "new_user"), _check_8_5_4_practice),
         ("8-5-4", "挑戰題", "購物車防重複加入商品 (in 檢查與 append)", 5, ("cart",), _check_8_5_4_challenge),
 
         # ----------------------------------------------------------------------
         # 8-5-5 定位元素索引：index() 方法與安全查詢模式 (共 20 分)
         # ----------------------------------------------------------------------
-        ("8-5-5", "填空題", "安全查詢樣式 in 檢查搭配 index() (tg085 in q085)", 6, ("q085", "tg085"), _check_8_5_5_fill),
-        ("8-5-5", "練習題", "安全查詢樣板 (目標位於索引 X / 查無此數值)", 9, ("ns2", "tg4"), _check_8_5_5_practice),
+        ("8-5-5", "範例題", "執行 index() 與安全查詢範例", 5, ("demo_clrs", "demo_fyllw", "demo_tg085"), _chk_855_demo),
+        ("8-5-5", "填空題", "安全查詢樣式 in 檢查搭配 index() (tg085 in q085)", 5, ("q085", "tg085"), _check_8_5_5_fill),
+        ("8-5-5", "練習題", "安全查詢樣板 (目標位於索引 X / 查無此數值)", 5, ("ns2", "tg4"), _check_8_5_5_practice),
         ("8-5-5", "挑戰題", "賽跑名次查詢 (美美 名次為 index + 1)", 5, ("runners",), _check_8_5_5_challenge),
     ]
 

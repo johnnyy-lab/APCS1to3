@@ -24,6 +24,7 @@
 
 import sys
 import os
+import ast
 import json
 import urllib.request
 import urllib.parse
@@ -38,10 +39,6 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
-# 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
-NOTEBOOK_FILE = "PythAPCS123_6-2_loop_accumulators_and_counters.ipynb"
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,6 +72,14 @@ def _student_value(env, names):
             parts.append(f"{name}=缺")
     return ", ".join(parts)[:80]
 
+# ------------------------------------------------------------------------------
+# 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
+# ------------------------------------------------------------------------------
+LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
+# 版次 token。Apps Script 用它確認這次送出的是現行契約。
+GRADER_VERSION = "2026-12-28"
+NOTEBOOK_FILE = "PythAPCS123_6-2_loop_accumulators_and_counters.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -99,7 +104,84 @@ def fetch_google_account_info(env=None):
     return google_email, google_name
 
 
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
+    raw = env.get("_ih") or env.get("In") or []
+    if not isinstance(raw, list):
+        return []
+
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
+
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
+
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
+        try:
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
+
+
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
+
+
 def auto_grade_unit_6_2(env=None):
+    import io
+    import re
+    import copy
+
     env = _student_env(env)
     total_score = 0
     max_score = 100
@@ -136,228 +218,482 @@ def auto_grade_unit_6_2(env=None):
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
 
-    input_history = env.get("_ih", env.get("In", []))
-    history_str = "\n".join(input_history) if isinstance(input_history, list) else ""
-    history_clean = history_str.replace(" ", "")
+    cells = _parsed_cells(env)
+
+    def _comment_lines(src):
+        return "\n".join(
+            ln.lstrip() for ln in src.splitlines() if ln.lstrip().startswith("#")
+        )
+
+    def _has_comment(cell, marker):
+        return marker in _comment_lines(cell["src"])
+
+    def _is_tagged_other(cell, own_tag):
+        cm = _comment_lines(cell["src"])
+        return any(t != own_tag and t in cm for t in ALL_TAGS)
+
+    def _find_by_tag_or_fallback(tag, fallback_pred):
+        c = _latest_cell(cells, lambda c: _has_comment(c, tag))
+        if c is not None:
+            return c
+        return _latest_cell(cells, lambda c: not _is_tagged_other(c, tag) and fallback_pred(c))
+
+    def _str_literals(tree):
+        return [
+            n.value for n in ast.walk(tree)
+            if isinstance(n, ast.Constant) and isinstance(n.value, str)
+        ]
+
+    def _has_str_lit(tree, token):
+        return any(token in s for s in _str_literals(tree))
+
+    def _has_node(tree, node_types):
+        return any(isinstance(n, node_types) for n in ast.walk(tree))
+
+    def _has_call_name(tree, name):
+        return any(
+            isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == name
+            for n in ast.walk(tree)
+        )
+
+    def _is_const_num(node, value=None):
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and isinstance(node.operand, ast.Constant):
+            if type(node.operand.value) in (int, float):
+                return True if value is None else -node.operand.value == value
+        if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+            return True if value is None else node.value == value
+        return False
+
+    def _const_num_val(node):
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and isinstance(node.operand, ast.Constant):
+            if type(node.operand.value) in (int, float):
+                return -node.operand.value
+        if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+            return node.value
+        return None
+
+    def _has_range_call(tree, arity=None, neg_step=False):
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "range":
+                if arity is not None and len(n.args) != arity:
+                    continue
+                if neg_step:
+                    if len(n.args) == 3:
+                        sv = _const_num_val(n.args[2])
+                        if sv is not None and sv < 0:
+                            return True
+                    continue
+                return True
+        return False
+
+    def _run_sandbox(tree, stdin_text="", step_limit=50000):
+        lines_iter = iter(stdin_text.splitlines())
+
+        def _fake_input(prompt=""):
+            try:
+                return next(lines_iter)
+            except StopIteration:
+                raise EOFError("EOF when reading a line")
+
+        steps = [0]
+        def _tracer(frame, event, arg):
+            if event == "line":
+                steps[0] += 1
+                if steps[0] > step_limit:
+                    raise RuntimeError("Loop limit exceeded")
+            return _tracer
+
+        buf = io.StringIO()
+        old_stdout = sys.stdout
+        old_stdin = sys.stdin
+        old_trace = sys.gettrace()
+        ns = {"__name__": "__main__", "input": _fake_input}
+        try:
+            sys.stdout = buf
+            sys.stdin = io.StringIO(stdin_text)
+            sys.settrace(_tracer)
+            exec(compile(tree, "<student>", "exec"), ns, ns)
+            return True, buf.getvalue(), ns
+        except Exception:
+            return False, buf.getvalue(), ns
+        finally:
+            sys.settrace(old_trace)
+            sys.stdout = old_stdout
+            sys.stdin = old_stdin
+
+    def _run_with_overrides(tree, overrides):
+        t = copy.deepcopy(tree)
+        replaced = set()
+        new_body = []
+        for stmt in t.body:
+            # 剝除頂層 assert，避免學生自寫測資 1 的 assert 擋住測資 2
+            if isinstance(stmt, ast.Assert):
+                continue
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                tgt = stmt.targets[0]
+                if isinstance(tgt, ast.Name) and tgt.id in overrides and tgt.id not in replaced:
+                    nm = tgt.id
+                    replaced.add(nm)
+                    val_node = ast.parse(repr(overrides[nm]), mode="eval").body
+                    new_stmt = ast.Assign(
+                        targets=[ast.Name(id=nm, ctx=ast.Store())],
+                        value=val_node,
+                    )
+                    ast.copy_location(new_stmt, stmt)
+                    ast.fix_missing_locations(new_stmt)
+                    new_body.append(new_stmt)
+                    continue
+                if isinstance(tgt, ast.Tuple) and isinstance(stmt.value, ast.Tuple) and len(tgt.elts) == len(stmt.value.elts):
+                    new_vals = []
+                    changed = False
+                    for elt, val_elt in zip(tgt.elts, stmt.value.elts):
+                        if isinstance(elt, ast.Name) and elt.id in overrides and elt.id not in replaced:
+                            replaced.add(elt.id)
+                            new_vals.append(ast.parse(repr(overrides[elt.id]), mode="eval").body)
+                            changed = True
+                        else:
+                            new_vals.append(val_elt)
+                    if changed:
+                        new_stmt = ast.Assign(targets=[tgt], value=ast.Tuple(elts=new_vals, ctx=ast.Load()))
+                        ast.copy_location(new_stmt, stmt)
+                        ast.fix_missing_locations(new_stmt)
+                        new_body.append(new_stmt)
+                        continue
+            new_body.append(stmt)
+        t.body = new_body
+        ast.fix_missing_locations(t)
+        return _run_sandbox(t)
+
+    def _demo_check(value_check, ok_msg, fail_msg):
+        if value_check(env):
+            return (True, ok_msg)
+        return (False, fail_msg)
+
+    ALL_TAGS = (
+        "連續整數求和器",
+        "平方和累加大挑戰",
+        "因數計數器",
+        "字母出現頻率統計挑戰",
+        "階乘計算機",
+        "2 的次方倍增累乘模擬",
+        "條件加總器",
+        "絕對差距條件加總大挑戰",
+        "倍數平均值計算器",
+        "奇數平均值與浮點格式化輸出",
+        "函數極值探測器",
+        "餘數極值雙向探測",
+        "及格人數動態統計",
+        "動態最高分探測",
+        "數列全距與極值報表",
+        "評審評分去極值總和",
+    )
+
+    # --- 範例題 (8 題：4 + 7*3 = 25) ---
+    def _chk_621_demo(g):
+        return _demo_check(lambda e: e.get("demo_tot1") == 15 and e.get("demo_coin") == 5, "範例 6-2-1 已執行！", "請先執行 6-2-1 的範例儲存格。")
+    def _chk_622_demo(g):
+        return _demo_check(lambda e: e.get("demo_c062") == 6, "範例 6-2-2 已執行！", "請先執行 6-2-2 的範例儲存格。")
+    def _chk_623_demo(g):
+        return _demo_check(lambda e: e.get("demo_n062") == 5 and e.get("demo_fact") == 120, "範例 6-2-3 已執行！", "請先執行 6-2-3 的範例儲存格。")
+    def _chk_624_demo(g):
+        return _demo_check(lambda e: e.get("demo_osum") == 25 and e.get("demo_es062") == 30, "範例 6-2-4 已執行！", "請先執行 6-2-4 的範例儲存格。")
+    def _chk_625_demo(g):
+        return _demo_check(lambda e: e.get("demo_tot2") == 30 and e.get("demo_cnt2") == 5 and e.get("demo_avg") == 6.0, "範例 6-2-5 已執行！", "請先執行 6-2-5 的範例儲存格。")
+    def _chk_626_demo(g):
+        return _demo_check(lambda e: e.get("demo_max") == -2 and e.get("demo_m062") == -42, "範例 6-2-6 已執行！", "請先執行 6-2-6 的範例儲存格。")
+    def _chk_627_demo(g):
+        return _demo_check(lambda e: isinstance(e.get("demo_n0622"), int) and isinstance(e.get("demo_cst1"), int), "範例 6-2-7 已執行！", "請先執行 6-2-7 的範例儲存格（需輸入整數）。")
+    def _chk_628_demo(g):
+        return _demo_check(
+            lambda e: (
+                e.get("demo_ttemp") == 150 and e.get("demo_cnt3") == 5
+                and e.get("demo_max_t") == 35 and e.get("demo_min_t") == 26
+                and e.get("demo_hot") == 2 and e.get("demo_t062") == 9
+                and e.get("demo_avg_t") == 30.0
+            ),
+            "範例 6-2-8 已執行！",
+            "請先執行 6-2-8 的範例儲存格。",
+        )
+
+    # --- 填空題 (8 題：4 + 7*3 = 25) ---
+    def _chk_621_fill(g):
+        c = _latest_cell(cells, lambda c: "sum_val" in c["top_names"] and _has_node(c["tree"], ast.For))
+        if c is None:
+            return (False, "請在 6-2-1 填空題填入初始值 0 與 +=！")
+        ok, _, ns = _run_sandbox(c["tree"])
+        if ok and ns.get("sum_val") == 55 and _has_node(c["tree"], ast.AugAssign):
+            return (True, "累加器歸零與 += 正確！")
+        return (False, "請確認使用 += 並算出 sum_val = 55！")
+
+    def _chk_622_fill(g):
+        c = _latest_cell(cells, lambda c: "even_count" in c["top_names"] and _has_node(c["tree"], ast.For))
+        if c is None:
+            return (False, "請在 6-2-2 填空題填入 0、0 與 +=！")
+        ok, _, ns = _run_sandbox(c["tree"])
+        if ok and ns.get("even_count") == 6:
+            return (True, "偶數計數器填空正確！")
+        return (False, "請確認算出 even_count = 6！")
+
+    def _chk_623_fill(g):
+        c = _latest_cell(cells, lambda c: "product" in c["top_names"] and _has_node(c["tree"], ast.For))
+        if c is None:
+            return (False, "請在 6-2-3 填空題填入 1 與 *=！")
+        ok, _, ns = _run_sandbox(c["tree"])
+        if ok and ns.get("product") == 24 and _has_node(c["tree"], ast.AugAssign):
+            return (True, "累乘器初始值 1 與 *= 正確！")
+        return (False, "請確認算出 product = 24！")
+
+    def _chk_624_fill(g):
+        c = _latest_cell(cells, lambda c: "sum_mltp" in c["top_names"] and _has_node(c["tree"], ast.For))
+        if c is None:
+            return (False, "請在 6-2-4 填空題填入 or 與 +=！")
+        ok, _, ns = _run_sandbox(c["tree"])
+        if ok and ns.get("sum_mltp") == 98 and _has_node(c["tree"], ast.BoolOp):
+            return (True, "倍數聯集條件篩選加總正確！")
+        return (False, "請確認使用 or 並算出 sum_mltp = 98！")
+
+    def _chk_625_fill(g):
+        c = _latest_cell(cells, lambda c: {"total_sum", "item_count"} <= c["top_names"] and "avg" in c["unparsed"] and _has_node(c["tree"], ast.For))
+        if c is None:
+            return (False, "請在 6-2-5 填空題填入 1、> 與 /！")
+        ok, _, ns = _run_sandbox(c["tree"])
+        if ok and ns.get("avg") == 7.5 and _has_node(c["tree"], ast.If):
+            return (True, "雙指標維護、防除零與平均值計算正確！")
+        return (False, "請確認含防除零檢查並算出 avg = 7.5！")
+
+    def _chk_626_fill(g):
+        c = _latest_cell(cells, lambda c: "max_val" in c["top_names"] and "current" in c["unparsed"] and _has_node(c["tree"], ast.For))
+        if c is None:
+            return (False, "請在 6-2-6 填空題填入 float('-inf') 與 current！")
+        ok, _, ns = _run_sandbox(c["tree"])
+        if ok and ns.get("max_val") == 10 and _has_str_lit(c["tree"], "-inf"):
+            return (True, "負無窮大初值與盟主更新正確！")
+        return (False, "請確認初值為 float('-inf') 且算出 max_val = 10！")
+
+    def _chk_627_fill(g):
+        c = _latest_cell(cells, lambda c: {"cnt4", "ans_sum"} <= c["top_names"] and _has_node(c["tree"], ast.For))
+        if c is None:
+            return (False, "請在 6-2-7 填空題填入 cnt4 與 int！")
+        for inp, exp in (("3\n10\n20\n30\n", "60"), ("2\n-5\n8\n", "3")):
+            ok, out, _ = _run_sandbox(c["tree"], inp)
+            if not ok or out.strip() != exp:
+                return (False, "APCS 流式讀取加總輸出不符！")
+        return (True, "APCS 純淨讀入模式與加總正確！")
+
+    def _chk_628_fill(g):
+        c = _latest_cell(cells, lambda c: {"max_v", "min_v", "dff"} <= c["top_names"] and _has_node(c["tree"], ast.For))
+        if c is None:
+            return (False, "請在 6-2-8 填空題填入 < 與 -！")
+        ok, _, ns = _run_sandbox(c["tree"])
+        if ok and ns.get("max_v") == 88 and ns.get("min_v") == 12 and ns.get("dff") == 76:
+            return (True, "雙向極值與全距計算正確！")
+        return (False, "請確認算出 max_v=88, min_v=12, dff=76！")
+
+    # --- 練習題 (8 題：4 + 7*3 = 25) ---
+    def _chk_621_prac(g):
+        c = _find_by_tag_or_fallback("連續整數求和器", lambda c: _has_node(c["tree"], ast.For) and _has_str_lit(c["tree"], "Total sum from 1 to"))
+        if c is None or not _has_node(c["tree"], ast.For):
+            return (False, "請使用 for 迴圈計算 1 加到 limit_n 的總和！")
+        for n, exp in ((4, "Total sum from 1 to 4: 10"), (6, "Total sum from 1 to 6: 21")):
+            ok, out, _ = _run_with_overrides(c["tree"], {"limit_n": n})
+            if not ok or exp not in out:
+                return (False, f"當 limit_n={n} 時輸出應含 {exp}！")
+        return (True, "連續整數求和器雙測資通過！")
+
+    def _chk_622_prac(g):
+        c = _find_by_tag_or_fallback("因數計數器", lambda c: _has_node(c["tree"], ast.For) and _has_str_lit(c["tree"], "Number of factors of"))
+        if c is None or not _has_node(c["tree"], ast.For):
+            return (False, "請使用 for 迴圈統計 target 的因數個數！")
+        for n, exp in ((6, "Number of factors of 6: 4"), (7, "Number of factors of 7: 2")):
+            ok, out, _ = _run_with_overrides(c["tree"], {"target": n})
+            if not ok or exp not in out:
+                return (False, f"當 target={n} 時輸出應含 {exp}！")
+        return (True, "因數計數器雙測資通過！")
+
+    def _chk_623_prac(g):
+        c = _find_by_tag_or_fallback("階乘計算機", lambda c: _has_node(c["tree"], ast.For) and "num_n" in c["top_names"])
+        if c is None or not _has_node(c["tree"], ast.For):
+            return (False, "請使用累乘器計算 num_n! 並依格式輸出！")
+        for n, exp in ((3, "3! = 6"), (6, "6! = 720")):
+            ok, out, _ = _run_with_overrides(c["tree"], {"num_n": n})
+            if not ok or exp not in out:
+                return (False, f"當 num_n={n} 時輸出應含 {exp}！")
+        return (True, "階乘計算機雙測資通過！")
+
+    def _chk_624_prac(g):
+        c = _find_by_tag_or_fallback("條件加總器", lambda c: _has_node(c["tree"], ast.For) and _has_str_lit(c["tree"], "not divisible by 3"))
+        if c is None or not _has_node(c["tree"], ast.For):
+            return (False, "請累加 1 到 limit_num 中不能被 3 整除的數字！")
+        for n, exp in ((5, "12"), (7, "19")):
+            ok, out, _ = _run_with_overrides(c["tree"], {"limit_num": n})
+            if not ok or exp not in out:
+                return (False, f"當 limit_num={n} 時總和應為 {exp}！")
+        return (True, "條件加總器雙測資通過！")
+
+    def _chk_625_prac(g):
+        c = _find_by_tag_or_fallback("倍數平均值計算器", lambda c: _has_node(c["tree"], ast.For) and _has_str_lit(c["tree"], "No multiples found"))
+        if c is None or not _has_node(c["tree"], ast.For):
+            return (False, "請統計 5 的倍數之個數與平均值（無倍數輸出 No multiples found）！")
+        ok1, out1, _ = _run_with_overrides(c["tree"], {"limit_val": 15})
+        ok2, out2, _ = _run_with_overrides(c["tree"], {"limit_val": 4})
+        if ok1 and "Count: 3" in out1 and "Average: 10.0" in out1 and ok2 and "No multiples found" in out2:
+            return (True, "倍數平均值計算器雙測資通過！")
+        return (False, "請確認 limit_val=15 輸出 Count: 3, Average: 10.0，且 limit_val=4 輸出 No multiples found！")
+
+    def _chk_626_prac(g):
+        c = _find_by_tag_or_fallback("函數極值探測器", lambda c: _has_node(c["tree"], ast.For) and _has_str_lit(c["tree"], "Max value of y is:"))
+        if c is None or not _has_node(c["tree"], ast.For):
+            return (False, "請使用擂台盟主法找出 y = num * (10 - num) 的最大值！")
+        for n, exp in ((4, "24"), (6, "25")):
+            ok, out, _ = _run_with_overrides(c["tree"], {"upper_n": n})
+            if not ok or exp not in out:
+                return (False, f"當 upper_n={n} 時最大 y 值應為 {exp}！")
+        return (True, "函數極值探測器雙測資通過！")
+
+    def _chk_627_prac(g):
+        c = _find_by_tag_or_fallback("及格人數動態統計", lambda c: _has_node(c["tree"], ast.For) and _has_call_name(c["tree"], "input") and "pass_count" in c["top_names"])
+        if c is None or not (_has_node(c["tree"], ast.For) and _has_call_name(c["tree"], "input")):
+            return (False, "請讀入人數與成績並統計 >= 60 的及格人數！")
+        for inp, exp in (("3\n85\n50\n60\n", "2"), ("2\n45\n30\n", "0")):
+            ok, out, _ = _run_sandbox(c["tree"], inp)
+            if not ok or out.strip() != exp:
+                return (False, "及格人數動態統計輸出不符（注意 60 分為及格）！")
+        return (True, "及格人數動態統計雙測資通過！")
+
+    def _chk_628_prac(g):
+        c = _find_by_tag_or_fallback("數列全距與極值報表", lambda c: _has_node(c["tree"], ast.For) and _has_str_lit(c["tree"], "Max:") and _has_str_lit(c["tree"], "Range:"))
+        if c is None or not (_has_node(c["tree"], ast.For) and _has_call_name(c["tree"], "input")):
+            return (False, "請流式讀取資料並輸出 Max, Min 與 Range！")
+        cases = [
+            ("3\n10\n25\n15\n", "Max: 25, Min: 10", "Range: 15"),
+            ("2\n-5\n-12\n", "Max: -5, Min: -12", "Range: 7"),
+        ]
+        for inp, l1, l2 in cases:
+            ok, out, _ = _run_sandbox(c["tree"], inp)
+            norm = re.sub(r"\s*,\s*", ", ", out)
+            if not ok or l1 not in norm or l2 not in norm:
+                return (False, "數列全距與極值報表輸出不符（含全負數測資）！")
+        return (True, "數列全距與極值報表雙測資通過！")
+
+    # --- 挑戰題 (8 題：4 + 7*3 = 25) ---
+    def _chk_621_chal(g):
+        c = _find_by_tag_or_fallback("平方和累加大挑戰", lambda c: _has_node(c["tree"], ast.For) and "total_square" in c["top_names"])
+        if c is None or not _has_node(c["tree"], ast.For):
+            return (False, "請以累加器計算 1^2 + ... + 5^2 並輸出 55！")
+        ok, out, ns = _run_sandbox(c["tree"])
+        if ok and ns.get("total_square") == 55 and "55" in out:
+            return (True, "前 5 個整數平方和計算正確 (55)！")
+        return (False, "請確認 total_square == 55 並輸出！")
+
+    def _chk_622_chal(g):
+        c = _find_by_tag_or_fallback("字母出現頻率統計挑戰", lambda c: _has_node(c["tree"], ast.For) and "count_a" in c["top_names"])
+        if c is None or not _has_node(c["tree"], ast.For):
+            return (False, "請走訪 text = 'ABRACADABRA' 統計字母 'A' 出現次數！")
+        ok, out, ns = _run_sandbox(c["tree"])
+        if ok and ns.get("count_a") == 5 and "5" in out:
+            return (True, "字母 'A' 出現次數統計正確 (5)！")
+        return (False, "請確認 count_a == 5 並輸出！")
+
+    def _chk_623_chal(g):
+        c = _find_by_tag_or_fallback("2 的次方倍增累乘模擬", lambda c: _has_node(c["tree"], ast.For) and "power_val" in c["top_names"])
+        if c is None or not _has_node(c["tree"], ast.For):
+            return (False, "請用累乘器執行 8 次乘以 2 算出 256！")
+        has_pow = any(isinstance(n, ast.BinOp) and isinstance(n.op, ast.Pow) for n in ast.walk(c["tree"]))
+        if has_pow:
+            return (False, "本題要求使用累乘器模式，請勿使用 ** 次方運算子！")
+        ok, out, ns = _run_sandbox(c["tree"])
+        if ok and ns.get("power_val") == 256 and "256" in out:
+            return (True, "累乘器計算 2^8 = 256 正確！")
+        return (False, "請確認 power_val == 256 並輸出！")
+
+    def _chk_624_chal(g):
+        c = _find_by_tag_or_fallback("絕對差距條件加總大挑戰", lambda c: _has_node(c["tree"], ast.For) and "total_far" in c["top_names"])
+        if c is None or not (_has_node(c["tree"], ast.For) and _has_call_name(c["tree"], "abs")):
+            return (False, "請使用 abs(num - center) > 5 累加進 total_far 並輸出！")
+        ok, out, ns = _run_sandbox(c["tree"])
+        if ok and ns.get("total_far") == 100 and "100" in out:
+            return (True, "絕對差距條件加總正確 (100)！")
+        return (False, "請確認 total_far == 100 並輸出！")
+
+    def _chk_625_chal(g):
+        c = _find_by_tag_or_fallback("奇數平均值與浮點格式化輸出", lambda c: _has_node(c["tree"], ast.For) and "N" in c["top_names"])
+        if c is None or not _has_node(c["tree"], ast.For):
+            return (False, "請計算 1 到 N 奇數平均值並保留兩位小數輸出！")
+        ok1, out1, _ = _run_with_overrides(c["tree"], {"N": 8})
+        ok2, out2, _ = _run_with_overrides(c["tree"], {"N": 6})
+        if ok1 and ("4.00" in out1 or "4.0" in out1) and ok2 and ("3.00" in out2 or "3.0" in out2):
+            return (True, "奇數平均值計算與格式化雙測資通過！")
+        return (False, "請確認 N=8 輸出 4.00、N=6 輸出 3.00！")
+
+    def _chk_626_chal(g):
+        c = _find_by_tag_or_fallback("餘數極值雙向探測", lambda c: _has_node(c["tree"], ast.For) and {"max_r", "min_r"} <= c["top_names"])
+        if c is None or not _has_node(c["tree"], ast.For):
+            return (False, "請走訪 k=1..20 計算 r=(k*17)%base 並維護 max_r 與 min_r！")
+        ok, out, ns = _run_sandbox(c["tree"])
+        if ok and ns.get("max_r") == 12 and ns.get("min_r") == 0 and "12" in out and "0" in out:
+            return (True, "餘數極值雙向探測正確 (max=12, min=0)！")
+        return (False, "請確認算出 max_r = 12 與 min_r = 0 並輸出！")
+
+    def _chk_627_chal(g):
+        c = _find_by_tag_or_fallback("動態最高分探測", lambda c: _has_node(c["tree"], ast.For) and _has_call_name(c["tree"], "input") and "pass_count" not in c["top_names"] and "final_score" not in c["top_names"] and not _has_str_lit(c["tree"], "Range:"))
+        if c is None or not (_has_node(c["tree"], ast.For) and _has_call_name(c["tree"], "input")):
+            return (False, "請流式讀取 N 筆資料，以盟主法找出最大值並輸出！")
+        for inp, exp in (("3\n-5\n-1\n-10\n", "-1"), ("4\n12\n99\n34\n5\n", "99")):
+            ok, out, _ = _run_sandbox(c["tree"], inp)
+            if not ok or exp not in out.strip().splitlines()[-1]:
+                return (False, "動態最高分探測輸出不符（請注意全負數測資）！")
+        return (True, "動態最高分流式探測雙測資通過！")
+
+    def _chk_628_chal(g):
+        c = _find_by_tag_or_fallback("評審評分去極值總和", lambda c: _has_node(c["tree"], ast.For) and _has_call_name(c["tree"], "input") and "final_score" in c["top_names"])
+        if c is None or not (_has_node(c["tree"], ast.For) and _has_call_name(c["tree"], "input")):
+            return (False, "請單趟流式維護總和、最大值與最小值並輸出去極值有效總分！")
+        for inp, exp in (("4\n10\n20\n30\n40\n", "50"), ("5\n-5\n0\n10\n20\n5\n", "15")):
+            ok, out, _ = _run_sandbox(c["tree"], inp)
+            if not ok or exp not in out.strip().splitlines()[-1]:
+                return (False, "評審去極值總和輸出不符（total - max - min）！")
+        return (True, "評審評分去極值總和雙測資通過！")
 
     test_cases = [
-        # ----------------------------------------------------------------------
-        # 6-2-1 累加器（Accumulator）模式：存錢筒模型與初始值歸零 (共 13 分)
-        # ----------------------------------------------------------------------
-        ("6-2-1", "填空題", "累加器歸零與複合賦值運算 (sum_val = 0, sum_val += i)", 4, ("sum_val",),
-         lambda g: (
-             (True, "累加器歸零初始化與複合加法運算子填寫正確！")
-             if (g.get("sum_val") == 55 or "sum_val=0" in history_clean and "+=" in history_str)
-             else (False, "請在 6-2-1 填空題空格填入初始值 0 與複合運算子 +=！")
-         )),
+        ("6-2-1", "範例題", "執行累加器計算 1~5 總和範例", 4, ("demo_tot1", "demo_coin"), _chk_621_demo),
+        ("6-2-1", "填空題", "累加器歸零與 += (sum_val)", 4, ("sum_val",), _chk_621_fill),
+        ("6-2-1", "練習題", "連續整數求和器 (1 加到 limit_n)", 4, ("limit_n",), _chk_621_prac),
+        ("6-2-1", "挑戰題", "前 5 個正整數平方和 (55)", 4, ("total_square",), _chk_621_chal),
 
-        ("6-2-1", "練習題", "連續整數求和器 (1 加到 limit_n)", 4, ("limit_n",),
-         lambda g: (
-             (True, "連續整數求和累加器輸出正確！")
-             if (("limit_n" in g or "limit_n" in history_str) and
-                 ("Total sum from 1 to" in history_str or "+= i" in history_str or "+=i" in history_clean))
-             else (False, "請設定 limit_n，利用 for 迴圈計算 1 到 limit_n 的總和！")
-         )),
+        ("6-2-2", "範例題", "執行計數器統計 3 的倍數範例", 3, ("demo_c062",), _chk_622_demo),
+        ("6-2-2", "填空題", "偶數計數器 (even_count = 6)", 3, ("even_count",), _chk_622_fill),
+        ("6-2-2", "練習題", "因數計數器 (target)", 3, ("target",), _chk_622_prac),
+        ("6-2-2", "挑戰題", "字母出現頻率統計 (count_a)", 3, ("text", "count_a"), _chk_622_chal),
 
-        ("6-2-1", "挑戰題", "前 5 個正整數平方和 (1^2 + ... + 5^2 = 55)", 5, ("total_square",),
-         lambda g: (
-             (True, "前 5 個整數平方和累加計算成功 (55)！")
-             if ("** 2" in history_str or "**2" in history_clean or "* i" in history_str) and
-                ("55" in history_str or g.get("total_square") == 55 or "平方和" in history_str)
-             else (False, "請利用迴圈與累加器模式計算 1 到 5 的平方和（結果為 55）！")
-         )),
+        ("6-2-3", "範例題", "執行累乘器計算 5! 範例", 3, ("demo_n062", "demo_fact"), _chk_623_demo),
+        ("6-2-3", "填空題", "累乘器初始值與 *= (product)", 3, ("product",), _chk_623_fill),
+        ("6-2-3", "練習題", "階乘計算機 (num_n!)", 3, ("num_n",), _chk_623_prac),
+        ("6-2-3", "挑戰題", "2 的次方倍增累乘 (禁用 **)", 3, ("power_val",), _chk_623_chal),
 
-        # ----------------------------------------------------------------------
-        # 6-2-2 計數器（Counter）模式：打勾記次機與條件觸發 (共 13 分)
-        # ----------------------------------------------------------------------
-        ("6-2-2", "填空題", "偶數計數器初始化與記次 (even_count += 1)", 4, ("even_count",),
-         lambda g: (
-             (True, "計數器歸零與條件觸發記次 (+ 1) 正確！")
-             if (g.get("even_count") == 6 or "even_count=0" in history_clean and ("+= 1" in history_str or "+=1" in history_clean))
-             else (False, "請在 6-2-2 填空題填入初始值 0 與記次運算！")
-         )),
+        ("6-2-4", "範例題", "執行奇偶數和條件篩選範例", 3, ("demo_osum", "demo_es062"), _chk_624_demo),
+        ("6-2-4", "填空題", "倍數聯集篩選加總 (sum_mltp = 98)", 3, ("sum_mltp",), _chk_624_fill),
+        ("6-2-4", "練習題", "非 3 之倍數條件加總 (limit_num)", 3, ("limit_num",), _chk_624_prac),
+        ("6-2-4", "挑戰題", "絕對差距條件加總 (total_far)", 3, ("center",), _chk_624_chal),
 
-        ("6-2-2", "練習題", "因數計數器 (Number of factors of target)", 4, ("target",),
-         lambda g: (
-             (True, "因數個數計數器輸出正確！")
-             if (("target" in g or "target" in history_str) and
-                 ("Number of factors of" in history_str or "% i == 0" in history_str or "%i==0" in history_clean))
-             else (False, "請設定 target，走訪檢查 target % i == 0 並統計因數個數！")
-         )),
+        ("6-2-5", "範例題", "執行偶數平均值與防除零範例", 3, ("demo_tot2", "demo_cnt2", "demo_avg"), _chk_625_demo),
+        ("6-2-5", "填空題", "平均值雙指標與防除零 (avg = 7.5)", 3, (), _chk_625_fill),
+        ("6-2-5", "練習題", "倍數平均值計算器 (limit_val)", 3, ("limit_val",), _chk_625_prac),
+        ("6-2-5", "挑戰題", "奇數平均值保留兩位小數 (N)", 3, ("N",), _chk_625_chal),
 
-        ("6-2-2", "挑戰題", "字母出現頻率統計 (ABRACADABRA 中 A 出現 5 次)", 5, ("text", "count_a"),
-         lambda g: (
-             (True, "字串中字母 'A' 出現次數統計精準無誤！")
-             if (("ABRACADABRA" in history_str or "text" in g) and
-                 ("== 'A'" in history_str or '== "A"' in history_str) and
-                 ("5" in history_str or g.get("count_a") == 5 or g.get("count") == 5))
-             else (False, "請走訪 text = 'ABRACADABRA'，統計 'A' 出現的次數！")
-         )),
+        ("6-2-6", "範例題", "執行擂台盟主法極值範例", 3, ("demo_max", "demo_m062"), _chk_626_demo),
+        ("6-2-6", "填空題", "最大值初值 float('-inf') (max_val)", 3, (), _chk_626_fill),
+        ("6-2-6", "練習題", "函數極值探測器 (upper_n)", 3, ("upper_n",), _chk_626_prac),
+        ("6-2-6", "挑戰題", "餘數極值雙向探測 (max_r, min_r)", 3, ("base",), _chk_626_chal),
 
-        # ----------------------------------------------------------------------
-        # 6-2-3 累乘器（Multiplicative Accumulator）與階乘 (共 13 分)
-        # ----------------------------------------------------------------------
-        ("6-2-3", "填空題", "累乘器初始值與複合乘法 (product = 1, product *= k)", 4, ("product",),
-         lambda g: (
-             (True, "累乘器乘法單位元素 1 與 *= 填寫正確！")
-             if (g.get("product") == 24 or "product=1" in history_clean and "*=" in history_str)
-             else (False, "請在 6-2-3 填空題填入乘法初始值 1 與運算子 *=！")
-         )),
+        ("6-2-7", "範例題", "執行連續 N 筆輸入累加範例", 3, ("demo_n0622", "demo_cst1"), _chk_627_demo),
+        ("6-2-7", "填空題", "APCS 純淨讀入模式 (cnt4, ans_sum)", 3, (), _chk_627_fill),
+        ("6-2-7", "練習題", "及格人數動態統計 (pass_count)", 3, ("pass_count",), _chk_627_prac),
+        ("6-2-7", "挑戰題", "動態最高分流式探測 (含全負數)", 3, (), _chk_627_chal),
 
-        ("6-2-3", "練習題", "階乘計算機 (num_n! = product)", 4, ("num_n",),
-         lambda g: (
-             (True, "階乘累乘計算與格式化輸出正確！")
-             if (("num_n" in g or "num_n" in history_str) and
-                 ("!" in history_str and ("*=" in history_str or "*= i" in history_str)))
-             else (False, "請設定 num_n，利用累乘器計算階乘並依格式輸出！")
-         )),
-
-        ("6-2-3", "挑戰題", "2 的次方倍增累乘 (2^8 = 256)", 5, ("power_val",),
-         lambda g: (
-             (True, "累乘器模擬 2 的次方運算成功 (256)！")
-             if ("*= 2" in history_str or "*=2" in history_clean or "* 2" in history_str) and
-                ("256" in history_str or g.get("power_val") == 256)
-             else (False, "請以累乘器模式（勿用 **）執行 8 次乘以 2，算出 256！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 6-2-4 條件篩選加總：過濾閥門（Filter & Accumulate） (共 13 分)
-        # ----------------------------------------------------------------------
-        ("6-2-4", "填空題", "倍數聯集篩選加總 (or 運算子與 += x)", 4, ("sum_mltp",),
-         lambda g: (
-             (True, "邏輯 or 條件聯集與符合項目累加填寫正確！")
-             if (g.get("sum_mltp") == 98 or ("or" in history_str and "+= x" in history_str))
-             else (False, "請在 6-2-4 填空題空格填入 or 與 +=！")
-         )),
-
-        ("6-2-4", "練習題", "非 3 之倍數條件加總 (Sum of numbers not divisible by 3)", 4, ("limit_num",),
-         lambda g: (
-             (True, "排除 3 的倍數之條件加總正確！")
-             if (("limit_num" in g or "limit_num" in history_str) and
-                 ("% 3 != 0" in history_str or "%3!=0" in history_clean) and
-                 ("Sum of numbers not divisible by 3" in history_str or "+=" in history_str))
-             else (False, "請設定 limit_num，僅累加不能被 3 整除的數字！")
-         )),
-
-        ("6-2-4", "挑戰題", "絕對差距條件加總 (abs(num - center) > 5)", 5, ("center",),
-         lambda g: (
-             (True, "中心點絕對差距篩選累加成功！")
-             if (("center" in g or "center" in history_str) and
-                 ("abs(" in history_clean and "> 5" in history_str or ">5" in history_clean))
-             else (False, "請計算 abs(num - center) > 5 並累加至 total_far！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 6-2-5 複合縮減指標：平均值（Average）與除零安全防護 (共 12 分)
-        # ----------------------------------------------------------------------
-        ("6-2-5", "填空題", "平均值雙指標維護與防除零 (item_count += 1, > 0, /)", 4, (),
-         lambda g: (
-             (True, "雙指標維護、除零防護與平均值計算填寫精確！")
-             if ("item_count += 1" in history_str or "+=1" in history_clean) and
-                ("> 0" in history_str or ">0" in history_clean) and
-                ("/" in history_str)
-             else (False, "請在 6-2-5 填空題填入計數遞增 1、防除零 > 以及除法 /！")
-         )),
-
-        ("6-2-5", "練習題", "倍數平均值計算器 (Count 與 Average)", 4, ("limit_val",),
-         lambda g: (
-             (True, "5 的倍數統計與平均值計算輸出正確！")
-             if (("limit_val" in g or "limit_val" in history_str) and
-                 ("Average" in history_str or "No multiples found" in history_str))
-             else (False, "請設定 limit_val，統計 5 的倍數之總和、個數與平均值！")
-         )),
-
-        ("6-2-5", "挑戰題", "奇數平均值與保留兩位小數格式化", 4, ("N",),
-         lambda g: (
-             (True, "奇數平均值計算與小數點後兩位格式化成功！")
-             if (("N" in g or "N" in history_str) and
-                 ("% 2 != 0" in history_str or "% 2 == 1" in history_str or "%2!=0" in history_clean) and
-                 (".2f" in history_str or "round(" in history_str))
-             else (False, "請計算 1 到 N 奇數平均值，並以保留兩位小數格式印出！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 6-2-6 擂台盟主法：極值維護（Max / Min Tracking） (共 12 分)
-        # ----------------------------------------------------------------------
-        ("6-2-6", "填空題", "最大值初始安全值與盟主退位更新 (float('-inf'), max_val = current)", 4, (),
-         lambda g: (
-             (True, "負無窮大安全初值與盟主挑戰更新填寫正確！")
-             if ("float('-inf')" in history_str or 'float("-inf")' in history_str or "-inf" in history_clean) and
-                ("max_val = current" in history_str or "max_val=current" in history_clean)
-             else (False, "請在 6-2-6 填空題填入 float('-inf') 與 max_val = current！")
-         )),
-
-        ("6-2-6", "練習題", "函數極值探測器 (Max value of y is: max_y)", 4, ("upper_n",),
-         lambda g: (
-             (True, "二次函數極值探測成功！")
-             if (("upper_n" in g or "upper_n" in history_str) and
-                 ("10 - num" in history_str or "10-num" in history_clean or "10 - x" in history_str or "10-x" in history_clean) and
-                 ("Max value of y is" in history_str or "max_y" in history_str))
-             else (False, "請走訪 num 計算 y = num * (10 - num)，以盟主法探測最大值！")
-         )),
-
-        ("6-2-6", "挑戰題", "餘數極值雙向探測 (max_r 與 min_r)", 4, ("base",),
-         lambda g: (
-             (True, "最大餘數與最小餘數雙向盟主維護成功！")
-             if (("base" in g or "base" in history_str) and
-                 ("% base" in history_str or "%base" in history_clean) and
-                 ("Max Remainder" in history_str or ("max_r" in history_str and "min_r" in history_str)))
-             else (False, "請走訪 k 計算 r = (k * 17) % base，同時維護 max_r 與 min_r！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 6-2-7 APCS 實戰典範：連續 N 筆測資流式讀取與即時縮減 (共 12 分)
-        # ----------------------------------------------------------------------
-        ("6-2-7", "填空題", "APCS 純淨讀入次數控制與數值轉換 (range(count), int(input()))", 4, (),
-         lambda g: (
-             (True, "APCS 純淨讀入迴圈次數與整數型態轉換填寫正確！")
-             if ("range(count)" in history_clean and ("int(input())" in history_clean or "int" in history_str))
-             else (False, "請在 6-2-7 填空題填入 range(count) 與 int(input())！")
-         )),
-
-        ("6-2-7", "練習題", "及格人數動態統計 (pass_count 統計 >= 60)", 4, ("pass_count",),
-         lambda g: (
-             (True, "流式讀取及格人數統計結構正確！")
-             if (("pass_count" in history_str or "pass_count" in g) and
-                 (">= 60" in history_str or ">=60" in history_clean) and
-                 ("input()" in history_clean))
-             else (False, "請讀入 n 與每筆成績，統計 >= 60 的及格人數！")
-         )),
-
-        ("6-2-7", "挑戰題", "動態最高分流式探測 (以擂台盟主法讀入 N 筆找最大值)", 4, (),
-         lambda g: (
-             (True, "N 筆流式輸入動態盟主最大值探測架構正確！")
-             if ("input()" in history_clean and
-                 ("max_val" in history_str or "max_score" in history_str or ">" in history_str))
-             else (False, "請第一行讀入 N，接下來 N 行邊讀邊更新最大值並輸出！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 6-2-8 綜合實戰：同步維護多重縮減指標與全距運算 (共 12 分)
-        # ----------------------------------------------------------------------
-        ("6-2-8", "填空題", "雙向極值與全距計算 (x < min_v, max_v - min_v)", 4, (),
-         lambda g: (
-             (True, "最小值維護條件與全距減法公式填寫精準！")
-             if ("< min_v" in history_str or "<min_v" in history_clean) and
-                ("- min_v" in history_str or "-min_v" in history_clean)
-             else (False, "請在 6-2-8 填空題填入 < 以及全距減號 -！")
-         )),
-
-        ("6-2-8", "練習題", "數列全距與極值報表 (Max, Min, Range)", 4, (),
-         lambda g: (
-             (True, "極值與全距流式統計報表輸出正確！")
-             if (("Range" in history_str or "max_val - min_val062" in history_str or "max_val-min_val062" in history_clean) and
-                 ("Max:" in history_str or "Min:" in history_str))
-             else (False, "請讀入 n 筆資料，輸出最大值、最小值與全距 (Range)！")
-         )),
-
-        ("6-2-8", "挑戰題", "評審去極值有效總分 (tot3 - max_val - min_val062)", 4, (),
-         lambda g: (
-             (True, "去頭去尾去極值裁判評分總和運算成功！")
-             if (("- max_val - min_val062" in history_str or "-max_val-min_val062" in history_clean or
-                  ("tot3" in history_str and "max_val" in history_str and "min_val062" in history_str)))
-             else (False, "請同時維護 tot3, max_val, min_val062，並輸出去除極值後的有效總分！")
-         )),
+        ("6-2-8", "範例題", "執行單趟多重統計指標範例", 3, ("demo_ttemp", "demo_max_t", "demo_min_t"), _chk_628_demo),
+        ("6-2-8", "填空題", "雙向極值與全距計算 (dff = 76)", 3, (), _chk_628_fill),
+        ("6-2-8", "練習題", "數列全距與極值報表 (Max, Min, Range)", 3, (), _chk_628_prac),
+        ("6-2-8", "挑戰題", "評審去極值有效總分 (final_score)", 3, (), _chk_628_chal),
     ]
 
     pass_count = 0

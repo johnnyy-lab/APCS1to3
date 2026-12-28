@@ -24,6 +24,7 @@
 
 import sys
 import os
+import ast
 import json
 import urllib.request
 import urllib.parse
@@ -38,10 +39,6 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
-# 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
-NOTEBOOK_FILE = "PythAPCS123_6-1_counting_loop_for_and_range.ipynb"
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,6 +72,14 @@ def _student_value(env, names):
             parts.append(f"{name}=缺")
     return ", ".join(parts)[:80]
 
+# ------------------------------------------------------------------------------
+# 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
+# ------------------------------------------------------------------------------
+LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
+# 版次 token。Apps Script 用它確認這次送出的是現行契約。
+GRADER_VERSION = "2026-12-28"
+NOTEBOOK_FILE = "PythAPCS123_6-1_counting_loop_for_and_range.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -99,7 +104,84 @@ def fetch_google_account_info(env=None):
     return google_email, google_name
 
 
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
+    raw = env.get("_ih") or env.get("In") or []
+    if not isinstance(raw, list):
+        return []
+
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
+
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
+
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
+        try:
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
+
+
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
+
+
 def auto_grade_unit_6_1(env=None):
+    import io
+    import re
+    import copy
+
     env = _student_env(env)
     total_score = 0
     max_score = 100
@@ -136,228 +218,487 @@ def auto_grade_unit_6_1(env=None):
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
 
-    input_history = env.get("_ih", env.get("In", []))
-    history_str = "\n".join(input_history) if isinstance(input_history, list) else ""
-    history_clean = history_str.replace(" ", "")
+    cells = _parsed_cells(env)
+
+    def _comment_lines(src):
+        return "\n".join(
+            ln.lstrip() for ln in src.splitlines() if ln.lstrip().startswith("#")
+        )
+
+    def _has_comment(cell, marker):
+        return marker in _comment_lines(cell["src"])
+
+    def _is_tagged_other(cell, own_tag):
+        cm = _comment_lines(cell["src"])
+        return any(t != own_tag and t in cm for t in ALL_TAGS)
+
+    def _find_by_tag_or_fallback(tag, fallback_pred):
+        c = _latest_cell(cells, lambda c: _has_comment(c, tag))
+        if c is not None:
+            return c
+        return _latest_cell(cells, lambda c: not _is_tagged_other(c, tag) and fallback_pred(c))
+
+    def _str_literals(tree):
+        return [
+            n.value for n in ast.walk(tree)
+            if isinstance(n, ast.Constant) and isinstance(n.value, str)
+        ]
+
+    def _has_str_lit(tree, token):
+        return any(token in s for s in _str_literals(tree))
+
+    def _has_node(tree, node_types):
+        return any(isinstance(n, node_types) for n in ast.walk(tree))
+
+    def _has_call_name(tree, name):
+        return any(
+            isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == name
+            for n in ast.walk(tree)
+        )
+
+    def _is_const_num(node, value=None):
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and isinstance(node.operand, ast.Constant):
+            if type(node.operand.value) in (int, float):
+                return True if value is None else -node.operand.value == value
+        if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+            return True if value is None else node.value == value
+        return False
+
+    def _const_num_val(node):
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and isinstance(node.operand, ast.Constant):
+            if type(node.operand.value) in (int, float):
+                return -node.operand.value
+        if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+            return node.value
+        return None
+
+    def _has_range_call(tree, arity=None, neg_step=False):
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "range":
+                if arity is not None and len(n.args) != arity:
+                    continue
+                if neg_step:
+                    if len(n.args) == 3:
+                        sv = _const_num_val(n.args[2])
+                        if sv is not None and sv < 0:
+                            return True
+                    continue
+                return True
+        return False
+
+    def _run_sandbox(tree, stdin_text="", step_limit=50000):
+        lines_iter = iter(stdin_text.splitlines())
+
+        def _fake_input(prompt=""):
+            try:
+                return next(lines_iter)
+            except StopIteration:
+                raise EOFError("EOF when reading a line")
+
+        steps = [0]
+        def _tracer(frame, event, arg):
+            if event == "line":
+                steps[0] += 1
+                if steps[0] > step_limit:
+                    raise RuntimeError("Loop limit exceeded")
+            return _tracer
+
+        buf = io.StringIO()
+        old_stdout = sys.stdout
+        old_stdin = sys.stdin
+        old_trace = sys.gettrace()
+        ns = {"__name__": "__main__", "input": _fake_input}
+        try:
+            sys.stdout = buf
+            sys.stdin = io.StringIO(stdin_text)
+            sys.settrace(_tracer)
+            exec(compile(tree, "<student>", "exec"), ns, ns)
+            return True, buf.getvalue(), ns
+        except Exception:
+            return False, buf.getvalue(), ns
+        finally:
+            sys.settrace(old_trace)
+            sys.stdout = old_stdout
+            sys.stdin = old_stdin
+
+    def _run_with_overrides(tree, overrides):
+        t = copy.deepcopy(tree)
+        replaced = set()
+        new_body = []
+        for stmt in t.body:
+            # 剝除頂層 assert，避免學生自寫測資 1 的 assert 擋住測資 2
+            if isinstance(stmt, ast.Assert):
+                continue
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                tgt = stmt.targets[0]
+                if isinstance(tgt, ast.Name) and tgt.id in overrides and tgt.id not in replaced:
+                    nm = tgt.id
+                    replaced.add(nm)
+                    val_node = ast.parse(repr(overrides[nm]), mode="eval").body
+                    new_stmt = ast.Assign(
+                        targets=[ast.Name(id=nm, ctx=ast.Store())],
+                        value=val_node,
+                    )
+                    ast.copy_location(new_stmt, stmt)
+                    ast.fix_missing_locations(new_stmt)
+                    new_body.append(new_stmt)
+                    continue
+                if isinstance(tgt, ast.Tuple) and isinstance(stmt.value, ast.Tuple) and len(tgt.elts) == len(stmt.value.elts):
+                    new_vals = []
+                    changed = False
+                    for elt, val_elt in zip(tgt.elts, stmt.value.elts):
+                        if isinstance(elt, ast.Name) and elt.id in overrides and elt.id not in replaced:
+                            replaced.add(elt.id)
+                            new_vals.append(ast.parse(repr(overrides[elt.id]), mode="eval").body)
+                            changed = True
+                        else:
+                            new_vals.append(val_elt)
+                    if changed:
+                        new_stmt = ast.Assign(targets=[tgt], value=ast.Tuple(elts=new_vals, ctx=ast.Load()))
+                        ast.copy_location(new_stmt, stmt)
+                        ast.fix_missing_locations(new_stmt)
+                        new_body.append(new_stmt)
+                        continue
+            new_body.append(stmt)
+        t.body = new_body
+        ast.fix_missing_locations(t)
+        return _run_sandbox(t)
+
+    def _demo_check(value_check, ok_msg, fail_msg):
+        if value_check(env):
+            return (True, ok_msg)
+        return (False, fail_msg)
+
+    ALL_TAGS = (
+        "校園廣播",
+        "星際",
+        "機器人巡邏站",
+        "太空發射塔檢測",
+        "數位排號機",
+        "自訂乘法倍數列表",
+        "頁碼範圍列印機",
+        "攝氏轉華氏溫度對照表",
+        "偶數巡航機",
+        "三位數跳步特訓",
+        "倒數計時器模擬",
+        "雙倍速倒數遞減",
+        "模擬等差跳步追蹤",
+        "觀念題實戰模擬",
+        "文字打卡機",
+        "數字符號分析挑戰",
+    )
+
+    # --- 範例題 (8 題：4 + 7*3 = 25) ---
+    def _chk_611_demo(g):
+        return _demo_check(
+            lambda e: _latest_cell(cells, lambda c: "demo_i" in c["top_names"] and _has_str_lit(c["tree"], "迴圈模式"), include_demo=True) is not None,
+            "範例 6-1-1 已執行！",
+            "請先執行 6-1-1 的範例儲存格（▶ 播放鍵）。",
+        )
+    def _chk_612_demo(g):
+        return _demo_check(lambda e: e.get("demo_round") == 2, "範例 6-1-2 已執行！", "請先執行 6-1-2 的範例儲存格。")
+    def _chk_613_demo(g):
+        return _demo_check(lambda e: e.get("demo_n061") == 5, "範例 6-1-3 已執行！", "請先執行 6-1-3 的範例儲存格。")
+    def _chk_614_demo(g):
+        return _demo_check(lambda e: e.get("demo_start") == 10 and e.get("demo_end") == 13 and e.get("demo_num") == 13, "範例 6-1-4 已執行！", "請先執行 6-1-4 的範例儲存格。")
+    def _chk_615_demo(g):
+        return _demo_check(lambda e: e.get("demo_odd") == 9 and e.get("demo_mul") == 30, "範例 6-1-5 已執行！", "請先執行 6-1-5 的範例儲存格。")
+    def _chk_616_demo(g):
+        return _demo_check(lambda e: e.get("demo_count") == 0, "範例 6-1-6 已執行！", "請先執行 6-1-6 的範例儲存格。")
+    def _chk_617_demo(g):
+        return _demo_check(lambda e: e.get("demo_rcnt") == 4 and e.get("demo_val") == 30, "範例 6-1-7 已執行！", "請先執行 6-1-7 的範例儲存格。")
+    def _chk_618_demo(g):
+        return _demo_check(lambda e: e.get("demo_word") == "APCS" and e.get("demo_ch") == "S" and e.get("demo_m061") == "CODE" and e.get("demo_char") == "E", "範例 6-1-8 已執行！", "請先執行 6-1-8 的範例儲存格。")
+
+    # --- 填空題 (8 題：4 + 7*3 = 25) ---
+    def _chk_611_fill(g):
+        c = _latest_cell(cells, lambda c: _has_node(c["tree"], ast.For) and _has_str_lit(c["tree"], "加油！堅持練習就能掌握 APCS！"))
+        if c is None:
+            return (False, "請在 6-1-1 填空題填入 for 與 3 並執行！")
+        ok, out, _ = _run_sandbox(c["tree"])
+        if ok and out.count("加油！堅持練習就能掌握 APCS！") == 3:
+            return (True, "迴圈結構與重複次數填寫正確！")
+        return (False, "請確認連續輸出 3 次勵志口號！")
+
+    def _chk_612_fill(g):
+        c = _latest_cell(cells, lambda c: _has_node(c["tree"], ast.For) and _has_str_lit(c["tree"], "檢查點") and _has_str_lit(c["tree"], "通關成功"))
+        if c is None:
+            return (False, "請在 6-1-2 填空題補全 for i in range(4): 並執行！")
+        ok, out, _ = _run_sandbox(c["tree"])
+        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+        if ok and len(lines) == 4 and all(f"{i}" in lines[i] for i in range(4)):
+            return (True, "for 迴圈標頭宣告填寫正確！")
+        return (False, "請確認使用變數 i 走訪 range(4) 並印出 0～3 號檢查點！")
+
+    def _chk_613_fill(g):
+        c = _latest_cell(cells, lambda c: _has_node(c["tree"], ast.For) and _has_str_lit(c["tree"], "Loading Stage"))
+        if c is None:
+            return (False, "請在 6-1-3 填空題填入 4 並執行！")
+        ok, out, _ = _run_sandbox(c["tree"])
+        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+        if ok and lines == [f"Loading Stage {i}" for i in range(4)]:
+            return (True, "單參數 range(4) 終止值設定正確！")
+        return (False, "請確認輸出 Loading Stage 0～3 共 4 行！")
+
+    def _chk_614_fill(g):
+        c = _latest_cell(cells, lambda c: _has_node(c["tree"], ast.For) and _has_str_lit(c["tree"], "的平方是"))
+        if c is None:
+            return (False, "請在 6-1-4 填空題填入起點 1 與終點 6！")
+        ok, out, _ = _run_sandbox(c["tree"])
+        if ok and all(str(i * i) in out for i in range(1, 6)) and len([ln for ln in out.splitlines() if ln.strip()]) == 5:
+            return (True, "雙參數 range(1, 6) 平方計算正確！")
+        return (False, "請確認印出 1～5 的平方值（1, 4, 9, 16, 25）！")
+
+    def _chk_615_fill(g):
+        c = _latest_cell(cells, lambda c: _has_node(c["tree"], ast.For) and _has_range_call(c["tree"], arity=3) and "step_val" in c["top_names"])
+        if c is None:
+            c = _latest_cell(cells, lambda c: _has_node(c["tree"], ast.For) and _has_range_call(c["tree"], arity=3) and "10" in c["clean"] and "51" in c["clean"])
+        if c is None:
+            return (False, "請在 6-1-5 填空題填入起點 10 與步進值 10！")
+        ok, out, _ = _run_sandbox(c["tree"])
+        if ok and out.strip().split() == ["10", "20", "30", "40", "50"]:
+            return (True, "三參數正步進 range(10, 51, 10) 填寫正確！")
+        return (False, "請確認輸出 10 20 30 40 50！")
+
+    def _chk_616_fill(g):
+        c = _latest_cell(cells, lambda c: _has_node(c["tree"], ast.For) and _has_range_call(c["tree"], arity=3, neg_step=True) and "num" in c["top_names"])
+        if c is None:
+            c = _latest_cell(cells, lambda c: _has_node(c["tree"], ast.For) and _has_range_call(c["tree"], arity=3, neg_step=True) and not _has_str_lit(c["tree"], "Countdown"))
+        if c is None:
+            return (False, "請在 6-1-6 填空題填入終止值 5 與負步進 -1！")
+        ok, out, _ = _run_sandbox(c["tree"])
+        if ok and out.strip().split() == ["10", "9", "8", "7", "6"]:
+            return (True, "負步進倒數 range(10, 5, -1) 填寫正確！")
+        return (False, "請確認輸出 10 9 8 7 6！")
+
+    def _chk_617_fill(g):
+        c = _latest_cell(cells, lambda c: {"expc_out", "actl_out"} <= c["top_names"])
+        if c is None:
+            return (False, "請在 6-1-7 填空題填入 i = 2 時的計算結果 5！")
+        ok, _, ns = _run_sandbox(c["tree"])
+        if ok and ns.get("expc_out") == 5:
+            return (True, "手繪追蹤結果 expc_out = 5 正確！")
+        return (False, "請確認 expc_out = 5！")
+
+    def _chk_618_fill(g):
+        c = _latest_cell(cells, lambda c: _has_node(c["tree"], ast.For) and "greeting" in c["top_names"])
+        if c is None:
+            return (False, "請在 6-1-8 填空題填入 for 與 greeting！")
+        ok, out, _ = _run_sandbox(c["tree"])
+        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+        if ok and len(lines) == 5 and all(ch in lines[idx] for idx, ch in enumerate("HELLO")):
+            return (True, "字串逐字走訪 for c in greeting 正確！")
+        return (False, "請確認依序印出 H, E, L, L, O 五個字元！")
+
+    # --- 練習題 (8 題：4 + 7*3 = 25) ---
+    def _chk_611_prac(g):
+        c = _find_by_tag_or_fallback("校園廣播", lambda c: _has_node(c["tree"], ast.For) and _has_str_lit(c["tree"], "[校園廣播]"))
+        if c is None or not _has_node(c["tree"], ast.For):
+            return (False, "請使用 for 迴圈輸出 times 次校園廣播！")
+        for val in (2, 4):
+            ok, out, _ = _run_with_overrides(c["tree"], {"times": val})
+            if not ok or out.count("[校園廣播] 請全體同學依序回到教室！") != val:
+                return (False, f"當 times={val} 時應輸出 {val} 次校園廣播！")
+        return (True, "校園廣播連續播報雙測資通過！")
+
+    def _chk_612_prac(g):
+        c = _find_by_tag_or_fallback("機器人巡邏站", lambda c: _has_node(c["tree"], ast.For) and _has_str_lit(c["tree"], "巡邏進度"))
+        if c is None or not _has_node(c["tree"], ast.For):
+            return (False, "請使用 for 迴圈走訪 range(ptrl_trns) 並輸出完成宣告！")
+        for val in (2, 3):
+            ok, out, _ = _run_with_overrides(c["tree"], {"ptrl_trns": val})
+            lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+            exp = [f"巡邏進度：步數 {i}" for i in range(val)] + ["巡邏任務完成！"]
+            if not ok or lines != exp:
+                return (False, f"當 ptrl_trns={val} 時輸出格式或輪數不符！")
+        return (True, "機器人巡邏站雙測資通過！")
+
+    def _chk_613_prac(g):
+        c = _find_by_tag_or_fallback("數位排號機", lambda c: _has_node(c["tree"], ast.For) and _has_str_lit(c["tree"], "櫃檯辦理"))
+        if c is None or not _has_node(c["tree"], ast.For):
+            return (False, "請使用 for 迴圈搭配 i + 1 印出號碼牌！")
+        for val in (3, 2):
+            ok, out, _ = _run_with_overrides(c["tree"], {"wait_count": val})
+            lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+            exp = [f"請 {i} 號至 1 號櫃檯辦理" for i in range(1, val + 1)]
+            if not ok or lines != exp:
+                return (False, f"當 wait_count={val} 時輸出不符！")
+        return (True, "門診排號機雙測資通過！")
+
+    def _chk_614_prac(g):
+        c = _find_by_tag_or_fallback("頁碼範圍列印機", lambda c: _has_node(c["tree"], ast.For) and _has_str_lit(c["tree"], "Printing page"))
+        if c is None or not _has_node(c["tree"], ast.For):
+            return (False, "請使用雙參數 range(start_page, end_page + 1) 列印頁碼！")
+        for sp, ep in ((7, 9), (14, 15)):
+            ok, out, _ = _run_with_overrides(c["tree"], {"start_page": sp, "end_page": ep})
+            lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+            exp = [f"Printing page {p}..." for p in range(sp, ep + 1)]
+            if not ok or lines != exp:
+                return (False, f"當區間 [{sp}, {ep}] 時頁碼輸出不符！")
+        return (True, "頁碼範圍列印機雙測資通過！")
+
+    def _chk_615_prac(g):
+        c = _find_by_tag_or_fallback("偶數巡航機", lambda c: _has_node(c["tree"], ast.For) and "limit" in c["top_names"] and _has_range_call(c["tree"], arity=3))
+        if c is None or not _has_range_call(c["tree"], arity=3):
+            return (False, "請使用三參數 range(2, limit + 1, 2) 印出所有正偶數！")
+        for val, exp in ((8, ["2", "4", "6", "8"]), (10, ["2", "4", "6", "8", "10"])):
+            ok, out, _ = _run_with_overrides(c["tree"], {"limit": val})
+            if not ok or out.strip().split() != exp:
+                return (False, f"當 limit={val} 時正偶數輸出不符！")
+        return (True, "偶數巡航機雙測資通過！")
+
+    def _chk_616_prac(g):
+        c = _find_by_tag_or_fallback("倒數計時器模擬", lambda c: _has_node(c["tree"], ast.For) and _has_str_lit(c["tree"], "Countdown:"))
+        if c is None or not _has_range_call(c["tree"], arity=3, neg_step=True):
+            return (False, "請使用負步進 range(strt_cntd, 0, -1) 倒數並印出 Time is up!！")
+        for val in (3, 2):
+            ok, out, _ = _run_with_overrides(c["tree"], {"strt_cntd": val})
+            lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+            exp = [f"Countdown: {i}!" for i in range(val, 0, -1)] + ["Time is up!"]
+            if not ok or lines != exp:
+                return (False, f"當 strt_cntd={val} 時倒數輸出不符！")
+        return (True, "倒數計時器雙測資通過！")
+
+    def _chk_617_prac(g):
+        c = _find_by_tag_or_fallback("模擬等差跳步追蹤", lambda c: _has_node(c["tree"], ast.For) and _has_str_lit(c["tree"], "Step"))
+        if c is None or not _has_node(c["tree"], ast.For):
+            return (False, "請依 steps 走訪計算 status = i * 3 + 2 並輸出 Step i: status！")
+        for val in (3, 2):
+            ok, out, _ = _run_with_overrides(c["tree"], {"steps": val})
+            lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+            exp = [f"Step {i}: {i * 3 + 2}" for i in range(val)]
+            if not ok or lines != exp:
+                return (False, f"當 steps={val} 時追蹤輸出不符！")
+        return (True, "等差跳步追蹤雙測資通過！")
+
+    def _chk_618_prac(g):
+        c = _find_by_tag_or_fallback("文字打卡機", lambda c: _has_node(c["tree"], ast.For) and _has_str_lit(c["tree"], "[CHAR]"))
+        if c is None or not _has_node(c["tree"], ast.For):
+            return (False, "請使用 for ch in text 逐字輸出 [CHAR] ch！")
+        for s in ("GO", "CAT"):
+            ok, out, _ = _run_with_overrides(c["tree"], {"text": s})
+            lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+            exp = [f"[CHAR] {ch}" for ch in s]
+            if not ok or lines != exp:
+                return (False, f"當 text={s!r} 時逐字輸出不符！")
+        return (True, "文字打卡機雙測資通過！")
+
+    # --- 挑戰題 (8 題：4 + 7*3 = 25) ---
+    def _chk_611_chal(g):
+        c = _find_by_tag_or_fallback("星際", lambda c: _has_node(c["tree"], ast.For) and "repeat_count" in c["top_names"])
+        if c is None or not _has_node(c["tree"], ast.For):
+            return (False, "請設定 repeat_count = 6 並以 for 迴圈印出 6 次星際探測訊號！")
+        ok, out, ns = _run_sandbox(c["tree"])
+        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+        if ok and ns.get("repeat_count") == 6 and len(lines) == 6 and all("星際" in ln for ln in lines):
+            return (True, "星際探測訊號 6 次重複輸出正確！")
+        return (False, "請確認 repeat_count = 6 且輸出 6 行含「星際」之訊號！")
+
+    def _chk_612_chal(g):
+        c = _find_by_tag_or_fallback("太空發射塔檢測", lambda c: _has_node(c["tree"], ast.For) and _has_str_lit(c["tree"], "System Check Stage"))
+        if c is None or not _has_node(c["tree"], ast.For):
+            return (False, "請設定 check_count = 5 並走訪印出 0～4 階段與 Ready to Launch！")
+        ok, out, ns = _run_sandbox(c["tree"])
+        if ok and ns.get("check_count") == 5 and all(f"{i}" in out for i in range(5)) and "Ready to Launch" in out:
+            return (True, "太空發射塔檢測輸出正確！")
+        return (False, "請確認 check_count = 5 且包含 0～4 階段與 Ready to Launch！")
+
+    def _chk_613_chal(g):
+        c = _find_by_tag_or_fallback("自訂乘法倍數列表", lambda c: _has_node(c["tree"], ast.For) and {"base", "count"} <= c["top_names"])
+        if c is None or not _has_node(c["tree"], ast.For):
+            return (False, "請設定 base = 7, count = 5 並使用 range(count) 印出 7 的前 5 個倍數！")
+        ok, out, ns = _run_sandbox(c["tree"])
+        if ok and ns.get("base") == 7 and ns.get("count") == 5 and all(str(7 * k) in out for k in range(1, 6)):
+            return (True, "7 的前 5 個倍數輸出正確！")
+        return (False, "請確認包含 7, 14, 21, 28, 35！")
+
+    def _chk_614_chal(g):
+        c = _find_by_tag_or_fallback("攝氏轉華氏溫度對照表", lambda c: _has_node(c["tree"], ast.For) and {"c_start", "c_end"} <= c["top_names"])
+        if c is None or not _has_node(c["tree"], ast.For):
+            return (False, "請設定 c_start = 20, c_end = 25 並輸出攝氏轉華氏對照表！")
+        ok, out, _ = _run_sandbox(c["tree"])
+        if ok and all(str(int(c_v * 9 / 5 + 32)) in out for c_v in range(20, 26)):
+            return (True, "攝氏轉華氏溫度對照表計算正確！")
+        return (False, "請確認輸出 20～25°C 對應的 68～77°F！")
+
+    def _chk_615_chal(g):
+        c = _find_by_tag_or_fallback("三位數跳步特訓", lambda c: _has_node(c["tree"], ast.For) and _has_range_call(c["tree"], arity=3) and "100" in c["clean"] and "180" in c["clean"])
+        if c is None or not _has_range_call(c["tree"], arity=3):
+            return (False, "請使用三參數 range(100, 180, 15) 印出數值及除以 10 的餘數！")
+        ok, out, _ = _run_sandbox(c["tree"])
+        if ok and all(str(v) in out for v in range(100, 180, 15)):
+            return (True, "三位數跳步與餘數輸出正確！")
+        return (False, "請確認印出 100, 115, 130, 145, 160, 175 及其餘數！")
+
+    def _chk_616_chal(g):
+        c = _find_by_tag_or_fallback("雙倍速倒數遞減", lambda c: _has_node(c["tree"], ast.For) and _has_range_call(c["tree"], arity=3, neg_step=True) and _has_str_lit(c["tree"], "Complete"))
+        if c is None or not _has_range_call(c["tree"], arity=3, neg_step=True):
+            return (False, "請使用負步進 -4 由 20 倒數遞減至正整數並輸出 Complete!！")
+        ok, out, _ = _run_sandbox(c["tree"])
+        if ok and all(str(v) in out for v in (20, 16, 12, 8, 4)) and "Complete" in out:
+            return (True, "雙倍速倒數遞減輸出正確！")
+        return (False, "請確認輸出 20 16 12 8 4 與 Complete!！")
+
+    def _chk_617_chal(g):
+        c = _find_by_tag_or_fallback("觀念題實戰模擬", lambda c: _has_node(c["tree"], ast.For) and _has_str_lit(c["tree"], "poly_num"))
+        if c is None or not _has_node(c["tree"], ast.For):
+            return (False, "請走訪 range(1, 5) 計算 poly_num = k * k - k 並輸出每一步結果！")
+        ok, out, _ = _run_sandbox(c["tree"])
+        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+        if ok and len(lines) == 4 and all(f"={k * k - k}" in lines[k - 1].replace(" ", "") for k in range(1, 5)):
+            return (True, "二次多項式追蹤輸出正確！")
+        return (False, "請確認輸出 k=1..4 對應 poly_num=0, 2, 6, 12！")
+
+    def _chk_618_chal(g):
+        c = _find_by_tag_or_fallback("數字符號分析挑戰", lambda c: _has_node(c["tree"], ast.For) and "digits" in c["top_names"])
+        if c is None or not (_has_node(c["tree"], ast.For) and _has_call_name(c["tree"], "int")):
+            return (False, "請走訪 digits = '2026'，以 int(ch) 轉整數並印出兩倍數值！")
+        ok, out, _ = _run_sandbox(c["tree"])
+        lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+        if ok and len(lines) == 4 and all(str(int(ch) * 2) in lines[idx] for idx, ch in enumerate("2026")):
+            return (True, "數字字串分析兩倍輸出正確！")
+        return (False, "請確認印出 2→4, 0→0, 2→4, 6→12！")
 
     test_cases = [
-        # ----------------------------------------------------------------------
-        # 6-1-1 為什麼需要迴圈：終結重複複製貼上的自動化引擎 (共 13 分)
-        # ----------------------------------------------------------------------
-        ("6-1-1", "填空題", "重複輸出勵志口號 (for _ in range(3))", 4, (),
-         lambda g: (
-             (True, "迴圈結構與重複次數填寫正確：for _ in range(3)！")
-             if ("for" in history_str and "range(3)" in history_clean and
-                 ("加油！堅持練習就能掌握 APCS！" in history_str or "加油" in history_str))
-             else (False, "請在 6-1-1 填空題空格填入 for 與 3！")
-         )),
+        ("6-1-1", "範例題", "執行迴圈自動化範例", 4, ("demo_i",), _chk_611_demo),
+        ("6-1-1", "填空題", "重複輸出勵志口號 (for _ in range(3))", 4, (), _chk_611_fill),
+        ("6-1-1", "練習題", "校園廣播連續播報 (times 次廣播)", 4, ("times",), _chk_611_prac),
+        ("6-1-1", "挑戰題", "星際探測訊號 (repeat_count = 6)", 4, ("repeat_count",), _chk_611_chal),
 
-        ("6-1-1", "練習題", "校園廣播連續播報 (times 次廣播)", 4, ("times",),
-         lambda g: (
-             (True, "校園廣播連續播報迴圈輸出正確！")
-             if (("times" in g or "times" in history_str) and
-                 ("[校園廣播]" in history_str or "回到教室" in history_str or "range(times)" in history_clean))
-             else (False, "請設定 times 並使用 for 迴圈印出 times 次校園廣播！")
-         )),
+        ("6-1-2", "範例題", "執行迴圈變數逐輪變化範例", 3, ("demo_round",), _chk_612_demo),
+        ("6-1-2", "填空題", "for 迴圈解剖宣告 (for i in range(4):)", 3, (), _chk_612_fill),
+        ("6-1-2", "練習題", "機器人巡邏站 (ptrl_trns 與完成宣告)", 3, ("ptrl_trns",), _chk_612_prac),
+        ("6-1-2", "挑戰題", "太空發射塔檢測 (check_count = 5)", 3, ("check_count",), _chk_612_chal),
 
-        ("6-1-1", "挑戰題", "星際探測訊號 (repeat_count = 6)", 5, ("repeat_count",),
-         lambda g: (
-             (True, "星際探測訊號 6 次重複輸出成功！")
-             if (("repeat_count" in g or "repeat_count" in history_str) and
-                 ("星際" in history_str or "探測訊號" in history_str or "range(6)" in history_clean or "range(repeat_count)" in history_clean))
-             else (False, "請宣告 repeat_count = 6 並利用 for 迴圈印出 6 次星際探測訊號！")
-         )),
+        ("6-1-3", "範例題", "執行單參數 range(n) 範例", 3, ("demo_n061",), _chk_613_demo),
+        ("6-1-3", "填空題", "單參數 range 載入關卡 (range(4))", 3, (), _chk_613_fill),
+        ("6-1-3", "練習題", "門診排號機 (wait_count 號碼牌計算)", 3, ("wait_count",), _chk_613_prac),
+        ("6-1-3", "挑戰題", "自訂乘法倍數列表 (base = 7, count = 5)", 3, ("base", "count"), _chk_613_chal),
 
-        # ----------------------------------------------------------------------
-        # 6-1-2 for 迴圈解剖學：標頭行、迴圈變數與縮排本體 (共 13 分)
-        # ----------------------------------------------------------------------
-        ("6-1-2", "填空題", "for 迴圈解剖宣告 (for i in range(4):)", 4, (),
-         lambda g: (
-             (True, "for 迴圈變數、關鍵字與冒號宣告填寫正確：for i in range(4):！")
-             if ("foriinrange(4):" in history_clean or
-                 ("range(4)" in history_clean and "檢查點" in history_str and "通關成功" in history_str))
-             else (False, "請在 6-1-2 填空題空格填入變數 i、關鍵字 in 與冒號 :！")
-         )),
+        ("6-1-4", "範例題", "執行雙參數 range(start, stop) 範例", 3, ("demo_start", "demo_end", "demo_num"), _chk_614_demo),
+        ("6-1-4", "填空題", "雙參數 range 起訖平方計算 (range(1, 6))", 3, (), _chk_614_fill),
+        ("6-1-4", "練習題", "頁碼範圍列印機 (start_page, end_page)", 3, ("start_page", "end_page"), _chk_614_prac),
+        ("6-1-4", "挑戰題", "攝氏轉華氏溫度對照表 (20~25)", 3, ("c_start", "c_end"), _chk_614_chal),
 
-        ("6-1-2", "練習題", "機器人巡邏站 (ptrl_trns 與完成宣告)", 4, ("ptrl_trns",),
-         lambda g: (
-             (True, "巡邏輪數走訪與結束輸出完全吻合！")
-             if (("ptrl_trns" in g or "ptrl_trns" in history_str) and
-                 ("巡邏進度" in history_str or "巡邏任務完成" in history_str or "range(ptrl_trns)" in history_clean))
-             else (False, "請走訪 range(ptrl_trns) 印出巡邏步數，結束後印出『巡邏任務完成！』！")
-         )),
+        ("6-1-5", "範例題", "執行三參數正步進範例", 3, ("demo_odd", "demo_mul"), _chk_615_demo),
+        ("6-1-5", "填空題", "三參數正步進 (range(10, 51, 10))", 3, (), _chk_615_fill),
+        ("6-1-5", "練習題", "偶數巡航機 (limit 正偶數走訪)", 3, ("limit",), _chk_615_prac),
+        ("6-1-5", "挑戰題", "跳步餘數特訓 (100 起跨步 15 至 < 180)", 3, (), _chk_615_chal),
 
-        ("6-1-2", "挑戰題", "太空發射塔檢測 (check_count = 5 與發射準備完成)", 5, ("check_count",),
-         lambda g: (
-             (True, "太空發射塔各階段檢測走訪與就緒輸出成功！")
-             if (("check_count" in g or "check_count" in history_str) and
-                 ("System Check Stage" in history_str or "Ready to Launch" in history_str or "range(check_count)" in history_clean))
-             else (False, "請走訪 range(check_count) 印出各階段檢測狀態，並輸出準備就緒！")
-         )),
+        ("6-1-6", "範例題", "執行負步進倒數計時範例", 3, ("demo_count",), _chk_616_demo),
+        ("6-1-6", "填空題", "負步進倒數邊界 (range(10, 5, -1))", 3, (), _chk_616_fill),
+        ("6-1-6", "練習題", "倒數計時器 (strt_cntd 倒數至 1)", 3, ("strt_cntd",), _chk_616_prac),
+        ("6-1-6", "挑戰題", "雙倍速倒數遞減 (20 步進 -4)", 3, ("start_val",), _chk_616_chal),
 
-        # ----------------------------------------------------------------------
-        # 6-1-3 單參數 range(n)：由 0 開始走訪前閉後開的次數控制器 (共 13 分)
-        # ----------------------------------------------------------------------
-        ("6-1-3", "填空題", "單參數 range 載入關卡 (range(4))", 4, (),
-         lambda g: (
-             (True, "單參數 range(4) 終止值設定正確！")
-             if ("range(4)" in history_clean and
-                 ("Loading Stage" in history_str or "Loading" in history_str))
-             else (False, "請在 6-1-3 填空題填入 4，讓迴圈走訪 0 到 3 關卡！")
-         )),
+        ("6-1-7", "範例題", "執行迴圈追蹤表範例", 3, ("demo_rcnt", "demo_val"), _chk_617_demo),
+        ("6-1-7", "填空題", "迴圈追蹤手算結果 (expc_out = 5)", 3, ("expc_out",), _chk_617_fill),
+        ("6-1-7", "練習題", "等差跳步追蹤演算法 (steps)", 3, ("steps",), _chk_617_prac),
+        ("6-1-7", "挑戰題", "二元二次運算追蹤模擬 (poly_num)", 3, (), _chk_617_chal),
 
-        ("6-1-3", "練習題", "門診排號機 (wait_count 號碼牌計算)", 4, ("wait_count",),
-         lambda g: (
-             (True, "門診叫號號碼牌 (i + 1) 計算與輸出正確！")
-             if (("wait_count" in g or "wait_count" in history_str) and
-                 ("號至 1 號櫃檯辦理" in history_str or "櫃檯" in history_str or "+ 1" in history_str or "+1" in history_str))
-             else (False, "請利用 wait_count 與 i + 1 印出各號碼牌至 1 號櫃檯辦理！")
-         )),
-
-        ("6-1-3", "挑戰題", "自訂乘法倍數列表 (base = 7, count = 5)", 5, ("base", "count"),
-         lambda g: (
-             (True, "7 的前 5 個倍數列表生成與輸出成功！")
-             if ((("base" in g and "count" in g) or ("base" in history_str and "count" in history_str)) and
-                 ("7" in history_str and ("x" in history_str or "*" in history_str))) or
-                ("7 x 5 = 35" in history_str or "7 * 5 = 35" in history_str)
-             else (False, "請設定 base = 7, count = 5，利用 range(count) 印出 7 的前 5 個正整數倍數！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 6-1-4 雙參數 range(start, stop)：指定起點的前閉後開區間精算 (共 13 分)
-        # ----------------------------------------------------------------------
-        ("6-1-4", "填空題", "雙參數 range 起訖平方計算 (range(1, 6))", 4, (),
-         lambda g: (
-             (True, "雙參數起點 1 與終點 6 填寫精確無誤！")
-             if ("range(1,6)" in history_clean and
-                 ("平方是" in history_str or "**2" in history_clean or "** 2" in history_str))
-             else (False, "請在 6-1-4 填空題空格填入起點 1 與終點 6！")
-         )),
-
-        ("6-1-4", "練習題", "頁碼範圍列印機 (start_page, end_page)", 4, ("start_page", "end_page"),
-         lambda g: (
-             (True, "頁碼範圍雙參數 range 走訪列印正確！")
-             if ((("start_page" in g and "end_page" in g) or ("start_page" in history_str and "end_page" in history_str)) and
-                 ("Printing page" in history_str or "end_page + 1" in history_str or "end_page+1" in history_clean))
-             else (False, "請設定 start_page 與 end_page，並走訪 range(start_page, end_page + 1) 列印頁碼！")
-         )),
-
-        ("6-1-4", "挑戰題", "攝氏轉華氏溫度對照表 (c_start = 20, c_end = 25)", 5, ("c_start", "c_end"),
-         lambda g: (
-             (True, "攝氏區間溫度轉換華氏對照表計算無誤！")
-             if ((("c_start" in g and "c_end" in g) or ("c_start" in history_str and "c_end" in history_str)) and
-                 ("9 / 5" in history_str or "9/5" in history_clean or "32" in history_str)) or
-                ("68.0" in history_str or "77.0" in history_str)
-             else (False, "請設定 c_start = 20, c_end = 25，利用雙參數 range 計算並輸出對應華氏溫度！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 6-1-5 三參數正步進 range(start, stop, step)：等差跳步巡航 (共 12 分)
-        # ----------------------------------------------------------------------
-        ("6-1-5", "填空題", "三參數正步進 (range(10, 51, 10))", 4, (),
-         lambda g: (
-             (True, "三參數起點 10 與步進 10 填寫正確！")
-             if ("range(10,51,10)" in history_clean or
-                 ("range(10," in history_clean and ",10)" in history_clean))
-             else (False, "請在 6-1-5 填空題填入起點 10 與步進值 10！")
-         )),
-
-        ("6-1-5", "練習題", "偶數巡航機 (limit 正偶數走訪)", 4, ("limit",),
-         lambda g: (
-             (True, "偶數巡航步進為 2 之走訪輸出正確！")
-             if (("limit" in g or "limit" in history_str) and
-                 (",2)" in history_clean or ", 2)" in history_str or "range(2," in history_clean))
-             else (False, "請設定 limit，並使用 range(2, limit + 1, 2) 依序印出所有正偶數！")
-         )),
-
-        ("6-1-5", "挑戰題", "跳步餘數特訓 (100 起跨步 15 至 < 180)", 4, (),
-         lambda g: (
-             (True, "三位數跨步 15 走訪與除以 10 之餘數運算成功！")
-             if ("range(100,180,15)" in history_clean or
-                 ("100" in history_str and "15" in history_str and "180" in history_str and ("%" in history_str or "餘數" in history_str)))
-             else (False, "請使用 range(100, 180, 15) 走訪並印出各數值及其除以 10 的餘數！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 6-1-6 負步進倒數計時 range(start, stop, -step)：倒著數的邊界與防空轉陷阱 (共 12 分)
-        # ----------------------------------------------------------------------
-        ("6-1-6", "填空題", "負步進倒數邊界 (range(10, 5, -1))", 4, (),
-         lambda g: (
-             (True, "負步進終止界限 5 與 -1 填寫正確：range(10, 5, -1)！")
-             if ("range(10,5,-1)" in history_clean or "range(10, 5, -1)" in history_str)
-             else (False, "請在 6-1-6 填空題填入終止邊界 5 與負步進值 -1！")
-         )),
-
-        ("6-1-6", "練習題", "倒數計時器 (strt_cntd 倒數至 1 加 Time is up!)", 4, ("strt_cntd",),
-         lambda g: (
-             (True, "倒數計時器與結束廣播輸出正確！")
-             if (("strt_cntd" in g or "strt_cntd" in history_str) and
-                 ("Countdown" in history_str or "Time is up" in history_str) and
-                 ("-1" in history_str))
-             else (False, "請由 strt_cntd 倒數至 1（步進 -1）印出 Countdown，結束印出 Time is up!！")
-         )),
-
-        ("6-1-6", "挑戰題", "雙倍速倒數遞減 (start_val = 20, 步進 -4 加 Complete!)", 4, ("start_val",),
-         lambda g: (
-             (True, "步進值 -4 倒數遞減至正整數與 Complete 輸出成功！")
-             if (("start_val" in g or "start_val" in history_str or "-4" in history_str) and
-                 ("Complete" in history_str or "20 16 12 8 4" in history_str or "range(20,0,-4)" in history_clean))
-             else (False, "請設定 start_val = 20，以步進 -4 遞減至正整數並輸出 Complete!！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 6-1-7 迴圈追蹤表（Trace Table）：手繪變數逐輪演變的視覺化除錯法 (共 12 分)
-        # ----------------------------------------------------------------------
-        ("6-1-7", "填空題", "迴圈追蹤手算結果 (expc_out = 5)", 4, ("expc_out",),
-         lambda g: (
-             (True, "手繪追蹤值填寫精準無誤：expc_out = 5！")
-             if (g.get("expc_out") == 5 or "expc_out=5" in history_clean)
-             else (False, "請在 6-1-7 填空題空格填入 i = 2 時 expc_out 的計算結果 5！")
-         )),
-
-        ("6-1-7", "練習題", "等差跳步追蹤演算法 (steps = 3, status = i * 3 + 2)", 4, ("steps",),
-         lambda g: (
-             (True, "等差跳步計算追蹤 (status = i * 3 + 2) 輸出正確！")
-             if (("steps" in g or "steps" in history_str) and
-                 ("* 3 + 2" in history_str or "*3+2" in history_clean or "Step" in history_str))
-             else (False, "請依 steps 走訪並印出每一輪 Step i: status (status = i * 3 + 2)！")
-         )),
-
-        ("6-1-7", "挑戰題", "二元二次運算追蹤模擬 (poly_num = k * k - k)", 4, (),
-         lambda g: (
-             (True, "二次多項式運算追蹤 (poly_num = k * k - k) 走訪成功！")
-             if (("k*k-k" in history_clean or "k**2-k" in history_clean or "k * k - k" in history_str) and
-                 ("range(1,5)" in history_clean or "range(1, 5)" in history_str)) or
-                ("k=4, poly_num=12" in history_str or "k=1, poly_num=0" in history_str)
-             else (False, "請走訪 range(1, 5) 計算 poly_num = k * k - k 並輸出每一步結果！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 6-1-8 字串字元逐一走訪：for ch in text 的自然序列走訪初體驗 (共 12 分)
-        # ----------------------------------------------------------------------
-        ("6-1-8", "填空題", "字串走訪關鍵字與變數 (for c in greeting:)", 4, (),
-         lambda g: (
-             (True, "字串走訪關鍵字 for 與變數 greeting 填寫正確！")
-             if ("forcingreeting:" in history_clean or
-                 ("greeting" in history_str and "for" in history_str and "字元：" in history_str))
-             else (False, "請在 6-1-8 填空題填入關鍵字 for 與字串變數名稱 greeting！")
-         )),
-
-        ("6-1-8", "練習題", "文字打卡機逐字走訪 (for ch in text 印 [CHAR] ch)", 4, ("text",),
-         lambda g: (
-             (True, "文字打卡機字元走訪輸出正確！")
-             if (("text" in g or "text" in history_str) and
-                 ("[CHAR]" in history_str or "forchintext" in history_clean))
-             else (False, "請使用 for ch in text 走訪字串，每一輪輸出 [CHAR] ch！")
-         )),
-
-        ("6-1-8", "挑戰題", "數字字串分析兩倍數值 (digits = '2026', int(ch) * 2)", 4, ("digits",),
-         lambda g: (
-             (True, "數字字串型態轉換為 int 並印出兩倍數值成功！")
-             if (("digits" in g or "digits" in history_str or "2026" in history_str) and
-                 ("int(" in history_clean and ("*2" in history_clean or "* 2" in history_str)))
-             else (False, "請走訪 digits = '2026'，使用 int(ch) 轉整數並輸出其兩倍數值！")
-         )),
+        ("6-1-8", "範例題", "執行字串逐一走訪範例", 3, ("demo_word", "demo_ch", "demo_m061", "demo_char"), _chk_618_demo),
+        ("6-1-8", "填空題", "字串走訪關鍵字與變數 (for c in greeting:)", 3, (), _chk_618_fill),
+        ("6-1-8", "練習題", "文字打卡機逐字走訪 (for ch in text)", 3, ("text",), _chk_618_prac),
+        ("6-1-8", "挑戰題", "數字字串分析兩倍數值 (digits = '2026')", 3, ("digits",), _chk_618_chal),
     ]
 
     pass_count = 0

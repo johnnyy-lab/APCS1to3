@@ -24,6 +24,7 @@
 
 import sys
 import os
+import ast
 import json
 import urllib.request
 import urllib.parse
@@ -38,10 +39,6 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
-# 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
-NOTEBOOK_FILE = "PythAPCS123_8-2_list_slicing_and_slice_assignment.ipynb"
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,6 +72,14 @@ def _student_value(env, names):
             parts.append(f"{name}=缺")
     return ", ".join(parts)[:80]
 
+# ------------------------------------------------------------------------------
+# 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
+# ------------------------------------------------------------------------------
+LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
+# 版次 token。Apps Script 用它確認這次送出的是現行契約。
+GRADER_VERSION = "2026-12-28"
+NOTEBOOK_FILE = "PythAPCS123_8-2_list_slicing_and_slice_assignment.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -99,7 +104,84 @@ def fetch_google_account_info(env=None):
     return google_email, google_name
 
 
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
+    raw = env.get("_ih") or env.get("In") or []
+    if not isinstance(raw, list):
+        return []
+
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
+
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
+
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
+        try:
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
+
+
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
+
+
 def auto_grade_unit_8_2(env=None):
+    import io
+    import re
+    import copy
+
     env = _student_env(env)
     total_score = 0
     max_score = 100
@@ -136,146 +218,414 @@ def auto_grade_unit_8_2(env=None):
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
 
-    input_history = env.get("_ih", env.get("In", []))
-    history_str = "\n".join(input_history) if isinstance(input_history, list) else ""
-    history_clean = history_str.replace(" ", "")
+    cells = _parsed_cells(env)
+
+    def _comment_lines(src):
+        return "\n".join(
+            ln.lstrip() for ln in src.splitlines() if ln.lstrip().startswith("#")
+        )
+
+    def _has_comment(cell, marker):
+        return marker in _comment_lines(cell["src"])
+
+    ALL_TAGS = (
+        "中間幹部名單抽取器",
+        "三等分切分器",
+        "隊員奇偶分組出勤儀",
+        "前後交換洗牌術",
+        "數列倒序廣播器",
+        "迴文數列判定",
+        "密碼金庫核心代碼批次更新",
+        "區間字串批次大翻轉",
+        "異常數據拔除儀",
+        "緩衝區消費循環模擬器",
+    )
+
+    def _is_tagged_other(cell, own_tag):
+        cm = _comment_lines(cell["src"])
+        return any(t != own_tag and t in cm for t in ALL_TAGS)
+
+    def _find_by_tag_or_fallback(tag, fallback_pred):
+        c = _latest_cell(cells, lambda c: _has_comment(c, tag))
+        if c is not None:
+            return c
+        return _latest_cell(cells, lambda c: not _is_tagged_other(c, tag) and fallback_pred(c))
+
+    def _str_literals(tree):
+        return [
+            n.value for n in ast.walk(tree)
+            if isinstance(n, ast.Constant) and isinstance(n.value, str)
+        ]
+
+    def _has_str_lit(tree, token):
+        return any(token in s for s in _str_literals(tree))
+
+    def _has_node(tree, node_types):
+        return any(isinstance(n, node_types) for n in ast.walk(tree))
+
+    def _slice_count(tree):
+        return sum(1 for n in ast.walk(tree) if isinstance(n, ast.Slice))
+
+    def _slice_assign_count(tree, empty_only=False):
+        cnt = 0
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Assign):
+                if any(isinstance(t, ast.Subscript) and isinstance(t.slice, ast.Slice) for t in n.targets):
+                    if not empty_only or (isinstance(n.value, ast.List) and len(n.value.elts) == 0):
+                        cnt += 1
+        return cnt
+
+    def _run_sandbox(tree, stdin_text=""):
+        lines_iter = iter(stdin_text.splitlines())
+
+        def _fake_input(prompt=""):
+            try:
+                return next(lines_iter)
+            except StopIteration:
+                raise EOFError("EOF when reading a line")
+
+        buf = io.StringIO()
+        old_stdout = sys.stdout
+        old_stdin = sys.stdin
+        ns = {"__name__": "__main__", "input": _fake_input}
+        try:
+            sys.stdout = buf
+            sys.stdin = io.StringIO(stdin_text)
+            exec(compile(tree, "<student>", "exec"), ns, ns)
+            return True, buf.getvalue(), ns
+        except Exception:
+            return False, buf.getvalue(), ns
+        finally:
+            sys.stdout = old_stdout
+            sys.stdin = old_stdin
+
+    def _run_with_overrides(tree, overrides):
+        t = copy.deepcopy(tree)
+        replaced = set()
+        new_body = []
+        for stmt in t.body:
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                nm = stmt.targets[0].id
+                if nm in overrides and nm not in replaced:
+                    replaced.add(nm)
+                    val_node = ast.parse(repr(overrides[nm]), mode="eval").body
+                    new_stmt = ast.Assign(
+                        targets=[ast.Name(id=nm, ctx=ast.Store())],
+                        value=val_node,
+                    )
+                    ast.copy_location(new_stmt, stmt)
+                    ast.fix_missing_locations(new_stmt)
+                    new_body.append(new_stmt)
+                    continue
+            new_body.append(stmt)
+        t.body = new_body
+        ast.fix_missing_locations(t)
+        return _run_sandbox(t)
+
+    def _demo_check(names, value_check, ok_msg, fail_msg):
+        if value_check(env):
+            return (True, ok_msg)
+        c = _latest_cell(cells, lambda c: names <= c["top_names"], include_demo=True)
+        if c is not None:
+            ok, _, ns = _run_sandbox(c["tree"])
+            if ok and value_check(ns):
+                return (True, ok_msg)
+        return (False, fail_msg)
+
+    def _fill_slice(var_names, orig_check, ov_map, ov_check, ok_msg, fail_msg, require_slice_assign=False, require_empty=False):
+        c = _latest_cell(cells, lambda c: var_names <= c["top_names"])
+        if c is not None:
+            if _slice_count(c["tree"]) == 0:
+                return (False, fail_msg)
+            if require_slice_assign and _slice_assign_count(c["tree"], empty_only=require_empty) == 0:
+                return (False, fail_msg)
+            ok1, _, ns1 = _run_sandbox(c["tree"])
+            ok2, _, ns2 = _run_with_overrides(c["tree"], ov_map)
+            if ok1 and orig_check(ns1) and ok2 and ov_check(ns2):
+                return (True, ok_msg)
+            return (False, fail_msg)
+        if orig_check(env):
+            return (True, ok_msg)
+        return (False, fail_msg)
+
+    # --- 練習題 ---
+    def _chk_821_prac(g):
+        c = _find_by_tag_or_fallback(
+            "中間幹部名單抽取器",
+            lambda c: ("members" in c["top_names"] and _slice_count(c["tree"]) >= 1 and _has_node(c["tree"], ast.Starred)),
+        )
+        if c is None or _slice_count(c["tree"]) == 0 or not _has_node(c["tree"], ast.Starred):
+            return (False, "請使用切片 members[1:4] 抽出核心幹部並以 print(*幹部) 輸出！")
+        cases = [
+            ("Alpha\nBravo\nCharlie\nDelta\nEcho\n", "Bravo Charlie Delta"),
+            ("Tom\nJerry\nSpike\nTyke\nButch\n", "Jerry Spike Tyke"),
+        ]
+        for inp, exp in cases:
+            ok, out, _ = _run_sandbox(c["tree"], inp)
+            if not ok or out.strip() != exp:
+                return (False, "幹部名單輸出不符，請確認切片為 [1:4] 並以 print(*...) 解包輸出！")
+        return (True, "核心幹部名單切片抽取與解包輸出完全正確！")
+
+    def _chk_822_prac(g):
+        c = _find_by_tag_or_fallback(
+            "隊員奇偶分組出勤儀",
+            lambda c: ("team" in c["top_names"] and _slice_count(c["tree"]) >= 2 and _has_node(c["tree"], ast.Starred))
+            or (_slice_count(c["tree"]) == 2 and _has_node(c["tree"], ast.Starred) and "::2" in c["clean"] and "1::2" in c["clean"]),
+        )
+        if c is None or _slice_count(c["tree"]) == 0 or not _has_node(c["tree"], ast.Starred):
+            return (False, "請分別以 team[::2] 與 team[1::2] 輸出兩組名單！")
+        cases = [
+            ("101\n102\n103\n104\n105\n106\n", ["101 103 105", "102 104 106"]),
+            ("1\n2\n3\n4\n5\n6\n", ["1 3 5", "2 4 6"]),
+        ]
+        for inp, exp in cases:
+            ok, out, _ = _run_sandbox(c["tree"], inp)
+            lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+            if not ok or lines != exp:
+                return (False, "分組輸出不符：第一行偶數索引 team[::2]，第二行奇數索引 team[1::2]！")
+        return (True, "偶數軌 [::2] 與奇數軌 [1::2] 步進切片輸出完全正確！")
+
+    def _chk_823_prac(g):
+        c = _find_by_tag_or_fallback(
+            "數列倒序廣播器",
+            lambda c: ("nums" in c["top_names"] and _slice_count(c["tree"]) >= 1 and _has_node(c["tree"], ast.Starred))
+            or (_slice_count(c["tree"]) == 1 and _has_node(c["tree"], ast.Starred) and "::-1" in c["clean"]
+                and _slice_assign_count(c["tree"]) == 0 and not _has_str_lit(c["tree"], "PALINDROME")),
+        )
+        if c is None or _slice_count(c["tree"]) == 0 or not _has_node(c["tree"], ast.Starred):
+            return (False, "請分別以 print(*nums) 與 print(*nums[::-1]) 輸出兩行！")
+        cases = [
+            ("10\n20\n30\n40\n50\n", ["10 20 30 40 50", "50 40 30 20 10"]),
+            ("9\n7\n5\n3\n1\n", ["9 7 5 3 1", "1 3 5 7 9"]),
+        ]
+        for inp, exp in cases:
+            ok, out, _ = _run_sandbox(c["tree"], inp)
+            lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+            if not ok or lines != exp:
+                return (False, "正倒序輸出不符：第一行正序、第二行倒序！")
+        return (True, "正序與 [::-1] 倒序兩行輸出完全正確！")
+
+    def _chk_824_prac(g):
+        c = _find_by_tag_or_fallback(
+            "密碼金庫核心代碼批次更新",
+            lambda c: ("vault" in c["top_names"] and _slice_assign_count(c["tree"]) >= 1)
+            or (_slice_assign_count(c["tree"]) >= 1 and _slice_assign_count(c["tree"], empty_only=True) == 0
+                and "inventory" not in c["top_names"] and not _has_node(c["tree"], ast.Starred)),
+        )
+        if c is None or _slice_assign_count(c["tree"]) == 0:
+            return (False, "請以 vault[1:4] = [輸入的3數] 批次更新中間代碼並印出！")
+        cases = [("7\n8\n9\n", "[1, 7, 8, 9, 9]"), ("5\n5\n5\n", "[1, 5, 5, 5, 9]")]
+        for inp, exp in cases:
+            ok, out, _ = _run_sandbox(c["tree"], inp)
+            if not ok or out.strip() != exp:
+                return (False, "金庫更新輸出不符，請確認 vault[1:4] 替換為輸入的三個整數！")
+        return (True, "金庫核心代碼批次更新輸出完全正確！")
+
+    def _chk_825_prac(g):
+        c = _find_by_tag_or_fallback(
+            "異常數據拔除儀",
+            lambda c: ("sensor" in c["top_names"] and _slice_assign_count(c["tree"], empty_only=True) >= 1)
+            or (_slice_assign_count(c["tree"], empty_only=True) == 1 and "queue" not in c["top_names"]
+                and not _has_str_lit(c["tree"], "Buffer len:")),
+        )
+        if c is None or _slice_assign_count(c["tree"], empty_only=True) == 0:
+            return (False, "請使用切片賦值 sensor[1:4] = [] 將中間雜訊拔除並印出！")
+        cases = [
+            ({"sensor": [10, 999, 999, 999, 50]}, "[10, 50]"),
+            ({"sensor": [100, 999, 999, 999, 200]}, "[100, 200]"),
+        ]
+        for ov, exp in cases:
+            ok, out, _ = _run_with_overrides(c["tree"], ov)
+            if not ok or out.strip() != exp:
+                return (False, "淨化結果不符，請確認使用 sensor[1:4] = [] 移除中間 3 筆雜訊！")
+        return (True, "連續異常數據批次拔除輸出完全正確！")
+
+    # --- 挑戰題 ---
+    def _chk_821_chal(g):
+        c = _find_by_tag_or_fallback(
+            "三等分切分器",
+            lambda c: ("six_pack" in c["top_names"] and _slice_count(c["tree"]) >= 3)
+            or (_slice_count(c["tree"]) >= 3 and _has_node(c["tree"], ast.Starred)
+                and _slice_assign_count(c["tree"]) == 0),
+        )
+        if c is None or _slice_count(c["tree"]) < 3 or not _has_node(c["tree"], ast.Starred):
+            return (False, "請以 six_pack[0:2], six_pack[2:4], six_pack[4:6] 等分為三組並以 print(*...) 印出！")
+        cases = [
+            ("10\n20\n30\n40\n50\n60\n", ["10 20", "30 40", "50 60"]),
+            ("1\n2\n3\n4\n5\n6\n", ["1 2", "3 4", "5 6"]),
+        ]
+        for inp, exp in cases:
+            ok, out, _ = _run_sandbox(c["tree"], inp)
+            lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+            if not ok or lines != exp:
+                return (False, "三等分輸出不符，請確認三行各印 2 個元素！")
+        return (True, "六元素三等分區間切片輸出完全正確！")
+
+    def _chk_822_chal(g):
+        c = _find_by_tag_or_fallback(
+            "前後交換洗牌術",
+            lambda c: ("deck" in c["top_names"] and _slice_count(c["tree"]) >= 2 and _has_node(c["tree"], ast.Starred)),
+        )
+        if c is None or _slice_count(c["tree"]) == 0 or not _has_node(c["tree"], ast.Starred):
+            return (False, "請使用切片將 deck 前半段與後半段位置對調後以 print(*...) 印出！")
+        cases = [("1\n2\n3\n4\n", "3 4 1 2"), ("7\n8\n9\n10\n", "9 10 7 8")]
+        for inp, exp in cases:
+            ok, out, _ = _run_sandbox(c["tree"], inp)
+            if not ok or out.strip() != exp:
+                return (False, "前後交換輸出不符（例如 1, 2, 3, 4 → 3 4 1 2）！")
+        return (True, "前後對半洗牌組裝與輸出完全正確！")
+
+    def _chk_823_chal(g):
+        c = _find_by_tag_or_fallback(
+            "迴文數列判定",
+            lambda c: _has_str_lit(c["tree"], "PALINDROME LIST") and _has_str_lit(c["tree"], "NOT PALINDROME"),
+        )
+        if c is None or _slice_count(c["tree"]) == 0:
+            return (False, "請檢驗 pal_five == pal_five[::-1]，輸出 PALINDROME LIST 或 NOT PALINDROME！")
+        cases = [("1\n2\n3\n2\n1\n", "PALINDROME LIST"), ("1\n2\n3\n4\n5\n", "NOT PALINDROME")]
+        for inp, exp in cases:
+            ok, out, _ = _run_sandbox(c["tree"], inp)
+            if not ok or out.strip() != exp:
+                return (False, "迴文數列判定不符！")
+        return (True, "迴文數列比對與分支輸出完全正確！")
+
+    def _chk_824_chal(g):
+        c = _find_by_tag_or_fallback(
+            "區間字串批次大翻轉",
+            lambda c: ("mid_words" in c["top_names"] and _slice_assign_count(c["tree"]) >= 1)
+            or (_slice_assign_count(c["tree"]) >= 1 and _has_node(c["tree"], ast.Starred)),
+        )
+        if c is None or _slice_assign_count(c["tree"]) == 0 or not _has_node(c["tree"], ast.Starred):
+            return (False, "請以 mid_words[1:4] = mid_words[1:4][::-1] 就地反轉回填並以 print(*...) 印出！")
+        cases = [("A\nB\nC\nD\nE\n", "A D C B E"), ("1\n2\n3\n4\n5\n", "1 4 3 2 5")]
+        for inp, exp in cases:
+            ok, out, _ = _run_sandbox(c["tree"], inp)
+            if not ok or out.strip() != exp:
+                return (False, "區間反轉輸出不符（例如 A B C D E → A D C B E）！")
+        return (True, "子區間切片提取、反轉與回填輸出完全正確！")
+
+    def _chk_825_chal(g):
+        c = _find_by_tag_or_fallback(
+            "緩衝區消費循環模擬器",
+            lambda c: _has_str_lit(c["tree"], "Buffer len:") or ("buffer" in c["top_names"] and _slice_assign_count(c["tree"], empty_only=True) >= 2),
+        )
+        if c is None or _slice_assign_count(c["tree"], empty_only=True) < 2:
+            return (False, "請依序執行局部消費（buffer[:2] = []）與全清空（buffer[:] = []）兩階段切片刪除！")
+        cases = [
+            ({"buffer": [10, 20, 30, 40]}, "Buffer len: 0, content: []"),
+            ({"buffer": [1, 2, 3, 4, 5]}, "Buffer len: 3, content: [3, 4, 5]"),
+        ]
+        for ov, exp in cases:
+            ok, out, _ = _run_with_overrides(c["tree"], ov)
+            norm = re.sub(r"\s*,\s*", ", ", out.strip())
+            if not ok or norm != exp:
+                return (False, "緩衝區狀態輸出不符，請確認剩餘長度為 2 時才執行 buffer[:] = []！")
+        return (True, "局部消費與全面清空兩階段切片刪除完全正確！")
 
     test_cases = [
-        # ----------------------------------------------------------------------
-        # 8-2-1 左閉右開基礎切片 (共 20 分)
-        # ----------------------------------------------------------------------
-        ("8-2-1", "填空題", "基礎左閉右開切片 alphabet[1:4] (sub_ltr)", 6, ("sub_ltr",),
-         lambda g: (
-             (True, "基礎左閉右開切片 alphabet[1:4] 提取正確！")
-             if g.get("sub_ltr") == ["B", "C", "D"] or
-                ("alphabet[1:4]" in history_clean)
-             else (False, "請在 8-2-1 填空題空格填入起點 1 與終點 4！")
+        # 8-2-1
+        ("8-2-1", "範例題", "串列基礎切片範例 (demo_msc, demo_sfsub)", 5, ("demo_msc", "demo_sfsub"),
+         lambda g: _demo_check(
+             {"demo_msc", "demo_sfsub"},
+             lambda ns: ns.get("demo_msc") == [85, 100, 77] and ns.get("demo_sfsub") == [60, 88],
+             "已成功執行 8-2-1 範例程式！",
+             "請點擊 8-2-1 範例儲存格的『▶ 播放鍵』執行！"
          )),
-
-        ("8-2-1", "練習題", "中間幹部名單抽取器 (members[1:4] 與星號解包)", 9, (),
-         lambda g: (
-             (True, "核心幹部名單切片抽取與解包輸出正確！")
-             if ("[1:4]" in history_str and "print(*" in history_str) or
-                ("Bravo Charlie Delta" in history_str or "Jerry Spike Tyke" in history_str)
-             else (False, "請使用切片 members[1:4] 抽出核心幹部並以 print(*幹部) 輸出！")
+        ("8-2-1", "填空題", "基礎左閉右開切片 alphabet[1:4] (sub_ltr)", 5, ("sub_ltr",),
+         lambda g: _fill_slice(
+             {"alphabet", "sub_ltr"},
+             lambda ns: ns.get("sub_ltr") == ["B", "C", "D"],
+             {"alphabet": [0, 1, 2, 3, 4]},
+             lambda ns: ns.get("sub_ltr") == [1, 2, 3],
+             "基礎左閉右開切片 alphabet[1:4] 提取正確！",
+             "請在 8-2-1 填空題空格填入起點 1 與終點 4！"
          )),
+        ("8-2-1", "練習題", "中間幹部名單抽取器 (members[1:4] 與星號解包)", 5, (), _chk_821_prac),
+        ("8-2-1", "挑戰題", "三等分切分器 (six_pack)", 5, (), _chk_821_chal),
 
-        ("8-2-1", "挑戰題", "三等分切分器 (six_pack[0:2], six_pack[2:4], six_pack[4:6])", 5, (),
-         lambda g: (
-             (True, "六元素三等分區間切片輸出正確！")
-             if ("[0:2]" in history_str and "[2:4]" in history_str and "[4:6]" in history_str) or
-                ("[:2]" in history_str and "[2:4]" in history_str and "[4:]" in history_str)
-             else (False, "請以 six_pack[0:2], six_pack[2:4], six_pack[4:6] 將數列等分為三組並依序印出！")
+        # 8-2-2
+        ("8-2-2", "範例題", "省略起訖與步進切片範例 (demo_fhlf, demo_eii, demo_oii)", 5, ("demo_fhlf", "demo_bhlf", "demo_eii", "demo_oii"),
+         lambda g: _demo_check(
+             {"demo_fhlf", "demo_bhlf", "demo_eii", "demo_oii"},
+             lambda ns: (ns.get("demo_fhlf") == [10, 20, 30] and ns.get("demo_bhlf") == [40, 50, 60]
+                         and ns.get("demo_eii") == [10, 30, 50] and ns.get("demo_oii") == [20, 40, 60]),
+             "已成功執行 8-2-2 範例程式！",
+             "請點擊 8-2-2 範例儲存格的『▶ 播放鍵』執行！"
          )),
-
-        # ----------------------------------------------------------------------
-        # 8-2-2 省略起訖與步進切片 (共 20 分)
-        # ----------------------------------------------------------------------
-        ("8-2-2", "填空題", "省略終點之切片 nums_list[2:] (remaining)", 6, ("remaining",),
-         lambda g: (
-             (True, "省略終點之切片 nums_list[2:] 截取成功！")
-             if g.get("remaining") == [300, 400, 500] or
-                ("nums_list[2:]" in history_clean)
-             else (False, "請在 8-2-2 填空題填入起點 2 截取至尾端！")
+        ("8-2-2", "填空題", "省略終點之切片 nums_list[2:] (remaining)", 5, ("remaining",),
+         lambda g: _fill_slice(
+             {"nums_list", "remaining"},
+             lambda ns: ns.get("remaining") == [300, 400, 500],
+             {"nums_list": [1, 2, 3, 4]},
+             lambda ns: ns.get("remaining") == [3, 4],
+             "省略終點之切片 nums_list[2:] 截取成功！",
+             "請在 8-2-2 填空題填入起點 2 截取至尾端！"
          )),
+        ("8-2-2", "練習題", "隊員奇偶分組出勤儀 (team[::2] 與 team[1::2])", 5, (), _chk_822_prac),
+        ("8-2-2", "挑戰題", "前後交換洗牌術 (deck)", 5, (), _chk_822_chal),
 
-        ("8-2-2", "練習題", "隊員奇偶分組出勤儀 (team[::2] 與 team[1::2])", 9, (),
-         lambda g: (
-             (True, "偶數軌 [::2] 與奇數軌 [1::2] 步進切片輸出正確！")
-             if ("[::2]" in history_str and "[1::2]" in history_str and "print(*" in history_str) or
-                ("101 103 105" in history_str and "102 104 106" in history_str)
-             else (False, "請分別以 team[::2] 與 team[1::2] 輸出兩組名單！")
+        # 8-2-3
+        ("8-2-3", "範例題", "串列反轉範例 (demo_rlst)", 5, ("demo_rlst",),
+         lambda g: _demo_check(
+             {"demo_rlst"},
+             lambda ns: ns.get("demo_rlst") == [50, 40, 30, 20, 10],
+             "已成功執行 8-2-3 範例程式！",
+             "請點擊 8-2-3 範例儲存格的『▶ 播放鍵』執行！"
          )),
-
-        ("8-2-2", "挑戰題", "前後交換洗牌術 (後半段與前半段位置對調)", 5, (),
-         lambda g: (
-             (True, "前後對半洗牌組裝與輸出正確！")
-             if ("[:2]" in history_str and "[2:]" in history_str) or
-                ("deck[2]" in history_str and "deck[0]" in history_str) or
-                ("3 4 1 2" in history_str)
-             else (False, "請將牌組前半段與後半段位置對調後印出！")
+        ("8-2-3", "填空題", "全串列反轉切片 ranks[::-1] (rev_ranks)", 5, ("rev_ranks",),
+         lambda g: _fill_slice(
+             {"ranks", "rev_ranks"},
+             lambda ns: ns.get("rev_ranks") == [3, 2, 1],
+             {"ranks": [7, 8, 9]},
+             lambda ns: ns.get("rev_ranks") == [9, 8, 7],
+             "ranks[::-1] 全串列反轉完全正確！",
+             "請在 8-2-3 填空題中括號內填入 ::-1！"
          )),
+        ("8-2-3", "練習題", "數列倒序廣播器 (print(*nums) 與 print(*nums[::-1]))", 5, (), _chk_823_prac),
+        ("8-2-3", "挑戰題", "迴文數列判定 (pal_five)", 5, (), _chk_823_chal),
 
-        # ----------------------------------------------------------------------
-        # 8-2-3 步進為負之全串列反轉 [::-1] (共 20 分)
-        # ----------------------------------------------------------------------
-        ("8-2-3", "填空題", "全串列反轉切片 ranks[::-1] (rev_ranks)", 6, ("rev_ranks",),
-         lambda g: (
-             (True, "ranks[::-1] 全串列反轉完全正確！")
-             if g.get("rev_ranks") == [3, 2, 1] or
-                ("ranks[::-1]" in history_clean)
-             else (False, "請在 8-2-3 填空題中括號內填入 ::-1！")
+        # 8-2-4
+        ("8-2-4", "範例題", "切片賦值替換與伸縮範例 (demo_nums)", 5, ("demo_nums",),
+         lambda g: _demo_check(
+             {"demo_nums"},
+             lambda ns: ns.get("demo_nums") == [0, 401, 402, 403, 50],
+             "已成功執行 8-2-4 範例程式！",
+             "請點擊 8-2-4 範例儲存格的『▶ 播放鍵』執行！"
          )),
-
-        ("8-2-3", "練習題", "數列倒序廣播器 (print(*nums) 與 print(*nums[::-1]))", 9, (),
-         lambda g: (
-             (True, "正序與 [::-1] 倒序兩行輸出正確！")
-             if ("[::-1]" in history_str and "print(*" in history_str) or
-                ("10 20 30 40 50" in history_str and "50 40 30 20 10" in history_str)
-             else (False, "請分別以 print(*nums) 與 print(*nums[::-1]) 輸出兩行！")
+        ("8-2-4", "填空題", "切片賦值批次替換 inventory[1:3] = [...]", 5, ("inventory",),
+         lambda g: _fill_slice(
+             {"inventory"},
+             lambda ns: ns.get("inventory") == ["Wood", "Silver", "Diamond", "Gold"],
+             {"inventory": ["A", "B", "C", "D"]},
+             lambda ns: ns.get("inventory") == ["A", "Silver", "Diamond", "D"],
+             "切片批次替換 inventory[1:3] = ['Silver', 'Diamond'] 成功！",
+             "請在 8-2-4 填空題填入切片區間 1:3！",
+             require_slice_assign=True,
          )),
+        ("8-2-4", "練習題", "密碼金庫核心代碼批次更新 (vault[1:4] = [...])", 5, (), _chk_824_prac),
+        ("8-2-4", "挑戰題", "區間字串批次大翻轉 (mid_words)", 5, (), _chk_824_chal),
 
-        ("8-2-3", "挑戰題", "迴文數列判定 (pal_five == pal_five[::-1])", 5, (),
-         lambda g: (
-             (True, "迴文數列比對與分支輸出正確！")
-             if ("pal_five[::-1]" in history_clean or "nums[::-1]" in history_clean) and
-                ("PALINDROME LIST" in history_str or "NOT PALINDROME" in history_str)
-             else (False, "請檢驗 pal_five 是否滿足 pal_five == pal_five[::-1]，輸出 PALINDROME LIST 或 NOT PALINDROME！")
+        # 8-2-5
+        ("8-2-5", "範例題", "切片局部刪除與全面清空範例 (demo_tasks)", 5, ("demo_tasks",),
+         lambda g: _demo_check(
+             {"demo_tasks", "demo_oid"},
+             lambda ns: ns.get("demo_tasks") == [],
+             "已成功執行 8-2-5 範例程式！",
+             "請點擊 8-2-5 範例儲存格的『▶ 播放鍵』執行！"
          )),
-
-        # ----------------------------------------------------------------------
-        # 8-2-4 切片賦值（Slice Assignment）批次修改 (共 20 分)
-        # ----------------------------------------------------------------------
-        ("8-2-4", "填空題", "切片賦值批次替換 inventory[1:3] = [...]", 6, ("inventory",),
-         lambda g: (
-             (True, "切片批次替換 inventory[1:3] = ['Silver', 'Diamond'] 成功！")
-             if g.get("inventory") == ["Wood", "Silver", "Diamond", "Gold"] or
-                ('inventory[1:3]=["Silver","Diamond"]' in history_clean or "inventory[1:3] = " in history_str)
-             else (False, "請在 8-2-4 填空題填入切片區間 1:3！")
+        ("8-2-5", "填空題", "切片賦值刪除前段元素 queue[:2] = []", 5, ("queue",),
+         lambda g: _fill_slice(
+             {"queue"},
+             lambda ns: ns.get("queue") == [3, 4, 5],
+             {"queue": [9, 8, 7, 6]},
+             lambda ns: ns.get("queue") == [7, 6],
+             "切片刪除 queue[:2] = [] 完全正確！",
+             "請在 8-2-5 填空題等號右側填入空串列 []！",
+             require_slice_assign=True,
+             require_empty=True,
          )),
-
-        ("8-2-4", "練習題", "密碼金庫核心代碼批次更新 (vault[1:4] = [...])", 9, (),
-         lambda g: (
-             (True, "金庫核心代碼批次更新輸出正確！")
-             if ("vault[1:4]" in history_clean and "=" in history_str) or
-                ("[1, 7, 8, 9, 9]" in history_str or "[1, 5, 5, 5, 9]" in history_str)
-             else (False, "請以 vault[1:4] = [輸入的3數] 批次更新中間代碼並印出！")
-         )),
-
-        ("8-2-4", "挑戰題", "區間字串批次大翻轉 (mid_words[1:4] = mid_words[1:4][::-1])", 5, (),
-         lambda g: (
-             (True, "子區間切片提取、反轉與回填輸出正確！")
-             if ("mid_words[1:4]=mid_words[1:4][::-1]" in history_clean) or
-                ("A D C B E" in history_str)
-             else (False, "請以 mid_words[1:4] = mid_words[1:4][::-1] 將中間 3 元素就地反轉回填並印出！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 8-2-5 切片賦值批次刪除 (a[start:stop] = []) (共 20 分)
-        # ----------------------------------------------------------------------
-        ("8-2-5", "填空題", "切片賦值刪除前段元素 queue[:2] = []", 6, ("queue",),
-         lambda g: (
-             (True, "切片刪除 queue[:2] = [] 完全正確！")
-             if g.get("queue") == [3, 4, 5] or
-                ("queue[:2]=[]" in history_clean or "queue[:2] = []" in history_str)
-             else (False, "請在 8-2-5 填空題等號右側填入空串列 []！")
-         )),
-
-        ("8-2-5", "練習題", "異常數據拔除儀 (sensor[1:4] = [])", 9, (),
-         lambda g: (
-             (True, "連續異常數據批次拔除輸出正確！")
-             if ("sensor[1:4] = []" in history_str or "sensor[1:4]=[]" in history_clean) or
-                ("[10, 50]" in history_str or "[100, 200]" in history_str)
-             else (False, "請使用切片賦值 sensor[1:4] = [] 將中間雜訊拔除並印出！")
-         )),
-
-        ("8-2-5", "挑戰題", "緩衝區消費循環模擬器 (buffer[:2] = [] 與 buffer[:] = [])", 5, (),
-         lambda g: (
-             (True, "局部消費與全面清空兩階段切片刪除正確！")
-             if ("buffer[:2]=[]" in history_clean or "buffer[:]=[]" in history_clean) or
-                ("Buffer len: 0, content: []" in history_str or "content: []" in history_str)
-             else (False, "請依序執行局部消費與全清空切片賦值，輸出最終緩衝區狀態！")
-         ))
+        ("8-2-5", "練習題", "異常數據拔除儀 (sensor[1:4] = [])", 5, (), _chk_825_prac),
+        ("8-2-5", "挑戰題", "緩衝區消費循環模擬器 (buffer)", 5, (), _chk_825_chal),
     ]
 
     pass_count = 0
@@ -341,8 +691,8 @@ def auto_grade_unit_8_2(env=None):
     print("=" * 72)
     print(" 📝 題目作答細項檢驗：")
     for lines in item_outputs:
-        for line in lines:
-            print(line)
+        for l in lines:
+            print(l)
     print("=" * 72)
 
     # 試算表姓名、學號用學生輸入原值。暱稱與 email 在本機填「本機測試」。
@@ -364,7 +714,6 @@ def auto_grade_unit_8_2(env=None):
     # --------------------------------------------------------------------------
     # 📡 雲端後台成績記錄（Google Apps Script 試算表 Webhook）
     # 欄位拆開送出。相同成績是否寫入由 Apps Script 判斷，這裡只讀回應。
-    # 鐵律：絕不產生任何本地日誌暫存檔。
     # --------------------------------------------------------------------------
     log_data = {
         "unit": "8-2",
@@ -425,7 +774,6 @@ def auto_grade_unit_8_2(env=None):
         print("\n💡 小技巧：若有題目顯示 ❌ 未通過，請回到上方對應題目的儲存格修改程式碼，")
         print("   並務必重新點擊該題的『▶ 播放鍵』執行，再回來執行此評分儲存格就可以刷新成績與紀錄囉！")
         print("=" * 72)
-
 
 # 執行評分
 auto_grade_unit_8_2()

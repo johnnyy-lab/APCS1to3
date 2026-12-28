@@ -24,6 +24,7 @@
 
 import sys
 import os
+import ast
 import json
 import urllib.request
 import urllib.parse
@@ -38,10 +39,6 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
-# 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
-NOTEBOOK_FILE = "PythAPCS123_8-3_common_list_methods.ipynb"
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,6 +72,14 @@ def _student_value(env, names):
             parts.append(f"{name}=缺")
     return ", ".join(parts)[:80]
 
+# ------------------------------------------------------------------------------
+# 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
+# ------------------------------------------------------------------------------
+LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
+# 版次 token。Apps Script 用它確認這次送出的是現行契約。
+GRADER_VERSION = "2026-12-28"
+NOTEBOOK_FILE = "PythAPCS123_8-3_common_list_methods.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -99,7 +104,83 @@ def fetch_google_account_info(env=None):
     return google_email, google_name
 
 
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
+    raw = env.get("_ih") or env.get("In") or []
+    if not isinstance(raw, list):
+        return []
+
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
+
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
+
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
+        try:
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
+
+
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
+
+
 def auto_grade_unit_8_3(env=None):
+    import io
+    import copy
+
     env = _student_env(env)
     total_score = 0
     max_score = 100
@@ -136,145 +217,419 @@ def auto_grade_unit_8_3(env=None):
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
 
-    input_history = env.get("_ih", env.get("In", []))
-    history_str = "\n".join(input_history) if isinstance(input_history, list) else ""
-    history_clean = history_str.replace(" ", "")
+    cells = _parsed_cells(env)
+
+    def _comment_lines(src):
+        return "\n".join(
+            ln.lstrip() for ln in src.splitlines() if ln.lstrip().startswith("#")
+        )
+
+    def _has_comment(cell, marker):
+        return marker in _comment_lines(cell["src"])
+
+    ALL_TAGS = (
+        "正整數及格名單過濾收集器",
+        "3 的倍數收集生成器",
+        "堆疊出牌模擬器",
+        "排隊叫號隊列模擬",
+        "哨兵隊長加頂儀",
+        "保持遞增之排序插入模擬",
+        "瑕疵品批號剔除器",
+        "重複值全數連根拔起",
+        "逆序倒數就地計時器",
+        "雙端操作模擬器",
+    )
+
+    def _is_tagged_other(cell, own_tag):
+        cm = _comment_lines(cell["src"])
+        return any(t != own_tag and t in cm for t in ALL_TAGS)
+
+    def _find_by_tag_or_fallback(tag, fallback_pred):
+        c = _latest_cell(cells, lambda c: _has_comment(c, tag))
+        if c is not None:
+            return c
+        return _latest_cell(cells, lambda c: not _is_tagged_other(c, tag) and fallback_pred(c))
+
+    def _str_literals(tree):
+        return [
+            n.value for n in ast.walk(tree)
+            if isinstance(n, ast.Constant) and isinstance(n.value, str)
+        ]
+
+    def _has_str_lit(tree, token):
+        return any(token in s for s in _str_literals(tree))
+
+    def _has_node(tree, node_types):
+        return any(isinstance(n, node_types) for n in ast.walk(tree))
+
+    def _has_method(tree, names):
+        return any(
+            isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in names
+            for n in ast.walk(tree)
+        )
+
+    def _run_sandbox(tree, stdin_text=""):
+        lines_iter = iter(stdin_text.splitlines())
+
+        def _fake_input(prompt=""):
+            try:
+                return next(lines_iter)
+            except StopIteration:
+                raise EOFError("EOF when reading a line")
+
+        buf = io.StringIO()
+        old_stdout = sys.stdout
+        old_stdin = sys.stdin
+        ns = {"__name__": "__main__", "input": _fake_input}
+        try:
+            sys.stdout = buf
+            sys.stdin = io.StringIO(stdin_text)
+            exec(compile(tree, "<student>", "exec"), ns, ns)
+            return True, buf.getvalue(), ns
+        except Exception:
+            return False, buf.getvalue(), ns
+        finally:
+            sys.stdout = old_stdout
+            sys.stdin = old_stdin
+
+    def _run_with_overrides(tree, overrides):
+        t = copy.deepcopy(tree)
+        replaced = set()
+        new_body = []
+        for stmt in t.body:
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                nm = stmt.targets[0].id
+                if nm in overrides and nm not in replaced:
+                    replaced.add(nm)
+                    val_node = ast.parse(repr(overrides[nm]), mode="eval").body
+                    new_stmt = ast.Assign(
+                        targets=[ast.Name(id=nm, ctx=ast.Store())],
+                        value=val_node,
+                    )
+                    ast.copy_location(new_stmt, stmt)
+                    ast.fix_missing_locations(new_stmt)
+                    new_body.append(new_stmt)
+                    continue
+            new_body.append(stmt)
+        t.body = new_body
+        ast.fix_missing_locations(t)
+        return _run_sandbox(t)
+
+    def _demo_check(names, value_check, ok_msg, fail_msg):
+        if value_check(env):
+            return (True, ok_msg)
+        c = _latest_cell(cells, lambda c: names <= c["top_names"], include_demo=True)
+        if c is not None:
+            ok, _, ns = _run_sandbox(c["tree"])
+            if ok and value_check(ns):
+                return (True, ok_msg)
+        return (False, fail_msg)
+
+    # --- 填空題 ---
+    def _chk_831_fill(g):
+        c = _latest_cell(cells, lambda c: "cllc_itms" in c["top_names"])
+        if c is not None:
+            if not _has_method(c["tree"], ("append",)):
+                return (False, "請在 8-3-1 填空題空格填入方法名稱 append！")
+            ok, _, ns = _run_sandbox(c["tree"])
+            if ok and ns.get("cllc_itms") == [100, 200]:
+                return (True, "使用 .append(100) 與 .append(200) 動態追加成功！")
+            return (False, "請在 8-3-1 填空題空格填入方法名稱 append！")
+        if env.get("cllc_itms") == [100, 200]:
+            return (True, "使用 .append(100) 與 .append(200) 動態追加成功！")
+        return (False, "請在 8-3-1 填空題空格填入方法名稱 append！")
+
+    def _chk_832_fill(g):
+        c = _latest_cell(cells, lambda c: {"nums", "last_item"} <= c["top_names"])
+        if c is not None:
+            if not _has_method(c["tree"], ("pop",)):
+                return (False, "請在 8-3-2 填空題空格填入方法名稱 pop！")
+            ok1, _, ns1 = _run_sandbox(c["tree"])
+            ok2, _, ns2 = _run_with_overrides(c["tree"], {"nums": [7, 8, 9]})
+            if (ok1 and ns1.get("last_item") == 30 and ns1.get("nums") == [10, 20]
+                    and ok2 and ns2.get("last_item") == 9 and ns2.get("nums") == [7, 8]):
+                return (True, "使用 .pop() 成功彈出並保存末端元素！")
+            return (False, "請在 8-3-2 填空題空格填入方法名稱 pop！")
+        if env.get("last_item") == 30 and env.get("nums") == [10, 20]:
+            return (True, "使用 .pop() 成功彈出並保存末端元素！")
+        return (False, "請在 8-3-2 填空題空格填入方法名稱 pop！")
+
+    def _chk_833_fill(g):
+        c = _latest_cell(cells, lambda c: "ns083" in c["top_names"])
+        if c is not None:
+            if not _has_method(c["tree"], ("insert",)):
+                return (False, "請在 8-3-3 填空題空格填入方法名稱 insert！")
+            ok1, _, ns1 = _run_sandbox(c["tree"])
+            ok2, _, ns2 = _run_with_overrides(c["tree"], {"ns083": [1, 3]})
+            if ok1 and ns1.get("ns083") == [10, 20, 30] and ok2 and ns2.get("ns083") == [1, 20, 3]:
+                return (True, "使用 .insert(1, 20) 插入指定位置成功！")
+            return (False, "請在 8-3-3 填空題空格填入方法名稱 insert！")
+        if env.get("ns083") == [10, 20, 30]:
+            return (True, "使用 .insert(1, 20) 插入指定位置成功！")
+        return (False, "請在 8-3-3 填空題空格填入方法名稱 insert！")
+
+    def _chk_834_fill(g):
+        c = _latest_cell(cells, lambda c: "members" in c["top_names"])
+        if c is not None:
+            if not _has_method(c["tree"], ("remove",)):
+                return (False, "請在 8-3-4 填空題空格填入方法名稱 remove！")
+            ok1, _, ns1 = _run_sandbox(c["tree"])
+            ok2, _, ns2 = _run_with_overrides(c["tree"], {"members": ["X", "Bob", "Y"]})
+            if ok1 and ns1.get("members") == ["Alice", "Charlie"] and ok2 and ns2.get("members") == ["X", "Y"]:
+                return (True, "使用 .remove('Bob') 精準移除元素成功！")
+            return (False, "請在 8-3-4 填空題空格填入方法名稱 remove！")
+        if env.get("members") == ["Alice", "Charlie"]:
+            return (True, "使用 .remove('Bob') 精準移除元素成功！")
+        return (False, "請在 8-3-4 填空題空格填入方法名稱 remove！")
+
+    def _chk_835_fill(g):
+        c = _latest_cell(cells, lambda c: "letters" in c["top_names"])
+        if c is not None:
+            if not _has_method(c["tree"], ("reverse",)):
+                return (False, "請在 8-3-5 填空題空格填入方法名稱 reverse！")
+            ok1, _, ns1 = _run_sandbox(c["tree"])
+            ok2, _, ns2 = _run_with_overrides(c["tree"], {"letters": [1, 2, 3, 4]})
+            if ok1 and ns1.get("letters") == ["C", "B", "A"] and ok2 and ns2.get("letters") == [4, 3, 2, 1]:
+                return (True, "呼叫 .reverse() 完成原地就地反轉！")
+            return (False, "請在 8-3-5 填空題空格填入方法名稱 reverse！")
+        if env.get("letters") == ["C", "B", "A"]:
+            return (True, "呼叫 .reverse() 完成原地就地反轉！")
+        return (False, "請在 8-3-5 填空題空格填入方法名稱 reverse！")
+
+    # --- 練習題 ---
+    def _chk_831_prac(g):
+        c = _find_by_tag_or_fallback(
+            "正整數及格名單過濾收集器",
+            lambda c: ("passed_list" in c["top_names"] and _has_method(c["tree"], ("append",)))
+            or (_has_method(c["tree"], ("append",)) and _has_node(c["tree"], ast.Starred)
+                and _has_node(c["tree"], ast.If) and not _has_method(c["tree"], ("insert", "pop", "reverse"))
+                and not _has_node(c["tree"], ast.Mod)),
+        )
+        if c is None or not (_has_method(c["tree"], ("append",)) and _has_node(c["tree"], ast.Starred)):
+            return (False, "請讀入 rows83 筆成績，若 >= 60 則 append 進 passed_list 並以 print(*passed_list) 印出！")
+        cases = [("4\n85\n42\n90\n58\n", "85 90"), ("3\n70\n60\n100\n", "70 60 100")]
+        for inp, exp in cases:
+            ok, out, _ = _run_sandbox(c["tree"], inp)
+            if not ok or out.strip() != exp:
+                return (False, "及格名單輸出不符（注意 60 分含邊界為及格！）")
+        return (True, "及格分數 append 收集與 print(*passed_list) 輸出完全正確！")
+
+    def _chk_832_prac(g):
+        c = _find_by_tag_or_fallback(
+            "堆疊出牌模擬器",
+            lambda c: _has_str_lit(c["tree"], "Play card:") and _has_str_lit(c["tree"], "Remaining:"),
+        )
+        if c is None or not _has_method(c["tree"], ("pop",)):
+            return (False, "請連續呼叫 cards.pop() 出牌兩次，依序印出出的牌與剩餘牌組！")
+        cases = [
+            ({"cards": ["Spade A", "Heart K", "Diamond Q"]}, ["Play card: Diamond Q", "Play card: Heart K", "Remaining: Spade A"]),
+            ({"cards": ["Card 1", "Card 2", "Card 3"]}, ["Play card: Card 3", "Play card: Card 2", "Remaining: Card 1"]),
+        ]
+        for ov, exp in cases:
+            ok, out, _ = _run_with_overrides(c["tree"], ov)
+            lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+            if not ok or lines != exp:
+                return (False, "出牌模擬輸出不符：兩行 Play card: 與一行 Remaining:！")
+        return (True, "兩回合 cards.pop() 出牌與剩餘牌組輸出完全正確！")
+
+    def _chk_833_prac(g):
+        c = _find_by_tag_or_fallback(
+            "哨兵隊長加頂儀",
+            lambda c: ("sentry3" in c["top_names"] and _has_method(c["tree"], ("insert",)))
+            or (_has_method(c["tree"], ("insert",)) and not _has_method(c["tree"], ("append", "pop", "reverse"))
+                and "ns083" not in c["top_names"]),
+        )
+        if c is None or not _has_method(c["tree"], ("insert",)):
+            return (False, "請讀入 3 個整數存入 sentry3，並使用 sentry3.insert(0, 0) 在首位插入哨兵 0！")
+        cases = [("5\n10\n15\n", "[0, 5, 10, 15]"), ("99\n88\n77\n", "[0, 99, 88, 77]")]
+        for inp, exp in cases:
+            ok, out, _ = _run_sandbox(c["tree"], inp)
+            if not ok or out.strip() != exp:
+                return (False, "哨兵插入輸出不符，請確認首位插入 0 後印出串列！")
+        return (True, "最前端哨兵 sentry3.insert(0, 0) 插入輸出完全正確！")
+
+    def _chk_834_prac(g):
+        c = _find_by_tag_or_fallback(
+            "瑕疵品批號剔除器",
+            lambda c: _has_str_lit(c["tree"], "NOT FOUND") and _has_method(c["tree"], ("remove",)),
+        )
+        if c is None or not (_has_method(c["tree"], ("remove",)) and _has_node(c["tree"], ast.In)):
+            return (False, "請檢查 defect_batch 是否在 batches 中，存在則 remove 並印出，否則印出 NOT FOUND！")
+        cases = [("303\n", "101 202 404 505"), ("999\n", "NOT FOUND"), ("101\n", "202 303 404 505")]
+        for inp, exp in cases:
+            ok, out, _ = _run_sandbox(c["tree"], inp)
+            if not ok or out.strip() != exp:
+                return (False, "瑕疵品剔除輸出不符（存在時 print(*batches)，不存在時 NOT FOUND）！")
+        return (True, "瑕疵批號 in 存在檢查與 .remove() 剔除完全正確！")
+
+    def _chk_835_prac(g):
+        c = _find_by_tag_or_fallback(
+            "逆序倒數就地計時器",
+            lambda c: ("countdown" in c["top_names"] and _has_method(c["tree"], ("reverse",)))
+            or (_has_method(c["tree"], ("reverse",)) and _has_node(c["tree"], ast.Starred)
+                and not _has_method(c["tree"], ("append", "insert", "pop"))),
+        )
+        if c is None or not (_has_method(c["tree"], ("reverse",)) and _has_node(c["tree"], ast.Starred)):
+            return (False, "請使用 countdown.reverse() 進行原地反轉並以 print(*countdown) 印出！")
+        cases = [("1\n2\n3\n4\n", "4 3 2 1"), ("10\n20\n30\n40\n", "40 30 20 10")]
+        for inp, exp in cases:
+            ok, out, _ = _run_sandbox(c["tree"], inp)
+            if not ok or out.strip() != exp:
+                return (False, "倒數輸出不符，請確認就地反轉後以 print(*...) 解包輸出！")
+        return (True, "countdown.reverse() 就地反轉與 print(*countdown) 輸出完全正確！")
+
+    # --- 挑戰題 ---
+    def _chk_831_chal(g):
+        c = _find_by_tag_or_fallback(
+            "3 的倍數收集生成器",
+            lambda c: ("multiples" in c["top_names"] and _has_method(c["tree"], ("append",)))
+            or (_has_method(c["tree"], ("append",)) and _has_node(c["tree"], ast.Mod)
+                and not _has_method(c["tree"], ("insert", "pop", "reverse"))),
+        )
+        if c is None or not _has_method(c["tree"], ("append",)):
+            return (False, "請走訪 1 到 mult83，將 3 的倍數 append 入串列並以 print(*...) 印出！")
+        cases = [("10\n", "3 6 9"), ("6\n", "3 6")]
+        for inp, exp in cases:
+            ok, out, _ = _run_sandbox(c["tree"], inp)
+            if not ok or out.strip() != exp:
+                return (False, "3 的倍數收集輸出不符（例如 10 → 3 6 9）！")
+        return (True, "迴圈中倍數過濾與 append 收集完全正確！")
+
+    def _chk_832_chal(g):
+        c = _find_by_tag_or_fallback(
+            "排隊叫號隊列模擬",
+            lambda c: _has_str_lit(c["tree"], "Served:") and _has_str_lit(c["tree"], "ALL SERVED!"),
+        )
+        if c is None or not (_has_method(c["tree"], ("pop",)) and _has_node(c["tree"], (ast.For, ast.While))):
+            return (False, "請以迴圈呼叫 queue.pop(0) 看診 k 次並輸出 Served: 病患，最後通報剩餘或 ALL SERVED!！")
+        ok1, out1, _ = _run_sandbox(c["tree"], "2\n")
+        l1 = [ln.strip() for ln in out1.splitlines() if ln.strip()]
+        ok2, out2, _ = _run_sandbox(c["tree"], "3\n")
+        l2 = [ln.strip() for ln in out2.splitlines() if ln.strip()]
+        cond1 = (ok1 and len(l1) == 3 and l1[0] == "Served: Patient 1" and l1[1] == "Served: Patient 2"
+                 and l1[2] in ("Remaining: ['Patient 3']", "['Patient 3']"))
+        cond2 = (ok2 and l2 == ["Served: Patient 1", "Served: Patient 2", "Served: Patient 3", "ALL SERVED!"])
+        if not (cond1 and cond2):
+            return (False, "FIFO 叫號模擬不符：請依序 pop(0) 印出 Served，有剩餘印剩餘串列、清空印 ALL SERVED!！")
+        return (True, "佇列首位 queue.pop(0) 移出與狀態通報完全正確！")
+
+    def _chk_833_chal(g):
+        c = _find_by_tag_or_fallback(
+            "保持遞增之排序插入模擬",
+            lambda c: ("sorted_list" in c["top_names"] and _has_method(c["tree"], ("insert",)))
+            or (_has_method(c["tree"], ("insert",)) and _has_method(c["tree"], ("append",))
+                and not _has_method(c["tree"], ("pop", "reverse"))),
+        )
+        if c is None or not _has_method(c["tree"], ("insert",)):
+            return (False, "請找出首個大於 ins_num 的位置進行 insert(i, ins_num)，維持遞增並印出！")
+        cases = [("25\n", "10 20 25 30 40"), ("5\n", "5 10 20 30 40"), ("50\n", "10 20 30 40 50")]
+        for inp, exp in cases:
+            ok, out, _ = _run_sandbox(c["tree"], inp)
+            if not ok or out.strip() != exp:
+                return (False, "排序插入結果不符，請檢查頭、中、尾三種插入位置！")
+        return (True, "遞增排序位置尋找與 insert(i, x) 插入完全正確！")
+
+    def _chk_834_chal(g):
+        c = _find_by_tag_or_fallback(
+            "重複值全數連根拔起",
+            lambda c: ("twos_bag" in c["top_names"] and _has_method(c["tree"], ("remove",)))
+            or (_has_method(c["tree"], ("remove",)) and _has_node(c["tree"], (ast.For, ast.While))),
+        )
+        if c is None or not (_has_method(c["tree"], ("remove",)) and _has_node(c["tree"], (ast.For, ast.While))):
+            return (False, "請使用 while 2 in twos_bag: 反覆呼叫 twos_bag.remove(2) 清理所有 2！")
+        cases = [
+            ({"twos_bag": [1, 2, 3, 2, 4, 2, 5]}, "[1, 3, 4, 5]"),
+            ({"twos_bag": [2, 2, 9, 2, 8]}, "[9, 8]"),
+        ]
+        for ov, exp in cases:
+            ok, out, _ = _run_with_overrides(c["tree"], ov)
+            if not ok or out.strip() != exp:
+                return (False, "清除結果不符，請確認串列中所有 2 都已移除！")
+        return (True, "while in 迴圈全數移除重複元素完全正確！")
+
+    def _chk_835_chal(g):
+        c = _find_by_tag_or_fallback(
+            "雙端操作模擬器",
+            lambda c: ("buffer" in c["top_names"] and _has_method(c["tree"], ("reverse",)))
+            or (_has_method(c["tree"], ("append",)) and _has_method(c["tree"], ("insert",))
+                and _has_method(c["tree"], ("pop",)) and _has_method(c["tree"], ("reverse",))),
+        )
+        if c is None or not (_has_method(c["tree"], ("append",)) and _has_method(c["tree"], ("insert",))
+                             and _has_method(c["tree"], ("pop",)) and _has_method(c["tree"], ("reverse",))
+                             and _has_node(c["tree"], ast.Starred)):
+            return (False, "請依序執行 append(40), insert(0, 0), pop(), reverse() 並以 print(*buffer) 印出！")
+        cases = [
+            ({"buffer": [10, 20, 30]}, "30 20 10 0"),
+            ({"buffer": [1, 2]}, "2 1 0"),
+        ]
+        for ov, exp in cases:
+            ok, out, _ = _run_with_overrides(c["tree"], ov)
+            if not ok or out.strip() != exp:
+                return (False, "四步操作結果不符，請確認順序為 append→insert→pop→reverse！")
+        return (True, "四大串列方法四部曲模擬輸出完全正確！")
 
     test_cases = [
-        # ----------------------------------------------------------------------
-        # 8-3-1 .append() 尾端動態追加元素 (共 20 分)
-        # ----------------------------------------------------------------------
-        ("8-3-1", "填空題", "呼叫 append 方法依序追加 (cllc_itms 包含 [100, 200])", 6, ("cllc_itms",),
-         lambda g: (
-             (True, "使用 .append(100) 與 .append(200) 動態追加成功！")
-             if g.get("cllc_itms") == [100, 200] or
-                ("cllc_itms.append(100)" in history_clean and "cllc_itms.append(200)" in history_clean)
-             else (False, "請在 8-3-1 填空題空格填入方法名稱 append！")
+        # 8-3-1
+        ("8-3-1", "範例題", ".append() 追加元素範例 (demo_cart, demo_evens)", 5, ("demo_cart", "demo_evens"),
+         lambda g: _demo_check(
+             {"demo_cart", "demo_evens"},
+             lambda ns: ns.get("demo_cart") == ["Apple", "Banana", "Milk"] and ns.get("demo_evens") == [2, 4, 6, 8, 10],
+             "已成功執行 8-3-1 範例程式！",
+             "請點擊 8-3-1 範例儲存格的『▶ 播放鍵』執行！"
          )),
+        ("8-3-1", "填空題", "呼叫 append 方法依序追加 (cllc_itms)", 5, ("cllc_itms",), _chk_831_fill),
+        ("8-3-1", "練習題", "及格名單過濾收集器 (passed_list.append)", 5, (), _chk_831_prac),
+        ("8-3-1", "挑戰題", "3 的倍數收集生成器 (multiples.append)", 5, (), _chk_831_chal),
 
-        ("8-3-1", "練習題", "及格名單過濾收集器 (passed_list.append(score))", 9, (),
-         lambda g: (
-             (True, "及格分數 append 收集與 print(*passed_list) 輸出正確！")
-             if (".append(" in history_str and ">= 60" in history_str and "print(*" in history_str) or
-                ("85 90" in history_str or "70 60 100" in history_str)
-             else (False, "請讀入 rows83 筆成績，若 >= 60 則 append 進 passed_list 並以 print(*passed_list) 印出！")
+        # 8-3-2
+        ("8-3-2", "範例題", ".pop() 彈出元素範例 (demo_tplt, demo_bplt, demo_stack)", 5, ("demo_tplt", "demo_bplt", "demo_stack"),
+         lambda g: _demo_check(
+             {"demo_tplt", "demo_bplt", "demo_stack"},
+             lambda ns: (ns.get("demo_tplt") == "Plate 3"
+                         and ns.get("demo_bplt") == "Plate 1"
+                         and ns.get("demo_stack") == ["Plate 2"]),
+             "已成功執行 8-3-2 範例程式！",
+             "請點擊 8-3-2 範例儲存格的『▶ 播放鍵』執行！"
          )),
+        ("8-3-2", "填空題", "呼叫 pop() 彈出末端元素 (last_item, nums)", 5, ("last_item", "nums"), _chk_832_fill),
+        ("8-3-2", "練習題", "堆疊出牌模擬器 (cards.pop())", 5, (), _chk_832_prac),
+        ("8-3-2", "挑戰題", "FIFO 佇列模擬器 (queue.pop(0) 叫號看診)", 5, (), _chk_832_chal),
 
-        ("8-3-1", "挑戰題", "3 的倍數收集生成器 (multiples.append(i))", 5, (),
-         lambda g: (
-             (True, "迴圈中倍數過濾與 append 收集正確！")
-             if ("% 3 == 0" in history_str and ".append(" in history_str) or
-                ("3 6 9" in history_str)
-             else (False, "請走訪 1 到 n，將 3 的倍數 append 入串列中並印出！")
+        # 8-3-3
+        ("8-3-3", "範例題", ".insert() 指定位置插入範例 (demo_queue)", 5, ("demo_queue",),
+         lambda g: _demo_check(
+             {"demo_queue"},
+             lambda ns: ns.get("demo_queue") == ["Alice", "Bob", "Charlie", "David"],
+             "已成功執行 8-3-3 範例程式！",
+             "請點擊 8-3-3 範例儲存格的『▶ 播放鍵』執行！"
          )),
+        ("8-3-3", "填空題", "呼叫 insert(1, 20) 完成中間插入 (ns083)", 5, ("ns083",), _chk_833_fill),
+        ("8-3-3", "練習題", "哨兵隊長加頂儀 (sentry3.insert(0, 0))", 5, (), _chk_833_prac),
+        ("8-3-3", "挑戰題", "保持遞增之排序插入模擬 (sorted_list.insert)", 5, (), _chk_833_chal),
 
-        # ----------------------------------------------------------------------
-        # 8-3-2 .pop() 元素彈出與提取 (共 20 分)
-        # ----------------------------------------------------------------------
-        ("8-3-2", "填空題", "呼叫 pop() 彈出末端元素 (last_item == 30)", 6, ("last_item", "nums"),
-         lambda g: (
-             (True, "使用 .pop() 成功彈出並保存末端元素！")
-             if (g.get("last_item") == 30 and g.get("nums") == [10, 20]) or
-                ("nums.pop()" in history_clean)
-             else (False, "請在 8-3-2 填空題空格填入方法名稱 pop！")
+        # 8-3-4
+        ("8-3-4", "範例題", ".remove() 依值刪除範例 (demo_itms)", 5, ("demo_itms",),
+         lambda g: _demo_check(
+             {"demo_itms"},
+             lambda ns: ns.get("demo_itms") == ["Sword", "Potion", "Shield"],
+             "已成功執行 8-3-4 範例程式！",
+             "請點擊 8-3-4 範例儲存格的『▶ 播放鍵』執行！"
          )),
+        ("8-3-4", "填空題", "呼叫 remove('Bob') 移除名冊成員", 5, ("members",), _chk_834_fill),
+        ("8-3-4", "練習題", "瑕疵品批號剔除器 (batches.remove)", 5, (), _chk_834_prac),
+        ("8-3-4", "挑戰題", "重複值全數連根拔起 (twos_bag.remove(2))", 5, (), _chk_834_chal),
 
-        ("8-3-2", "練習題", "堆疊出牌模擬器 (cards.pop() 與 Remaining 顯示)", 9, (),
-         lambda g: (
-             (True, "兩回合 cards.pop() 出牌與剩餘牌組輸出正確！")
-             if ("cards.pop()" in history_clean and "Play card:" in history_str and "Remaining:" in history_str) or
-                ("Diamond Q" in history_str and "Spade A" in history_str)
-             else (False, "請連續呼叫 cards.pop() 出牌兩次，依序印出出的牌與剩餘牌組！")
+        # 8-3-5
+        ("8-3-5", "範例題", ".reverse() 原地反轉範例 (demo_ns083)", 5, ("demo_ns083",),
+         lambda g: _demo_check(
+             {"demo_ns083"},
+             lambda ns: ns.get("demo_ns083") == [5, 4, 3, 2, 1],
+             "已成功執行 8-3-5 範例程式！",
+             "請點擊 8-3-5 範例儲存格的『▶ 播放鍵』執行！"
          )),
-
-        ("8-3-2", "挑戰題", "FIFO 佇列模擬器 (queue.pop(0) 叫號看診)", 5, (),
-         lambda g: (
-             (True, "佇列首位 queue.pop(0) 移出與狀態通報正確！")
-             if ("queue.pop(0)" in history_clean and "Served:" in history_str) or
-                ("Patient 1" in history_str and "Patient 2" in history_str)
-             else (False, "請以迴圈呼叫 queue.pop(0) 看診 k 次並輸出服務病患！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 8-3-3 .insert(idx, val) 指定位置插入 (共 20 分)
-        # ----------------------------------------------------------------------
-        ("8-3-3", "填空題", "呼叫 insert(1, 20) 完成中間插入", 6, ("nums",),
-         lambda g: (
-             (True, "使用 .insert(1, 20) 插入指定位置成功！")
-             if g.get("nums") == [10, 20, 30] or
-                ("nums.insert(1,20)" in history_clean or "nums.insert(1, 20)" in history_str)
-             else (False, "請在 8-3-3 填空題空格填入方法名稱 insert！")
-         )),
-
-        ("8-3-3", "練習題", "哨兵隊長加頂儀 (sentry3.insert(0, 0))", 9, (),
-         lambda g: (
-             (True, "最前端哨兵 sentry3.insert(0, 0) 插入輸出正確！")
-             if ("insert(0, 0)" in history_str or "insert(0,0)" in history_clean) or
-                ("[0, 5, 10, 15]" in history_str or "[0, 99, 88, 77]" in history_str)
-             else (False, "請讀入 3 個整數存入 sentry3，並使用 sentry3.insert(0, 0) 在首位插入哨兵 0！")
-         )),
-
-        ("8-3-3", "挑戰題", "保持遞增之排序插入模擬 (sorted_list.insert(i, ins_num))", 5, (),
-         lambda g: (
-             (True, "遞增排序位置尋找與 insert(i, x) 插入正確！")
-             if (".insert(" in history_str and ("append(" in history_str or "break" in history_str)) or
-                ("10 20 25 30 40" in history_str)
-             else (False, "請找出首個大於 ins_num 的位置進行 insert(i, ins_num) 保持數列遞增！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 8-3-4 .remove(val) 依數值精準刪除 (共 20 分)
-        # ----------------------------------------------------------------------
-        ("8-3-4", "填空題", "呼叫 remove('Bob') 移除名冊成員", 6, ("members",),
-         lambda g: (
-             (True, "使用 .remove('Bob') 精準移除元素成功！")
-             if g.get("members") == ["Alice", "Charlie"] or
-                ('members.remove("Bob")' in history_clean or "members.remove('Bob')" in history_clean)
-             else (False, "請在 8-3-4 填空題空格填入方法名稱 remove！")
-         )),
-
-        ("8-3-4", "練習題", "瑕疵品批號剔除器 (if in 檢查搭配 batches.remove)", 9, (),
-         lambda g: (
-             (True, "瑕疵批號 in 存在檢查與 .remove() 剔除正確！")
-             if ("in batches" in history_str and "batches.remove(" in history_str and "NOT FOUND" in history_str) or
-                ("101 202 404 505" in history_str or "NOT FOUND" in history_str)
-             else (False, "請檢查 defect_batch 是否在 batches 中，存在則 remove 否則印出 NOT FOUND！")
-         )),
-
-        ("8-3-4", "挑戰題", "重複值全數連根拔起 (while 2 in twos_bag: twos_bag.remove(2))", 5, (),
-         lambda g: (
-             (True, "while in 迴圈全數移除重複元素完全正確！")
-             if ("while 2 in twos_bag:" in history_str or "while 2 in twos_bag" in history_str or "while2intwos_bag:" in history_clean) or
-                ("[1, 3, 4, 5]" in history_str)
-             else (False, "請使用 while 2 in twos_bag: 反覆呼叫 twos_bag.remove(2) 清理所有 2！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 8-3-5 .reverse() 原地就地反轉 (共 20 分)
-        # ----------------------------------------------------------------------
-        ("8-3-5", "填空題", "呼叫 reverse() 原地反轉 (letters == ['C', 'B', 'A'])", 6, ("letters",),
-         lambda g: (
-             (True, "呼叫 .reverse() 完成原地就地反轉！")
-             if g.get("letters") == ["C", "B", "A"] or
-                ("letters.reverse()" in history_clean)
-             else (False, "請在 8-3-5 填空題空格填入方法名稱 reverse！")
-         )),
-
-        ("8-3-5", "練習題", "逆序倒數就地計時器 (countdown.reverse())", 9, (),
-         lambda g: (
-             (True, "countdown.reverse() 就地反轉與 print(*countdown) 輸出正確！")
-             if ("countdown.reverse()" in history_clean and "print(*countdown)" in history_clean) or
-                ("4 3 2 1" in history_str or "40 30 20 10" in history_str)
-             else (False, "請使用 countdown.reverse() 進行原地反轉並以 print(*countdown) 印出！")
-         )),
-
-        ("8-3-5", "挑戰題", "雙端操作模擬器 (append, insert, pop, reverse)", 5, (),
-         lambda g: (
-             (True, "四大串列方法四部曲模擬輸出正確！")
-             if (".append(" in history_str and ".insert(" in history_str and ".pop(" in history_str and ".reverse(" in history_str) or
-                ("30 20 10 0" in history_str)
-             else (False, "請依序執行 append, insert, pop, reverse 四步操作並印出結果！")
-         ))
+        ("8-3-5", "填空題", "呼叫 reverse() 原地反轉 (letters)", 5, ("letters",), _chk_835_fill),
+        ("8-3-5", "練習題", "逆序倒數就地計時器 (countdown.reverse())", 5, (), _chk_835_prac),
+        ("8-3-5", "挑戰題", "雙端操作模擬器 (append, insert, pop, reverse)", 5, (), _chk_835_chal),
     ]
 
     pass_count = 0
@@ -340,8 +695,8 @@ def auto_grade_unit_8_3(env=None):
     print("=" * 72)
     print(" 📝 題目作答細項檢驗：")
     for lines in item_outputs:
-        for line in lines:
-            print(line)
+        for l in lines:
+            print(l)
     print("=" * 72)
 
     # 試算表姓名、學號用學生輸入原值。暱稱與 email 在本機填「本機測試」。
@@ -363,7 +718,6 @@ def auto_grade_unit_8_3(env=None):
     # --------------------------------------------------------------------------
     # 📡 雲端後台成績記錄（Google Apps Script 試算表 Webhook）
     # 欄位拆開送出。相同成績是否寫入由 Apps Script 判斷，這裡只讀回應。
-    # 鐵律：絕不產生任何本地日誌暫存檔。
     # --------------------------------------------------------------------------
     log_data = {
         "unit": "8-3",
@@ -424,7 +778,6 @@ def auto_grade_unit_8_3(env=None):
         print("\n💡 小技巧：若有題目顯示 ❌ 未通過，請回到上方對應題目的儲存格修改程式碼，")
         print("   並務必重新點擊該題的『▶ 播放鍵』執行，再回來執行此評分儲存格就可以刷新成績與紀錄囉！")
         print("=" * 72)
-
 
 # 執行評分
 auto_grade_unit_8_3()

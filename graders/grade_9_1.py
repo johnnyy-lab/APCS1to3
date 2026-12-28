@@ -550,29 +550,102 @@ def auto_grade_unit_9_1(env=None):
         return False, f"請使用 arr[-1][0] 與 arr[-1][-1] 相加並印出結果（預期 {expected}）！"
 
     def _check_916_chal(_g):
+        import copy
+
+        def _extract_neg_sub_info(sub_node):
+            """若 sub_node 形如 <Name>[-1][-1] 或 <Name>[-2][-2]，回傳 (name, idx_str)。"""
+            if not isinstance(sub_node, ast.Subscript):
+                return None
+            if not isinstance(sub_node.value, ast.Subscript):
+                return None
+            base_node = sub_node.value.value
+            if not isinstance(base_node, ast.Name):
+                return None
+            outer_txt = ast.unparse(sub_node.slice).replace(" ", "")
+            inner_txt = ast.unparse(sub_node.value.slice).replace(" ", "")
+            if inner_txt == "-1" and outer_txt == "-1":
+                return (base_node.id, "-1")
+            if inner_txt == "-2" and outer_txt == "-2":
+                return (base_node.id, "-2")
+            return None
+
+        def _matched_arr_names(tree_obj):
+            hits_m1 = set()
+            hits_m2 = set()
+            for node in ast.walk(tree_obj):
+                if isinstance(node, ast.Assign):
+                    for target_node in node.targets:
+                        for sub_node in ast.walk(target_node):
+                            info = _extract_neg_sub_info(sub_node)
+                            if info is None:
+                                continue
+                            arr_nm, idx_tag = info
+                            if idx_tag == "-1":
+                                hits_m1.add(arr_nm)
+                            else:
+                                hits_m2.add(arr_nm)
+            return sorted(hits_m1 & hits_m2)
+
         def _pred(c):
             if not (_has_sub_assign(c["tree"]) and _has_print_stmt(c["tree"])):
                 return False
-            if "[-1][-1]" not in c["clean"] or "[-2][-2]" not in c["clean"]:
-                return False
-            target_subs = set()
-            for node in ast.walk(c["tree"]):
-                if isinstance(node, ast.Assign):
-                    for t in node.targets:
-                        for sub in ast.walk(t):
-                            if isinstance(sub, ast.Subscript):
-                                target_subs.add(ast.unparse(sub).replace(" ", ""))
-            has_t1 = any(s.endswith("[-1][-1]") for s in target_subs)
-            has_t2 = any(s.endswith("[-2][-2]") for s in target_subs)
-            return has_t1 and has_t2
+            return bool(_matched_arr_names(c["tree"]))
+
         cell = _latest_cell(cells, _pred)
         sb = _run_cell_sandbox(cell)
         if sb is None or not sb["_lines"]:
             return False, "請在 9-1-6 挑戰題以負向索引交換 [-1][-1] 與 [-2][-2] 並印出這兩列！"
-        mats = [v for k, v in sb.items() if not k.startswith("_") and _is_2d_list(v) and len(v) >= 2 and len(v[0]) >= 2]
-        if not mats:
+
+        matched_arrs = _matched_arr_names(cell["tree"])
+        candidate_arrs = [
+            nm for nm in matched_arrs
+            if _is_2d_list(sb.get(nm)) and len(sb[nm]) >= 2 and len(sb[nm][0]) >= 2
+        ]
+        if not candidate_arrs:
             return False, "請宣告至少 2x2 的二維陣列並交換 [-1][-1] 與 [-2][-2]！"
-        return True, "負向索引元素對調交換與輸出正確！"
+
+        sentinel_m1 = 73939133
+        sentinel_m2 = 91827365
+        for arr_nm in candidate_arrs:
+            first_neg_idx = None
+            for stmt_idx, stmt_node in enumerate(cell["tree"].body):
+                found_here = False
+                for sub_node in ast.walk(stmt_node):
+                    info = _extract_neg_sub_info(sub_node)
+                    if info is not None and info[0] == arr_nm:
+                        found_here = True
+                        break
+                if found_here:
+                    first_neg_idx = stmt_idx
+                    break
+            if first_neg_idx is None or first_neg_idx == 0:
+                continue
+
+            tree_copy = copy.deepcopy(cell["tree"])
+            inj_m1 = ast.parse(f"{arr_nm}[-1][-1] = {sentinel_m1}").body[0]
+            inj_m2 = ast.parse(f"{arr_nm}[-2][-2] = {sentinel_m2}").body[0]
+            tree_copy.body.insert(first_neg_idx, inj_m2)
+            tree_copy.body.insert(first_neg_idx, inj_m1)
+            ast.fix_missing_locations(tree_copy)
+
+            sb2 = _run_cell_sandbox({"tree": tree_copy})
+            if sb2 is None:
+                continue
+            mat_after = sb2.get(arr_nm)
+            out2 = sb2["_stdout"]
+            if (
+                _is_2d_list(mat_after)
+                and len(mat_after) >= 2
+                and len(mat_after[-1]) >= 2
+                and len(mat_after[-2]) >= 2
+                and mat_after[-1][-1] == sentinel_m2
+                and mat_after[-2][-2] == sentinel_m1
+                and str(sentinel_m2) in out2
+                and str(sentinel_m1) in out2
+            ):
+                return True, "負向索引元素對調交換與輸出正確！"
+
+        return False, "未偵測到兩格數值確實對調交換，請確認使用 tuple 交換或暫存變數交換 [-1][-1] 與 [-2][-2] 並印出結果！"
 
     # 題目檢驗清單：v2 新制 24 題（範例 25 + 填空 25 + 練習 25 + 挑戰 25 = 100）
     test_cases = [

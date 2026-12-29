@@ -659,46 +659,96 @@ def auto_grade_unit_6_2(env=None):
     # --- 挑戰題 (8 題：4 + 7*3 = 25) ---
     def _chk_621_chal(g):
         c = _find_by_tag_or_fallback("平方和累加大挑戰", lambda c: _has_node(c["tree"], ast.For) and "total_square" in c["top_names"])
-        has_sq = c is not None and any(
+        if c is None or "sq_lim" not in c["top_names"]:
+            return (False, "請宣告 sq_lim = 5 並以 for 迴圈累加 1^2 + ... + sq_lim^2 至 total_square！")
+        uses_sq_lim = any(
+            isinstance(n, ast.Name) and n.id == "sq_lim"
+            for loop in ast.walk(c["tree"]) if isinstance(loop, ast.For)
+            for n in ast.walk(loop.iter)
+        )
+        has_sq = any(
             isinstance(n, ast.BinOp) and isinstance(n.op, (ast.Pow, ast.Mult))
             for loop in ast.walk(c["tree"]) if isinstance(loop, ast.For)
             for n in ast.walk(loop)
         )
-        if c is None or not (_has_node(c["tree"], ast.For) and _has_accum_in_loop(c["tree"], "total_square") and has_sq):
-            return (False, "請以 for 迴圈累加平方運算計算 1^2 + ... + 5^2 並輸出 55！")
+        if not (uses_sq_lim and _has_accum_in_loop(c["tree"], "total_square") and has_sq):
+            return (False, "請在 for 迴圈範圍中使用 sq_lim 並累加平方運算至 total_square！")
         ok, out, ns = _run_with_overrides(c["tree"], {})
-        if not (ok and ns.get("total_square") == 55 and "55" in out):
-            return (False, "請確認 total_square == 55 並輸出！")
-        if "sq_lim" in c["top_names"]:
-            ok2, _, ns2 = _run_with_overrides(c["tree"], {"sq_lim": 3})
-            if not (ok2 and ns2.get("total_square") == 14):
-                return (False, "請依 sq_lim 動態計算平方和（sq_lim=3 時應為 14）！")
-        return (True, "前 5 個整數平方和計算正確 (55)！")
+        ok2, _, ns2 = _run_with_overrides(c["tree"], {"sq_lim": 3})
+        if ok and ns.get("total_square") == 55 and "55" in out and ok2 and ns2.get("total_square") == 14:
+            return (True, "前 5 個整數平方和雙測資計算正確 (55 / 14)！")
+        return (False, "請確認預設 sq_lim=5 得 55 並輸出，且 sq_lim=3 時得 14！")
 
     def _chk_622_chal(g):
         c = _find_by_tag_or_fallback("字母出現頻率統計挑戰", lambda c: _has_node(c["tree"], ast.For) and "count_a" in c["top_names"])
-        if c is None or not (_has_node(c["tree"], ast.For) and _has_accum_in_loop(c["tree"], "count_a")):
-            return (False, "請使用 for 迴圈走訪 text 並在迴圈內累加 count_a！")
-        if "text" in c["top_names"]:
-            ok1, out1, ns1 = _run_with_overrides(c["tree"], {"text": "ABRACADABRA"})
-            ok2, _, ns2 = _run_with_overrides(c["tree"], {"text": "BANANA"})
-            if ok1 and ns1.get("count_a") == 5 and "5" in out1 and ok2 and ns2.get("count_a") == 3:
-                return (True, "字母 'A' 出現次數統計雙測資通過！")
-            return (False, "請確認 'ABRACADABRA' 得 5、'BANANA' 得 3！")
-        ok, out, ns = _run_with_overrides(c["tree"], {})
-        if ok and ns.get("count_a") == 5 and "5" in out:
-            return (True, "字母 'A' 出現次數統計正確 (5)！")
-        return (False, "請確認 count_a == 5 並輸出！")
+        if c is None or "text" not in c["top_names"]:
+            return (False, "請宣告 text 並以 for 迴圈走訪 text 累加 count_a！")
+        iters_text = any(
+            isinstance(loop, ast.For) and isinstance(loop.iter, ast.Name) and loop.iter.id == "text"
+            for loop in ast.walk(c["tree"])
+        )
+        if not (iters_text and _has_accum_in_loop(c["tree"], "count_a")):
+            return (False, "請使用 for ... in text: 走訪變數 text 並在迴圈內累加 count_a！")
+        ok1, out1, ns1 = _run_with_overrides(c["tree"], {"text": "ABRACADABRA"})
+        ok2, _, ns2 = _run_with_overrides(c["tree"], {"text": "BANANA"})
+        if ok1 and ns1.get("count_a") == 5 and "5" in out1 and ok2 and ns2.get("count_a") == 3:
+            return (True, "字母 'A' 出現次數統計雙測資通過！")
+        return (False, "請確認 'ABRACADABRA' 得 5、'BANANA' 得 3！")
 
     def _chk_623_chal(g):
         c = _find_by_tag_or_fallback("2 的次方倍增累乘模擬", lambda c: _has_node(c["tree"], ast.For) and "power_val" in c["top_names"])
         if c is None or not _has_node(c["tree"], ast.For):
             return (False, "請用累乘器執行 8 次乘以 2 算出 256！")
-        has_pow = any(isinstance(n, ast.BinOp) and isinstance(n.op, ast.Pow) for n in ast.walk(c["tree"]))
-        if has_pow:
+        if any(isinstance(n, ast.BinOp) and isinstance(n.op, ast.Pow) for n in ast.walk(c["tree"])):
             return (False, "本題要求使用累乘器模式，請勿使用 ** 次方運算子！")
-        if not _has_doubling_in_loop(c["tree"], "power_val"):
-            return (False, "請在 for 迴圈內對 power_val 執行累乘或倍增更新！")
+
+        def _is_pv_name(n):
+            return isinstance(n, ast.Name) and n.id == "power_val"
+
+        def _is_int_const(n, val):
+            return isinstance(n, ast.Constant) and type(n.value) is int and n.value == val
+
+        def _targets_pv(stmt):
+            if isinstance(stmt, ast.Assign):
+                return any(_is_pv_name(x) for t in stmt.targets for x in ast.walk(t))
+            if isinstance(stmt, (ast.AugAssign, ast.AnnAssign)):
+                return any(_is_pv_name(x) for x in ast.walk(stmt.target))
+            return False
+
+        # 頂層檢查：第一個 for 之前必須有 power_val = 1，且頂層不得有其他對 power_val 的賦值
+        first_for_idx = next((i for i, st in enumerate(c["tree"].body) if isinstance(st, ast.For)), -1)
+        if first_for_idx < 1:
+            return (False, "請在 for 迴圈前先宣告 power_val = 1！")
+        top_pv_writes = [(i, st) for i, st in enumerate(c["tree"].body) if _targets_pv(st)]
+        if len(top_pv_writes) != 1 or top_pv_writes[0][0] >= first_for_idx:
+            return (False, "頂層僅能有一次 power_val = 1 初始化，且須位於 for 迴圈前！")
+        init_stmt = top_pv_writes[0][1]
+        if not (isinstance(init_stmt, ast.Assign) and len(init_stmt.targets) == 1 and _is_pv_name(init_stmt.targets[0]) and _is_int_const(init_stmt.value, 1)):
+            return (False, "請將 power_val 初始值設定為 1！")
+
+        # 迴圈內對 power_val 的每一次寫入都只接受四種合法形態
+        def _is_valid_loop_write(stmt):
+            if isinstance(stmt, ast.AugAssign) and _is_pv_name(stmt.target):
+                if isinstance(stmt.op, ast.Mult) and _is_int_const(stmt.value, 2):
+                    return True
+                if isinstance(stmt.op, ast.Add) and _is_pv_name(stmt.value):
+                    return True
+                return False
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and _is_pv_name(stmt.targets[0]):
+                v = stmt.value
+                if isinstance(v, ast.BinOp) and isinstance(v.op, ast.Mult):
+                    return (_is_pv_name(v.left) and _is_int_const(v.right, 2)) or (_is_int_const(v.left, 2) and _is_pv_name(v.right))
+                if isinstance(v, ast.BinOp) and isinstance(v.op, ast.Add):
+                    return _is_pv_name(v.left) and _is_pv_name(v.right)
+                return False
+            return False
+
+        loop_pv_writes = [
+            n for loop in ast.walk(c["tree"]) if isinstance(loop, ast.For)
+            for n in ast.walk(loop) if _targets_pv(n)
+        ]
+        if not loop_pv_writes or not all(_is_valid_loop_write(st) for st in loop_pv_writes):
+            return (False, "請在 for 迴圈內以 *= 2、+= power_val、power_val = power_val * 2 或 power_val + power_val 更新！")
         ok, out, ns = _run_with_overrides(c["tree"], {})
         if ok and ns.get("power_val") == 256 and "256" in out:
             return (True, "累乘器計算 2^8 = 256 正確！")
@@ -706,22 +756,23 @@ def auto_grade_unit_6_2(env=None):
 
     def _chk_624_chal(g):
         c = _find_by_tag_or_fallback("絕對差距條件加總大挑戰", lambda c: _has_node(c["tree"], ast.For) and "total_far" in c["top_names"])
-        if c is None or not (
-            _has_node(c["tree"], ast.For)
-            and _has_call_in_loop(c["tree"], "abs")
-            and _has_accum_in_loop(c["tree"], "total_far")
-        ):
-            return (False, "請在 for 迴圈內使用 abs(num - center) > 5 累加進 total_far 並輸出！")
-        if "center" in c["top_names"]:
-            ok1, out1, ns1 = _run_with_overrides(c["tree"], {"center": 10})
-            ok2, _, ns2 = _run_with_overrides(c["tree"], {"center": 5})
-            if ok1 and ns1.get("total_far") == 100 and "100" in out1 and ok2 and ns2.get("total_far") == 155:
-                return (True, "絕對差距條件加總雙測資通過！")
-            return (False, "請確認 center=10 得 100、center=5 得 155！")
-        ok, out, ns = _run_with_overrides(c["tree"], {})
-        if ok and ns.get("total_far") == 100 and "100" in out:
-            return (True, "絕對差距條件加總正確 (100)！")
-        return (False, "請確認 total_far == 100 並輸出！")
+        if c is None or "center" not in c["top_names"]:
+            return (False, "請宣告 center 並在 for 迴圈內以 abs(num - center) > 5 累加 total_far！")
+        uses_center_in_abs = any(
+            isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Name)
+            and n.func.id == "abs"
+            and any(isinstance(x, ast.Name) and x.id == "center" for arg in n.args for x in ast.walk(arg))
+            for loop in ast.walk(c["tree"]) if isinstance(loop, ast.For)
+            for n in ast.walk(loop)
+        )
+        if not (uses_center_in_abs and _has_accum_in_loop(c["tree"], "total_far")):
+            return (False, "請在 for 迴圈內的 abs(...) 中使用變數 center 並累加至 total_far！")
+        ok1, out1, ns1 = _run_with_overrides(c["tree"], {"center": 10})
+        ok2, _, ns2 = _run_with_overrides(c["tree"], {"center": 5})
+        if ok1 and ns1.get("total_far") == 100 and "100" in out1 and ok2 and ns2.get("total_far") == 155:
+            return (True, "絕對差距條件加總雙測資通過！")
+        return (False, "請確認 center=10 得 100、center=5 得 155！")
 
     def _chk_625_chal(g):
         c = _find_by_tag_or_fallback("奇數平均值與浮點格式化輸出", lambda c: _has_node(c["tree"], ast.For) and "N" in c["top_names"])
@@ -735,26 +786,33 @@ def auto_grade_unit_6_2(env=None):
 
     def _chk_626_chal(g):
         c = _find_by_tag_or_fallback("餘數極值雙向探測", lambda c: _has_node(c["tree"], ast.For) and {"max_r", "min_r"} <= c["top_names"])
-        if c is None or not (
-            _has_node(c["tree"], ast.For)
-            and _has_mod_in_loop(c["tree"])
-            and _has_update_in_loop(c["tree"], "max_r")
-            and _has_update_in_loop(c["tree"], "min_r")
+        if c is None or "base" not in c["top_names"]:
+            return (False, "請宣告 base 並在 for 迴圈內以 % base 動態維護 max_r 與 min_r！")
+        uses_mod_base = any(
+            isinstance(n, ast.BinOp) and isinstance(n.op, ast.Mod) and isinstance(n.right, ast.Name) and n.right.id == "base"
+            for loop in ast.walk(c["tree"]) if isinstance(loop, ast.For)
+            for n in ast.walk(loop)
+        )
+        def _has_real_update(var_name):
+            for loop in ast.walk(c["tree"]):
+                if isinstance(loop, ast.For):
+                    for n in ast.walk(loop):
+                        if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == var_name for t in n.targets):
+                            if not (isinstance(n.value, ast.Name) and n.value.id == var_name):
+                                return True
+                        if isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Name) and n.target.id == var_name:
+                            return True
+            return False
+        if not (uses_mod_base and _has_real_update("max_r") and _has_real_update("min_r")):
+            return (False, "請在 for 迴圈內計算 (k * 17) % base（不可寫死常數）並動態更新 max_r 與 min_r！")
+        ok1, out1, ns1 = _run_with_overrides(c["tree"], {"base": 13})
+        ok2, _, ns2 = _run_with_overrides(c["tree"], {"base": 7})
+        if (
+            ok1 and ns1.get("max_r") == 12 and ns1.get("min_r") == 0 and "12" in out1 and "0" in out1
+            and ok2 and ns2.get("max_r") == 6 and ns2.get("min_r") == 0
         ):
-            return (False, "請在 for 迴圈內計算 (k*17)%base 並動態維護 max_r 與 min_r！")
-        if "base" in c["top_names"]:
-            ok1, out1, ns1 = _run_with_overrides(c["tree"], {"base": 13})
-            ok2, _, ns2 = _run_with_overrides(c["tree"], {"base": 7})
-            if (
-                ok1 and ns1.get("max_r") == 12 and ns1.get("min_r") == 0 and "12" in out1 and "0" in out1
-                and ok2 and ns2.get("max_r") == 6 and ns2.get("min_r") == 0
-            ):
-                return (True, "餘數極值雙向探測雙測資通過！")
-            return (False, "請確認 base=13 得 (12, 0)、base=7 得 (6, 0)！")
-        ok, out, ns = _run_with_overrides(c["tree"], {})
-        if ok and ns.get("max_r") == 12 and ns.get("min_r") == 0 and "12" in out and "0" in out:
-            return (True, "餘數極值雙向探測正確 (max=12, min=0)！")
-        return (False, "請確認算出 max_r = 12 與 min_r = 0 並輸出！")
+            return (True, "餘數極值雙向探測雙測資通過！")
+        return (False, "請確認 base=13 得 (12, 0)、base=7 得 (6, 0)！")
 
     def _chk_627_chal(g):
         c = _find_by_tag_or_fallback("動態最高分探測", lambda c: _has_node(c["tree"], ast.For) and _has_call_name(c["tree"], "input") and "pass_count" not in c["top_names"] and "final_score" not in c["top_names"] and not _has_str_lit(c["tree"], "Range:"))

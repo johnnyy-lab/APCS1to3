@@ -635,20 +635,36 @@ def auto_grade_unit_6_1(env=None):
         c = _find_by_tag_or_fallback("攝氏轉華氏溫度對照表", lambda c: _has_node(c["tree"], ast.For) and {"c_start", "c_end"} <= c["top_names"])
         if c is None or not _has_node(c["tree"], ast.For):
             return (False, "請設定 c_start = 20, c_end = 25 並輸出攝氏轉華氏對照表！")
-        for cs, ce in ((20, 25), (0, 5)):
-            ok, out, _ = _run_with_overrides(c["tree"], {"c_start": cs, "c_end": ce})
-            if not ok or not all(str(int(c_v * 9 / 5 + 32)) in out for c_v in range(cs, ce + 1)):
-                return (False, f"當區間 [{cs}, {ce}] 時攝氏轉華氏對照表輸出不符！")
-        return (True, "攝氏轉華氏溫度對照表雙測資計算正確！")
+        ok1, out1, _ = _run_with_overrides(c["tree"], {"c_start": 20, "c_end": 25})
+        ok2, out2, _ = _run_with_overrides(c["tree"], {"c_start": 0, "c_end": 5})
+        s1 = {"68", "69", "71", "73", "75", "77"}
+        s2 = {"32", "33", "35", "37", "39", "41"}
+        nums1 = set(re.findall(r"\d+", out1))
+        nums2 = set(re.findall(r"\d+", out2))
+        if ok1 and s1 <= nums1 and nums1.isdisjoint(s2) and ok2 and s2 <= nums2 and nums2.isdisjoint(s1):
+            return (True, "攝氏轉華氏溫度對照表雙測資計算正確！")
+        return (False, "請依 c_start、c_end 動態計算攝氏轉華氏並僅輸出該區間結果！")
 
     def _chk_615_chal(g):
         c = _find_by_tag_or_fallback("三位數跳步特訓", lambda c: _has_node(c["tree"], ast.For) and _has_range_call(c["tree"], arity=3) and "100" in c["clean"] and "180" in c["clean"])
-        if c is None or not (
-            _has_range_call(c["tree"], arity=3)
-            and _has_call_in_loop(c["tree"], "print")
-            and _has_mod_in_loop(c["tree"], 10)
-        ):
+        if c is None or not (_has_range_call(c["tree"], arity=3) and _has_call_in_loop(c["tree"], "print")):
             return (False, "請使用三參數 range(100, 180, 15) 並在迴圈內印出數值及 % 10 餘數！")
+        has_valid_mod = False
+        for loop in ast.walk(c["tree"]):
+            if isinstance(loop, ast.For) and isinstance(loop.target, ast.Name):
+                mods = [
+                    n for n in ast.walk(loop)
+                    if isinstance(n, ast.BinOp)
+                    and isinstance(n.op, ast.Mod)
+                    and isinstance(n.right, ast.Constant)
+                    and n.right.value == 10
+                    and type(n.right.value) is int
+                ]
+                if mods and all(isinstance(m.left, ast.Name) and m.left.id == loop.target.id for m in mods):
+                    has_valid_mod = True
+                    break
+        if not has_valid_mod:
+            return (False, "請在 for 迴圈內以迴圈變數對 10 取餘數（例如 num % 10），不可寫常數 0 % 10！")
         ok, out, _ = _run_with_overrides(c["tree"], {})
         if ok and all(str(v) in out for v in range(100, 180, 15)):
             return (True, "三位數跳步與餘數輸出正確！")

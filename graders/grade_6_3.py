@@ -654,20 +654,48 @@ def auto_grade_unit_6_3(env=None):
 
     def _chk_635_chal(g):
         c = _find_by_tag_or_fallback("196 演算法雛形", lambda c: _has_node(c["tree"], ast.While) and "rounds" in c["top_names"])
-        if c is None or not (
-            _has_node(c["tree"], ast.While)
-            and _has_accum_in_loop(c["tree"], "rounds")
-            and _has_reverse_in_while(c["tree"])
-        ):
-            return (False, "請以 while 迴圈實作反轉相加直到產生回文數，並在迴圈內累加 rounds！")
-        ok, out, ns = _run_with_overrides(c["tree"], {})
-        if not (ok and ns.get("rounds") == 4 and "4884" in out):
-            return (False, "請確認 rounds == 4 且輸出最終回文數 4884！")
-        if "start_n" in c["top_names"]:
-            ok2, out2, ns2 = _run_with_overrides(c["tree"], {"start_n": 56})
-            if not (ok2 and ns2.get("rounds") == 1 and "121" in out2):
-                return (False, "請依 start_n 動態計算（start_n=56 應得 1 輪與 121）！")
-        return (True, "196 演算法雛形迭代回文正確 (4 輪, 4884)！")
+        if c is None or "start_n" not in c["top_names"]:
+            return (False, "請宣告 start_n = 78 並以 while 迴圈實作反轉相加直到產生回文數！")
+
+        def _has_active_while_with_rev_and_rounds(tree):
+            for loop in ast.walk(tree):
+                if not isinstance(loop, ast.While):
+                    continue
+                if isinstance(loop.test, ast.Constant) and not loop.test.value:
+                    continue
+                body_nodes = [n for st in loop.body for n in ast.walk(st)]
+                has_rounds = any(
+                    (isinstance(n, ast.AugAssign) and isinstance(n.op, ast.Add) and isinstance(n.target, ast.Name) and n.target.id == "rounds")
+                    or (isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "rounds" for t in n.targets)
+                        and isinstance(n.value, ast.BinOp) and isinstance(n.value.op, ast.Add)
+                        and any(isinstance(x, ast.Name) and x.id == "rounds" for x in ast.walk(n.value)))
+                    for n in body_nodes
+                )
+                has_mod = any(isinstance(n, ast.BinOp) and isinstance(n.op, ast.Mod) for n in body_nodes)
+                has_fd = any(
+                    (isinstance(n, ast.BinOp) and isinstance(n.op, ast.FloorDiv))
+                    or (isinstance(n, ast.AugAssign) and isinstance(n.op, ast.FloorDiv))
+                    for n in body_nodes
+                )
+                has_slice = any(
+                    isinstance(n, ast.Slice) and n.step is not None and (
+                        (isinstance(n.step, ast.Constant) and n.step.value == -1)
+                        or (isinstance(n.step, ast.UnaryOp) and isinstance(n.step.op, ast.USub)
+                            and isinstance(n.step.operand, ast.Constant) and n.step.operand.value == 1)
+                    )
+                    for n in body_nodes
+                )
+                if has_rounds and (has_slice or (has_mod and has_fd)):
+                    return True
+            return False
+
+        if not _has_active_while_with_rev_and_rounds(c["tree"]):
+            return (False, "請在有效 while 迴圈本體內同時實作反轉運算與 rounds 累加（不可用 while False）！")
+        ok1, out1, ns1 = _run_with_overrides(c["tree"], {})
+        ok2, out2, ns2 = _run_with_overrides(c["tree"], {"start_n": 56})
+        if ok1 and ns1.get("rounds") == 4 and "4884" in out1 and ok2 and ns2.get("rounds") == 1 and "121" in out2:
+            return (True, "196 演算法雛形迭代回文雙測資通過 (4 輪/4884, 1 輪/121)！")
+        return (False, "請確認預設 start_n=78 得 (4, 4884)、start_n=56 得 (1, 121)！")
 
     def _chk_636_chal(g):
         c = _find_by_tag_or_fallback("十進位轉二進位數值構造", lambda c: _has_node(c["tree"], ast.While) and "bin_out" in c["top_names"])

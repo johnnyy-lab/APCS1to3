@@ -7,7 +7,7 @@
 # 🕵️‍♂️【給順藤摸瓜找到這裡的程式冒險者 —— 一封來自教材團隊的良心提醒信】
 #
 # 嗨！聰明的同學：
-# 如果你有本事一路順著 Colab 的程式碼追查到這裡，並打開了這份評分腳本，
+# 如果你有本事一路順著 Colab 的程式碼追查到 GitHub，並打開了這份評分腳本，
 # 我們要真誠地為你喝采！這代表你具備敏銳的觀察力、駭客的探究精神，以及優異的程式直覺。
 # 這種「打破砂鍋問到底、想搞懂系統底層怎麼運作」的好奇心，正是優秀工程師最珍貴的特質。
 #
@@ -23,12 +23,9 @@
 # ==============================================================================
 
 import sys
-import signal
-import threading
 import os
-import io
+import ast
 import json
-import contextlib
 import urllib.request
 import urllib.parse
 import unicodedata
@@ -41,6 +38,7 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 # 確保輸出支援 UTF-8
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
+
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,13 +73,13 @@ def _student_value(env, names):
     return ", ".join(parts)[:80]
 
 # ------------------------------------------------------------------------------
-# ------------------------------------------------------------------------------
 # 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
 # ------------------------------------------------------------------------------
 LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
 # 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
+GRADER_VERSION = "2026-12-28"
 NOTEBOOK_FILE = "PythAPCS123_15-9_demon_maze_apcs_g276.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -105,247 +103,139 @@ def fetch_google_account_info(env=None):
     google_name = str(env.get("google_name") or os.environ.get("GOOGLE_NAME") or "").strip() or None
     return google_email, google_name
 
-# ------------------------------------------------------------------------------
-# ------------------------------------------------------------------------------
-# 🔬 隔離重跑：填空格變數名跨格同名時的取值方式
-#
-# 填空格會重用 res、snapshot 這類名字，
-# 學生依序執行時後一格會覆蓋前一格，直接讀全域值會拿到別的題的答案。
-# 黃金標竿做法：先用每格獨有的常數設定（marker）從 IPython 輸入歷史 _ih
-# 定位學生實際執行的那一格，再在乾淨命名空間隔離重跑，取該格自己的結果。
-# 這樣既不受跨格覆蓋影響，也不會因為範例格含同樣的寫法就放水。
-# ------------------------------------------------------------------------------
 
-
-def _isolated_cell(env, marker, names, prelude=None):
-    """從 _ih 找最後一格含 marker 的程式碼，隔離重跑後回傳 {name: value}。
-
-    回傳 None 表示找不到該格或該格無法執行。取不到的名字不在字典裡，
-    checker 因此能分辨沒跑過與跑過但值不對。
-    prelude 只在這格執行前放進沙盒，用來同時接受題幹寫的名字與格子裡的變數名。
-    """
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
     raw = env.get("_ih") or env.get("In") or []
     if not isinstance(raw, list):
-        return None
-    src = None
-    for item in reversed(raw):
-        text = item if isinstance(item, str) else ""
-        if marker and marker in text:
-            src = text
-            break
-    if src is None:
-        return None
-    sandbox = {"__name__": "__grader_sandbox__"}
-    if isinstance(prelude, dict):
-        sandbox.update(prelude)
-    try:
-        exec(compile(src, "<cell>", "exec"), sandbox)
-    except Exception:
-        return None
-    return {name: sandbox.get(name, "__MISSING__") for name in names}
+        return []
 
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
 
-def _cell_code(env, marker):
-    """回傳該格去掉整行註解後的程式本文。找不到時回傳 None。"""
-    raw = env.get("_ih") or env.get("In") or []
-    if not isinstance(raw, list):
-        return None
-    src = None
-    for item in reversed(raw):
-        text = item if isinstance(item, str) else ""
-        if marker and marker in text:
-            src = text
-            break
-    if src is None:
-        return None
-    kept = []
-    for line in src.splitlines():
-        if line.strip().startswith("#"):
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
+
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
             continue
-        kept.append(line)
-    return "\n".join(kept)
-
-
-# 對拍前先深拷貝參數。元組裡的二維網格也要複製，避免學生函式改到下一筆測資。
-import copy
-
-
-def _run_solve(fn, args):
-    """呼叫學生函式，回傳 (成功與否, 回傳值或中文錯誤訊息)。"""
-    has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
-    is_main = threading.current_thread() is threading.main_thread()
-    can_alarm = has_alarm and is_main
-    old_handler = None
-    if can_alarm:
+        if any(m in item for m in grader_markers):
+            continue
         try:
-            old_handler = signal.signal(signal.SIGALRM, lambda s, f: (_ for _ in ()).throw(TimeoutError("函式執行逾時（可能陷入死迴圈）")))
-            signal.alarm(2)
-        except (ValueError, OSError):
-            can_alarm = False
-    try:
-        if isinstance(args, (list, dict)):
-            args = copy.deepcopy(args)
-        return True, fn(*args)
-    except RecursionError:
-        return False, "函式執行超出遞迴深度上限，請檢查終止條件"
-    except TimeoutError as te:
-        return False, str(te)
-    except Exception as exc:
-        return False, f"{type(exc).__name__}: {exc}"
-    finally:
-        if can_alarm:
-            try:
-                signal.alarm(0)
-                if old_handler is not None:
-                    signal.signal(signal.SIGALRM, old_handler)
-            except (ValueError, OSError):
-                pass
-
-import re
-import io
-import contextlib
-
-
-def _capture_print(fn, *args):
-    """呼叫會印出結果的學生函式，回傳 (成功與否, 輸出文字或中文錯誤訊息)。"""
-    buf = io.StringIO()
-    has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
-    is_main = threading.current_thread() is threading.main_thread()
-    can_alarm = has_alarm and is_main
-    old_handler = None
-    if can_alarm:
-        try:
-            old_handler = signal.signal(signal.SIGALRM, lambda s, f: (_ for _ in ()).throw(TimeoutError("函式執行逾時（可能陷入死迴圈）")))
-            signal.alarm(2)
-        except (ValueError, OSError):
-            can_alarm = False
-    try:
-        with contextlib.redirect_stdout(buf):
-            fn(*args)
-        return True, buf.getvalue().strip()
-    except RecursionError:
-        return False, "函式執行超出遞迴深度上限，請檢查終止條件"
-    except TimeoutError as te:
-        return False, str(te)
-    except Exception as exc:
-        return False, f"{type(exc).__name__}: {exc}"
-    finally:
-        if can_alarm:
-            try:
-                signal.alarm(0)
-                if old_handler is not None:
-                    signal.signal(signal.SIGALRM, old_handler)
-            except (ValueError, OSError):
-                pass
-
-def _student_fn(env, name):
-    """取出學生函式。沒有、不是函式時回傳 None。"""
-    fn = env.get(name, "__MISSING__")
-    if not callable(fn):
-        return None
-    code = getattr(fn, "__code__", None)
-    if code is not None and "___" in getattr(code, "co_names", ()):
-        return None
-    return fn
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
 
 
-# ==============================================================================
-# 15-1 c295 最大和 Checkers
-# ==============================================================================
-
-
-def _check_q159_1(g):
-    """15.9.1 練習題：模擬魔王 1 推演驗證。"""
-    fn = _student_fn(g, "simulate_demon_1")
-    if fn is None:
-        return False, "請完成 15.9.1 練習題 simulate_demon_1 並點擊播放鍵執行！"
-    ok, got = _run_solve(fn, ())
-    if not ok:
-        return False, got
-    if not isinstance(got, set):
-        return False, f"simulate_demon_1 回傳型態為 {type(got).__name__}，預期應為 set 集合。"
-    if len(got) != 4 or not {(0, 0), (0, 1), (0, 2), (0, 4)}.issubset(got):
-        return False, f"simulate_demon_1 回傳炸彈集合 {got!r}，預期應為含有 4 顆炸彈的集合 {(0, 0), (0, 1), (0, 2), (0, 4)}。"
-    return True, "單魔王推演正確：最終殘留 4 顆炸彈且位置吻合！"
-
-
-def _check_q159_2(g):
-    """15.9.2 練習題：單一魔王位移運算。"""
-    fn = _student_fn(g, "move_king")
-    if fn is None:
-        return False, "請完成 15.9.2 練習題 move_king 並點擊播放鍵執行！"
-    king = [2, 3, 1, -2]
-    try:
-        got = fn(king)
-    except Exception as exc:
-        return False, f"{type(exc).__name__}: {exc}"
-    if got != (3, 1) or king[:2] != [3, 1]:
-        return False, f"move_king([2, 3, 1, -2]) 回傳 {got!r}，king 內部為 {king!r}，預期回傳 (3, 1) 且座標原地更新為 [3, 1, 1, -2]。"
-    return True, "魔王位移正確：座標原地推進且回傳新元組座標！"
-
-
-def _check_q159_3(g):
-    """15.9.3 練習題：雙魔王同時踩雷安全性測試。"""
-    res = _isolated_cell(g, "測試成功！完全避免 KeyError", ("bombs", "exploded"))
-    if res is None:
-        return False, "請執行 15.9.3 練習題儲存格（包含批次移除 bombs -= exploded）！"
-    bombs = res.get("bombs")
-    if not isinstance(bombs, set) or (1, 1) in bombs or len(bombs) != 2:
-        return False, f"引爆後剩餘炸彈為 {bombs!r}，預期應為 2 顆且不含 (1, 1)。"
-    return True, "批次引爆正確：成功透過集合差集清除 (1, 1) 且剩餘 2 顆！"
-
-
-def _check_q159_4(g):
-    """15.9.4 練習題：棋盤邊界檢查函數。"""
-    fn = _student_fn(g, "is_in_bound")
-    if fn is None:
-        return False, "請完成 15.9.5 範例函數 is_in_bound 並點擊播放鍵執行！"
-    cases = [
-        ((0, 0, 5, 5), True),
-        ((-1, 2, 5, 5), False),
-        ((5, 1, 5, 5), False),
-        ((3, 4, 5, 5), True),
-        ((3, 5, 5, 5), False),
-    ]
-    for args, expect in cases:
-        ok, got = _run_solve(fn, args)
-        if not ok:
-            return False, got
-        if got is not expect:
-            r, c, n, m = args
-            return False, f"is_in_bound({r}, {c}, {n}, {m}) 回傳 {got!r}，預期 {expect!r}。"
-    return True, "邊界判定正確：上下左右出界與界內判定完全精準！"
-
-
-def _check_q159_5(g):
-    """15.9.5 練習題：出界魔王串列推導式篩選。"""
-    res = _isolated_cell(g, "邊界過濾驗證完全正確！", ("in_bound_kings", "n", "m"))
-    if res is None:
-        return False, "請執行 15.9.5 練習題儲存格（包含 in_bound_kings 串列推導式）！"
-    in_bound = res.get("in_bound_kings")
-    if not isinstance(in_bound, list) or len(in_bound) != 2:
-        return False, f"存留合法魔王串列為 {in_bound!r}，預期應為 2 隻魔王。"
-    return True, "邊界篩選正確：成功篩選保留 2 隻棋盤內魔王！"
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
 
 
 def _check_solve_g276(g):
-    """15-9 對拍題：solve_demon_maze 完整模擬。"""
+    """15-9 對拍題：僅讀取學生實作之 solve_demon_maze，嚴禁讀取範例或解答庫。"""
+    import copy
+    import signal
+    import threading
+
     fn = g.get("solve_demon_maze")
     if not callable(fn):
-        return False, "找不到 solve_demon_maze，請在 15.9.7 範例儲存格點擊播放鍵執行！"
+        return False, "找不到 solve_demon_maze，請在 15.9.7 實作練習儲存格（cell#35）完成實作並點擊播放鍵執行！"
+    code = getattr(fn, "__code__", None)
+    if code is not None and "___" in getattr(code, "co_names", ()):
+        return False, "solve_demon_maze 內尚有未填寫的 ___，請補完後再執行！"
+
     cases = [
-        (1, 6, 3, [[0, 0, 0, 0], [0, 2, 0, -1], [0, 4, 0, 2]], 4),
-        (5, 5, 2, [[0, 0, 3, 2], [0, 0, 2, 3]], 3),
-        (3, 3, 1, [[0, 0, 0, 0]], 0),
-        (2, 2, 1, [[0, 0, 2, 2]], 1),
+        ((1, 6, 3, [[0, 0, 0, 0], [0, 2, 0, -1], [0, 4, 0, 2]]), 4),
+        ((5, 5, 2, [[0, 0, 3, 2], [0, 0, 2, 3]]), 3),
+        ((3, 3, 1, [[0, 0, 0, 0]]), 0),
+        ((2, 2, 1, [[0, 0, 2, 2]]), 1),
+        ((1, 5, 2, [[0, 0, 0, 1], [0, 1, 0, -1]]), 0),
+        ((3, 3, 3, [[1, 1, 0, 1], [0, 1, 1, 0], [2, 1, -1, 0]]), 3),
+        ((5, 5, 3, [[1, 1, 0, 4], [0, 1, 1, 0], [1, 0, 0, 1]]), 2),
     ]
-    for n, m, k, kings_data, expect in cases:
-        ok, got = _run_solve(fn, (n, m, k, kings_data))
-        if not ok:
-            return False, got
-        if got != expect:
-            return False, f"輸入 n={n}, m={m}, k={k}, kings={kings_data!r}，回傳 {got!r}，預期 {expect!r}。"
-    return True, "四組官方範例與極限測資全數通過！殘留炸彈總數完全正確。"
+    hint = "請檢查：每回合是否同步放雷 → 同步移動 → 同時判定出界與踩雷，並用差集批次引爆？"
+    for args, expect in cases:
+        has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
+        is_main = threading.current_thread() is threading.main_thread()
+        can_alarm = has_alarm and is_main
+        old_handler = None
+        if can_alarm:
+            try:
+                old_handler = signal.signal(
+                    signal.SIGALRM,
+                    lambda s, f: (_ for _ in ()).throw(TimeoutError("函式執行逾時（可能陷入死迴圈）")),
+                )
+                signal.alarm(2)
+            except (ValueError, OSError):
+                can_alarm = False
+        try:
+            call_args = copy.deepcopy(args)
+            got = fn(*call_args)
+        except RecursionError:
+            return False, "函式執行超出遞迴深度上限，請檢查終止條件"
+        except TimeoutError as te:
+            return False, str(te)
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+        finally:
+            if can_alarm:
+                try:
+                    signal.alarm(0)
+                    if old_handler is not None:
+                        signal.signal(signal.SIGALRM, old_handler)
+                except (ValueError, OSError):
+                    pass
+
+        if type(got) is not int or got != expect:
+            n, m, k, kings_data = args
+            return False, f"輸入 n={n}, m={m}, k={k}, kings={kings_data!r}，回傳 {got!r}，預期整數 {expect}。{hint}"
+    return True, "六組官方範例與極端測資全數通過！殘留炸彈總數完全正確。"
 
 
 def auto_grade_unit_15_9(env=None):
@@ -384,47 +274,292 @@ def auto_grade_unit_15_9(env=None):
 
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+    cells = _parsed_cells(env)
 
-    # 題目檢驗清單：(子單元, 題型, 題目說明, 配分, 檢驗邏輯)
-        # ----------------------------------------------------------------------
+    import ast
+    import copy
+    import io
+    import contextlib
+    import signal
+    import threading
+
+    def _collect_assign_targets(target):
+        names = []
+        if isinstance(target, ast.Name):
+            names.append(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.extend(_collect_assign_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.extend(_collect_assign_targets(target.value))
+        return names
+
+    def _run_cell_sandbox(tree, overrides=None):
+        """在乾淨命名空間中執行 AST，並可依 overrides 覆寫首次宣告之頂層變數。"""
+        mod = copy.deepcopy(tree)
+        applied = set()
+        if overrides:
+            new_body = []
+            for stmt in mod.body:
+                new_body.append(stmt)
+                targets = []
+                if isinstance(stmt, ast.Assign):
+                    for t in stmt.targets:
+                        targets.extend(_collect_assign_targets(t))
+                elif isinstance(stmt, ast.AnnAssign):
+                    targets.extend(_collect_assign_targets(stmt.target))
+                for name in targets:
+                    if name in overrides and name not in applied:
+                        assign_node = ast.Assign(
+                            targets=[ast.Name(id=name, ctx=ast.Store())],
+                            value=ast.parse(repr(overrides[name]), mode="eval").body,
+                        )
+                        new_body.append(assign_node)
+                        applied.add(name)
+            mod.body = new_body
+            ast.fix_missing_locations(mod)
+            if applied != set(overrides):
+                return False, {}, "缺少題目初始輸入變數，請保留原本的初始變數宣告。"
+        has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
+        is_main = threading.current_thread() is threading.main_thread()
+        can_alarm = has_alarm and is_main
+        old_handler = None
+        if can_alarm:
+            try:
+                old_handler = signal.signal(
+                    signal.SIGALRM,
+                    lambda s, f: (_ for _ in ()).throw(TimeoutError("程式碼執行逾時（可能陷入死迴圈）")),
+                )
+                signal.alarm(2)
+            except (ValueError, OSError):
+                can_alarm = False
+        sandbox = {"__name__": "__grader_sandbox__"}
+        buf = io.StringIO()
+        try:
+            code_obj = compile(mod, "<cell>", "exec")
+            with contextlib.redirect_stdout(buf):
+                exec(code_obj, sandbox)
+            return True, sandbox, buf.getvalue()
+        except RecursionError:
+            return False, {}, "程式碼執行超出遞迴深度上限，請檢查終止條件"
+        except TimeoutError as te:
+            return False, {}, str(te)
+        except Exception as exc:
+            return False, {}, f"{type(exc).__name__}: {exc}"
+        finally:
+            if can_alarm:
+                try:
+                    signal.alarm(0)
+                    if old_handler is not None:
+                        signal.signal(signal.SIGALRM, old_handler)
+                except (ValueError, OSError):
+                    pass
+
+    def _call_with_guard(fn, args, deepcopy_args=True):
+        """預設深拷貝參數並以 2 秒逾時防護呼叫函式。"""
+        has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
+        is_main = threading.current_thread() is threading.main_thread()
+        can_alarm = has_alarm and is_main
+        old_handler = None
+        if can_alarm:
+            try:
+                old_handler = signal.signal(
+                    signal.SIGALRM,
+                    lambda s, f: (_ for _ in ()).throw(TimeoutError("函式執行逾時（可能陷入死迴圈）")),
+                )
+                signal.alarm(2)
+            except (ValueError, OSError):
+                can_alarm = False
+        try:
+            call_args = copy.deepcopy(args) if deepcopy_args else args
+            return True, fn(*call_args)
+        except RecursionError:
+            return False, "函式執行超出遞迴深度上限，請檢查終止條件"
+        except TimeoutError as te:
+            return False, str(te)
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+        finally:
+            if can_alarm:
+                try:
+                    signal.alarm(0)
+                    if old_handler is not None:
+                        signal.signal(signal.SIGALRM, old_handler)
+                except (ValueError, OSError):
+                    pass
+
+    def _fn_from_latest(fn_name):
+        """從非 demo 的最新已解析儲存格中取出函式。"""
+        cell = _latest_cell(cells, lambda c: fn_name in c["top_names"])
+        if cell is None:
+            return None, None, f"找不到函式 {fn_name}，請在對應作答格完成實作並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return None, None, f"執行時發生錯誤：{err}"
+        fn = sb.get(fn_name)
+        if not callable(fn):
+            return None, None, f"{fn_name} 不是可呼叫的函式，請檢查定義！"
+        code = getattr(fn, "__code__", None)
+        if code is not None and "___" in getattr(code, "co_names", ()):
+            return None, None, f"{fn_name} 內尚有未填寫的 ___，請補完後再執行！"
+        return fn, cell["tree"], None
+
+    def _is_plain_int(val):
+        return type(val) is int
+
+    def _is_int_tuple(val, length=None):
+        return type(val) is tuple and (length is None or len(val) == length) and all(type(x) is int for x in val)
+
+    def _check_q159_1(g):
+        """15.9.1 練習題：模擬魔王 1 推演驗證（禁硬寫常數集合）。"""
+        fn, tree, err = _fn_from_latest("simulate_demon_1")
+        if err is not None:
+            return False, err
+        fn_node = next(
+            (n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "simulate_demon_1"),
+            None,
+        )
+        if fn_node is None:
+            return False, "找不到 simulate_demon_1 函式定義！"
+        has_loop = any(isinstance(n, (ast.While, ast.For)) for n in ast.walk(fn_node))
+        has_set_add = any(
+            (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ("add", "update"))
+            or (isinstance(n, ast.AugAssign) and isinstance(n.op, ast.BitOr))
+            for n in ast.walk(fn_node)
+        )
+        has_const_00 = any(
+            isinstance(n, ast.Tuple)
+            and len(n.elts) == 2
+            and all(isinstance(e, ast.Constant) and type(e.value) is int and e.value == 0 for e in n.elts)
+            for n in ast.walk(fn_node)
+        )
+        has_coord_update = any(
+            isinstance(n, ast.AugAssign)
+            or (isinstance(n, ast.BinOp) and isinstance(n.op, (ast.Add, ast.Sub)))
+            for n in ast.walk(fn_node)
+        )
+        has_if = any(isinstance(n, ast.If) for n in ast.walk(fn_node))
+        if not has_loop or not has_set_add or has_const_00 or not has_coord_update or not has_if:
+            return False, "請使用迴圈、條件判斷與座標位移模擬回合推演，不要直接寫死常數座標集合！"
+        ok, got = _call_with_guard(fn, ())
+        if not ok:
+            return False, got
+        expected = {(0, 0), (0, 1), (0, 2), (0, 4)}
+        if type(got) is not set or not all(_is_int_tuple(pt, 2) for pt in got) or got != expected:
+            return False, f"simulate_demon_1 回傳 {got!r}，預期 set 集合 {expected!r}。"
+        return True, "單魔王推演正確：最終殘留 4 顆炸彈且座標完全吻合！"
+
+    def _check_q159_2(g):
+        """15.9.2 練習題：單一魔王位移運算（原地更新＋回傳二元整數元組）。"""
+        fn, _tree, err = _fn_from_latest("move_king")
+        if err is not None:
+            return False, err
+        for king_init, exp_ret, exp_king in [
+            ([2, 3, 1, -2], (3, 1), [3, 1, 1, -2]),
+            ([0, 0, 0, 0], (0, 0), [0, 0, 0, 0]),
+            ([5, 5, -3, 4], (2, 9), [2, 9, -3, 4]),
+        ]:
+            king = copy.deepcopy(king_init)
+            ok, got = _call_with_guard(fn, (king,), deepcopy_args=False)
+            if not ok:
+                return False, got
+            if not _is_int_tuple(got, 2) or got != exp_ret or king != exp_king:
+                return False, (
+                    f"move_king({king_init!r}) 回傳 {got!r}（king 變成 {king!r}），"
+                    f"預期回傳 {exp_ret!r} 且原地更新為 {exp_king!r}。"
+                )
+        return True, "魔王位移正確：三組測資皆原地推進且回傳新座標元組！"
+
+    def _check_q159_3(g):
+        """15.9.3 練習題：雙魔王同時踩雷集合差集批次引爆。"""
+        cell = _latest_cell(cells, lambda c: {"bombs", "target_steps"} <= c["top_names"])
+        if cell is None:
+            return False, "請執行 15.9.3 練習題儲存格（cell#15，包含 bombs 差集移除邏輯）！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        got = sb.get("bombs")
+        if type(got) is not set or got != {(2, 2), (3, 3)}:
+            return False, f"引爆後 bombs 為 {got!r}，預期 {(2, 2), (3, 3)!r}。"
+        for ov, exp in [
+            ({"bombs": {(0, 0), (1, 1), (4, 4)}, "target_steps": [(0, 0), (0, 0), (4, 4)]}, {(1, 1)}),
+            ({"bombs": {(2, 2), (3, 3)}, "target_steps": [(9, 9)]}, {(2, 2), (3, 3)}),
+        ]:
+            ok2, sb2, err2 = _run_cell_sandbox(cell["tree"], overrides=ov)
+            if not ok2:
+                return False, f"代換測資執行錯誤：{err2}"
+            got2 = sb2.get("bombs")
+            if type(got2) is not set or got2 != exp:
+                return False, f"當 {ov} 時 bombs 為 {got2!r}，預期 {exp!r}。請勿硬寫答案！"
+        return True, "批次引爆正確：三組測資皆正確以集合差集安全銷毀炸彈！"
+
+    def _check_q159_4(g):
+        """15.9.4 練習題：棋盤邊界檢查函式 is_in_bound。"""
+        fn, _tree, err = _fn_from_latest("is_in_bound")
+        if err is not None:
+            return False, err
+        cases = [
+            ((0, 0, 5, 5), True),
+            ((-1, 2, 5, 5), False),
+            ((5, 1, 5, 5), False),
+            ((3, 4, 5, 5), True),
+            ((3, 5, 5, 5), False),
+            ((2, 4, 3, 5), True),
+            ((4, 2, 3, 5), False),
+        ]
+        for args, expect in cases:
+            ok, got = _call_with_guard(fn, args)
+            if not ok:
+                return False, got
+            if got is not expect:
+                r, c, n, m = args
+                return False, f"is_in_bound({r}, {c}, {n}, {m}) 回傳 {got!r}，預期 bool {expect!r}。"
+        return True, "邊界判定正確：含非正方形網格共 7 組邊界全數精準！"
+
+    def _check_q159_5(g):
+        """15.9.5 練習題：出界魔王串列推導式篩選。"""
+        cell = _latest_cell(cells, lambda c: {"kings_after_move", "in_bound_kings"} <= c["top_names"])
+        if cell is None:
+            return False, "請執行 15.9.5 練習題儲存格（cell#25，包含 in_bound_kings 篩選邏輯）！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        got = sb.get("in_bound_kings")
+        exp0 = [[0, 2, 0, 1], [2, 2, 1, 1]]
+        if type(got) is not list or got != exp0:
+            return False, f"in_bound_kings 為 {got!r}，預期 {exp0!r}。"
+        extra_ov = [
+            ({"kings_after_move": [[0, 0, 0, 0], [2, 0, 1, 0], [3, 0, 0, 0], [0, 3, 0, 0]]}, [[0, 0, 0, 0], [2, 0, 1, 0]]),
+            ({"kings_after_move": [[-1, 0, 0, 0], [0, -1, 0, 0]]}, []),
+        ]
+        if {"rows_lim", "cols_lim"} <= cell["top_names"]:
+            extra_ov.append(({"rows_lim": 2, "cols_lim": 4, "kings_after_move": [[1, 3, 0, 0], [2, 0, 0, 0], [0, 4, 0, 0]]}, [[1, 3, 0, 0]]))
+        elif {"n", "m"} <= cell["top_names"]:
+            extra_ov.append(({"n": 2, "m": 4, "kings_after_move": [[1, 3, 0, 0], [2, 0, 0, 0], [0, 4, 0, 0]]}, [[1, 3, 0, 0]]))
+        for ov, exp in extra_ov:
+            ok2, sb2, err2 = _run_cell_sandbox(cell["tree"], overrides=ov)
+            if not ok2:
+                return False, f"代換測資執行錯誤：{err2}"
+            got2 = sb2.get("in_bound_kings")
+            if type(got2) is not list or got2 != exp:
+                return False, f"當 {ov} 時 in_bound_kings 為 {got2!r}，預期 {exp!r}。請勿硬寫答案！"
+        return True, "邊界篩選正確：三組測資皆精準保留界內魔王！"
+
     test_cases = [
-        # ----------------------------------------------------------------------
-        # 15-9-1 單魔王推演 (共 18 分)
-        # ----------------------------------------------------------------------
         ("15-9-1", "練習題", "手動推導殘留炸彈集合", 18, ("simulate_demon_1",),
          lambda g: _check_q159_1(g)),
-
-        # ----------------------------------------------------------------------
-        # 15-9-2 單步位移運算 (共 18 分)
-        # ----------------------------------------------------------------------
         ("15-9-2", "練習題", "座標依向量推進一步", 18, ("move_king",),
          lambda g: _check_q159_2(g)),
-
-        # ----------------------------------------------------------------------
-        # 15-9-3 雙魔王踩雷安全引爆 (共 18 分)
-        # ----------------------------------------------------------------------
-        ("15-9-3", "練習題", "集合差集批次引爆防KeyError", 18, ("target_steps",),
+        ("15-9-3", "練習題", "集合差集批次引爆防KeyError", 18, (),
          lambda g: _check_q159_3(g)),
-
-        # ----------------------------------------------------------------------
-        # 15-9-4 邊界檢查函式 (共 18 分)
-        # ----------------------------------------------------------------------
         ("15-9-4", "練習題", "判斷座標是否在棋盤內", 18, ("is_in_bound",),
          lambda g: _check_q159_4(g)),
-
-        # ----------------------------------------------------------------------
-        # 15-9-5 串列推導篩選出界 (共 18 分)
-        # ----------------------------------------------------------------------
-        ("15-9-5", "練習題", "推導式過濾界內合法魔王", 18, ("in_bound_kings",),
+        ("15-9-5", "練習題", "推導式過濾界內合法魔王", 18, (),
          lambda g: _check_q159_5(g)),
-
-        # ----------------------------------------------------------------------
-        # 15-9-9 對拍題 (共 10 分)
-        # ----------------------------------------------------------------------
-        ("15-9-9", "對拍題", "完整魔王迷宮模擬官方對拍", 10,
-         ("solve_demon_maze",),
+        ("15-9-9", "對拍題", "solve_demon_maze 完整模擬官方對拍", 10, ("solve_demon_maze",),
          lambda g: _check_solve_g276(g)),
     ]
+
     pass_count = 0
     item_results = []
     item_outputs = []
@@ -462,9 +597,9 @@ def auto_grade_unit_15_9(env=None):
         })
 
     if total_score >= 90:
-        badge = "🏆 傳奇大師（金牌徽章 🥇）—— 徹底精通多物件時序模擬與集合差集引爆，考場零 WA！"
+        badge = "🏆 傳奇大師（金牌徽章 🥇）—— 徹底精通多物件狀態機與同步引爆模擬，考場零 WA！"
     elif total_score >= 80:
-        badge = "🥈 卓越冒險者（銀牌徽章 🥈）—— 表現極佳，魔王位移與邊界過濾清晰扎實！"
+        badge = "🥈 卓越冒險者（銀牌徽章 🥈）—— 表現極佳，座標位移與集合差集掌握清晰扎實！"
     elif total_score >= 60:
         badge = "🥉 扎根學徒（銅牌徽章 🥉）—— 基礎已建立，請針對紅叉題目稍作微調！"
     else:

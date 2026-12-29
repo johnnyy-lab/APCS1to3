@@ -200,9 +200,8 @@ def _check_solve_game_role(g):
         ([(10, 10), (5, 5), (1, 1)], (5, 5)),
         # 極端邊界測資 (包含極端值 100 與 0)
         ([(100, 0), (0, 99), (40, 50), (80, 50), (10, 10)], (0, 99)),
-        # 含 0 戰力極小值
+        # 含 0 戰力極小值與 N=2 邊界（封殺哨兵設 (0, 99, 99)）
         ([(0, 0), (1, 0), (0, 2)], (1, 0)),
-        # N = 2 且第二高戰力為 0（封殺哨兵誤設 (0, 99, 99)）
         ([(0, 0), (1, 0)], (0, 0)),
     ]
 
@@ -445,8 +444,8 @@ def auto_grade_unit_14_10(env=None):
         if not (isinstance(ru, tuple) and len(ru) == 3 and all(type(v) is int for v in ru) and ru == (80, 4, 8)):
             return False, f"runner_up 目前是 {ru!r}，預期 (80, 4, 8)。請檢查 candidate_list.sort() 與 [-2]！"
         for ov, exp in [
-            ({"candidate_list": [(50, 5, 5), (10, 1, 3), (30, 3, 4)]}, (30, 3, 4)),
-            ({"candidate_list": [(100, 6, 8), (20, 2, 4), (70, 5, 6), (5, 1, 2), (90, 3, 9)]}, (90, 3, 9)),
+            ({"candidate_list": [(30, 3, 4), (50, 5, 5), (10, 1, 3)]}, (30, 3, 4)),
+            ({"candidate_list": [(100, 6, 8), (20, 2, 4), (90, 3, 9), (70, 5, 6), (5, 1, 2)]}, (90, 3, 9)),
         ]:
             ok2, sb2, err2 = _run_cell_sandbox(cell["tree"], overrides=ov)
             if not ok2:
@@ -464,27 +463,22 @@ def auto_grade_unit_14_10(env=None):
         ok, sb, err = _run_cell_sandbox(cell["tree"])
         if not ok:
             return False, f"執行時發生錯誤：{err}"
-        def _valid_t3(val, exp):
-            return (
-                isinstance(val, tuple)
-                and len(val) == 3
-                and all(type(v) is int for v in val)
-                and val == exp
-            )
-
         m1, m2 = sb.get("m1"), sb.get("m2")
         if m1 == (89, 5, 8) and m2 == (89, 5, 8):
             return False, "順序顛倒了！若先寫 m1 = new_candidate，再寫 m2 = m1，舊金牌會被覆蓋，導致兩者都變成新候選人！"
-        if not (_valid_t3(m1, (89, 5, 8)) and _valid_t3(m2, (-1, 0, 0))):
+        def _is_int_t3(t, exp):
+            return isinstance(t, tuple) and len(t) == 3 and all(type(v) is int for v in t) and t == exp
+
+        if not (_is_int_t3(m1, (89, 5, 8)) and _is_int_t3(m2, (-1, 0, 0))):
             return False, f"目前 m1={m1!r}, m2={m2!r}，預期金牌 (89, 5, 8)、銀牌 (-1, 0, 0)。請檢查先後順序！"
         for ov, em1, em2 in [
             ({"m1": (50, 5, 5), "m2": (20, 2, 4), "new_candidate": (100, 6, 8)}, (100, 6, 8), (50, 5, 5)),
-            ({"m1": (80, 4, 8), "m2": (30, 3, 4), "new_candidate": (40, 2, 6)}, (80, 4, 8), (30, 3, 4)),
+            ({"m1": (80, 4, 8), "m2": (30, 3, 4), "new_candidate": (10, 1, 3)}, (80, 4, 8), (30, 3, 4)),
         ]:
             ok2, sb2, err2 = _run_cell_sandbox(cell["tree"], overrides=ov)
             if not ok2:
                 return False, f"代換測資執行錯誤：{err2}"
-            if not (_valid_t3(sb2.get("m1"), em1) and _valid_t3(sb2.get("m2"), em2)):
+            if not (_is_int_t3(sb2.get("m1"), em1) and _is_int_t3(sb2.get("m2"), em2)):
                 return False, f"當 {ov} 時得到 m1={sb2.get('m1')!r}, m2={sb2.get('m2')!r}，預期 {em1}, {em2}！"
         return True, "動態推擠順序完全正確：三組測資全數通過！"
 
@@ -496,17 +490,12 @@ def auto_grade_unit_14_10(env=None):
         ok, sb, err = _run_cell_sandbox(cell["tree"])
         if not ok:
             return False, f"執行時發生錯誤：{err}"
-        def _valid_t3(val, exp):
-            return (
-                isinstance(val, tuple)
-                and len(val) == 3
-                and all(type(v) is int for v in val)
-                and val == exp
-            )
+        def _is_int_t3(t, exp):
+            return isinstance(t, tuple) and len(t) == 3 and all(type(v) is int for v in t) and t == exp
 
         fst, sec = sb.get("first_place"), sb.get("second_place")
-        if not (_valid_t3(fst, (104, 10, 2)) and _valid_t3(sec, (101, 1, 10))):
-            return False, f"目前 first_place={fst!r}, second_place={sec!r}，預期 (104, 10, 2) 與 (101, 1, 10)。請正確維護金牌與銀牌！"
+        if not (_is_int_t3(fst, (104, 10, 2)) and _is_int_t3(sec, (101, 1, 10))):
+            return False, f"目前 first_place={fst!r}, second_place={sec!r}，預期 (104, 10, 2) 與 (101, 1, 10)。請檢查 if/elif 串流維護邏輯！"
         for ov, efst, esec in [
             ({"stream_inputs": ["4", "9 1", "2 3", "5 6", "1 1"]}, (82, 9, 1), (61, 5, 6)),
             ({"stream_inputs": ["3", "1 1", "2 2", "3 3"]}, (18, 3, 3), (8, 2, 2)),
@@ -514,10 +503,9 @@ def auto_grade_unit_14_10(env=None):
             ok2, sb2, err2 = _run_cell_sandbox(cell["tree"], overrides=ov)
             if not ok2:
                 return False, f"代換測資執行錯誤：{err2}"
-            fst2, sec2 = sb2.get("first_place"), sb2.get("second_place")
-            if not (_valid_t3(fst2, efst) and _valid_t3(sec2, esec)):
-                return False, f"當 {ov} 時得到 first_place={fst2!r}, second_place={sec2!r}，預期 {efst} 與 {esec}！"
-        return True, "串流篩選金銀牌正確：三組測資全數通過！"
+            if not (_is_int_t3(sb2.get("first_place"), efst) and _is_int_t3(sb2.get("second_place"), esec)):
+                return False, f"當 {ov} 時得到 first_place={sb2.get('first_place')!r}, second_place={sb2.get('second_place')!r}，預期 {efst}, {esec}！"
+        return True, "串流篩選銀牌正確：三組測資全數通過！"
 
     # 題目檢驗清單：(子單元, 題型, 題目說明, 配分, 觀察變數, 檢驗邏輯)
     test_cases = [

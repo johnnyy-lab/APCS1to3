@@ -7,7 +7,7 @@
 # 🕵️‍♂️【給順藤摸瓜找到這裡的程式冒險者 —— 一封來自教材團隊的良心提醒信】
 #
 # 嗨！聰明的同學：
-# 如果你有本事一路順著 Colab 的程式碼追查到這裡，並打開了這份評分腳本，
+# 如果你有本事一路順著 Colab 的程式碼追查到 GitHub，並打開了這份評分腳本，
 # 我們要真誠地為你喝采！這代表你具備敏銳的觀察力、駭客的探究精神，以及優異的程式直覺。
 # 這種「打破砂鍋問到底、想搞懂系統底層怎麼運作」的好奇心，正是優秀工程師最珍貴的特質。
 #
@@ -23,12 +23,9 @@
 # ==============================================================================
 
 import sys
-import signal
-import threading
 import os
-import io
+import ast
 import json
-import contextlib
 import urllib.request
 import urllib.parse
 import unicodedata
@@ -41,6 +38,7 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 # 確保輸出支援 UTF-8
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
+
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,13 +73,13 @@ def _student_value(env, names):
     return ", ".join(parts)[:80]
 
 # ------------------------------------------------------------------------------
-# ------------------------------------------------------------------------------
 # 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
 # ------------------------------------------------------------------------------
 LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
 # 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
+GRADER_VERSION = "2026-12-28"
 NOTEBOOK_FILE = "PythAPCS123_15-2_small_groups_apcs_c291.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -105,270 +103,147 @@ def fetch_google_account_info(env=None):
     google_name = str(env.get("google_name") or os.environ.get("GOOGLE_NAME") or "").strip() or None
     return google_email, google_name
 
-# ------------------------------------------------------------------------------
-# ------------------------------------------------------------------------------
-# 🔬 隔離重跑：填空格變數名跨格同名時的取值方式
-#
-# 填空格會重用 res、snapshot 這類名字，
-# 學生依序執行時後一格會覆蓋前一格，直接讀全域值會拿到別的題的答案。
-# 黃金標竿做法：先用每格獨有的常數設定（marker）從 IPython 輸入歷史 _ih
-# 定位學生實際執行的那一格，再在乾淨命名空間隔離重跑，取該格自己的結果。
-# 這樣既不受跨格覆蓋影響，也不會因為範例格含同樣的寫法就放水。
-# ------------------------------------------------------------------------------
 
-
-def _isolated_cell(env, marker, names, prelude=None):
-    """從 _ih 找最後一格含 marker 的程式碼，隔離重跑後回傳 {name: value}。
-
-    回傳 None 表示找不到該格或該格無法執行。取不到的名字不在字典裡，
-    checker 因此能分辨沒跑過與跑過但值不對。
-    prelude 只在這格執行前放進沙盒，用來同時接受題幹寫的名字與格子裡的變數名。
-    """
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
     raw = env.get("_ih") or env.get("In") or []
     if not isinstance(raw, list):
-        return None
-    src = None
-    for item in reversed(raw):
-        text = item if isinstance(item, str) else ""
-        if marker and marker in text:
-            src = text
-            break
-    if src is None:
-        return None
-    sandbox = {"__name__": "__grader_sandbox__"}
-    if isinstance(prelude, dict):
-        sandbox.update(prelude)
-    try:
-        exec(compile(src, "<cell>", "exec"), sandbox)
-    except Exception:
-        return None
-    return {name: sandbox.get(name, "__MISSING__") for name in names}
+        return []
 
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
 
-def _cell_code(env, marker):
-    """回傳該格去掉整行註解後的程式本文。找不到時回傳 None。"""
-    raw = env.get("_ih") or env.get("In") or []
-    if not isinstance(raw, list):
-        return None
-    src = None
-    for item in reversed(raw):
-        text = item if isinstance(item, str) else ""
-        if marker and marker in text:
-            src = text
-            break
-    if src is None:
-        return None
-    kept = []
-    for line in src.splitlines():
-        if line.strip().startswith("#"):
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
+
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
             continue
-        kept.append(line)
-    return "\n".join(kept)
-
-
-# 對拍前先深拷貝參數。元組裡的二維網格也要複製，避免學生函式改到下一筆測資。
-import copy
-
-
-def _run_solve(fn, args):
-    """呼叫學生函式，回傳 (成功與否, 回傳值或中文錯誤訊息)。"""
-    has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
-    is_main = threading.current_thread() is threading.main_thread()
-    can_alarm = has_alarm and is_main
-    old_handler = None
-    if can_alarm:
+        if any(m in item for m in grader_markers):
+            continue
         try:
-            old_handler = signal.signal(signal.SIGALRM, lambda s, f: (_ for _ in ()).throw(TimeoutError("函式執行逾時（可能陷入死迴圈）")))
-            signal.alarm(2)
-        except (ValueError, OSError):
-            can_alarm = False
-    try:
-        if isinstance(args, (list, dict)):
-            args = copy.deepcopy(args)
-        return True, fn(*args)
-    except RecursionError:
-        return False, "函式執行超出遞迴深度上限，請檢查終止條件"
-    except TimeoutError as te:
-        return False, str(te)
-    except Exception as exc:
-        return False, f"{type(exc).__name__}: {exc}"
-    finally:
-        if can_alarm:
-            try:
-                signal.alarm(0)
-                if old_handler is not None:
-                    signal.signal(signal.SIGALRM, old_handler)
-            except (ValueError, OSError):
-                pass
-
-import re
-import io
-import contextlib
-
-
-def _capture_print(fn, *args):
-    """呼叫會印出結果的學生函式，回傳 (成功與否, 輸出文字或中文錯誤訊息)。"""
-    buf = io.StringIO()
-    has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
-    is_main = threading.current_thread() is threading.main_thread()
-    can_alarm = has_alarm and is_main
-    old_handler = None
-    if can_alarm:
-        try:
-            old_handler = signal.signal(signal.SIGALRM, lambda s, f: (_ for _ in ()).throw(TimeoutError("函式執行逾時（可能陷入死迴圈）")))
-            signal.alarm(2)
-        except (ValueError, OSError):
-            can_alarm = False
-    try:
-        with contextlib.redirect_stdout(buf):
-            fn(*args)
-        return True, buf.getvalue().strip()
-    except RecursionError:
-        return False, "函式執行超出遞迴深度上限，請檢查終止條件"
-    except TimeoutError as te:
-        return False, str(te)
-    except Exception as exc:
-        return False, f"{type(exc).__name__}: {exc}"
-    finally:
-        if can_alarm:
-            try:
-                signal.alarm(0)
-                if old_handler is not None:
-                    signal.signal(signal.SIGALRM, old_handler)
-            except (ValueError, OSError):
-                pass
-
-def _student_fn(env, name):
-    """取出學生函式。沒有、不是函式時回傳 None。"""
-    fn = env.get(name, "__MISSING__")
-    if not callable(fn):
-        return None
-    code = getattr(fn, "__code__", None)
-    if code is not None and "___" in getattr(code, "co_names", ()):
-        return None
-    return fn
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
 
 
-# ==============================================================================
-# 15-1 c295 最大和 Checkers
-# ==============================================================================
-
-
-def _check_q152_1(g):
-    """15.2.1 練習題：追蹤單一小群體成員。"""
-    fn = _student_fn(g, "trace_cycle")
-    if fn is None:
-        return False, "請完成 15.2.2 練習題 trace_cycle 並點擊播放鍵執行！"
-    cases = [
-        (([1, 2, 0], 0), [0, 1, 2]),
-        (([0, 2, 1], 1), [1, 2]),
-        (([0], 0), [0]),
-    ]
-    for args, expect in cases:
-        ok, got = _run_solve(fn, args)
-        if not ok:
-            return False, got
-        if got != expect:
-            return False, f"trace_cycle({args[0]!r}, {args[1]}) 回傳 {got!r}，預期 {expect!r}。"
-    return True, "單環追蹤正確：群體成員名單完全吻合！"
-
-
-def _check_q152_2(g):
-    """15.2.2 練習題：批量標記與未拜訪計數。"""
-    fn = _student_fn(g, "count_unvisited")
-    if fn is None:
-        return False, "請完成 15.2.3 練習題 count_unvisited 並點擊播放鍵執行！"
-    cases = [
-        ((5, [0, 4]), 3),
-        ((10, [1, 3, 5, 7, 9]), 5),
-        ((3, [0, 1, 2]), 0),
-    ]
-    for args, expect in cases:
-        ok, got = _run_solve(fn, args)
-        if not ok:
-            return False, got
-        if got != expect:
-            return False, f"count_unvisited({args[0]}, {args[1]!r}) 回傳 {got!r}，預期 {expect!r}。"
-    return True, "未訪統計正確：剩餘未拜訪人數完全吻合！"
-
-
-def _check_q152_3(g):
-    """15.2.3 練習題：多起點分別追蹤歷程。"""
-    fn = _student_fn(g, "test_multi_trace")
-    if fn is None:
-        return False, "請完成 15.2.4 練習題 test_multi_trace 並點擊播放鍵執行！"
-    cases = [
-        (([0, 2, 1], [0, 1]), [[0], [1, 2]]),
-        (([1, 0, 3, 2], [0, 2]), [[0, 1], [2, 3]]),
-    ]
-    for args, expect in cases:
-        ok, got = _run_solve(fn, args)
-        if not ok:
-            return False, got
-        if got != expect:
-            return False, f"test_multi_trace({args[0]!r}, {args[1]!r}) 回傳 {got!r}，預期 {expect!r}。"
-    return True, "多起點歷程正確：各群體成員劃分完全吻合！"
-
-
-def _check_q152_4(g):
-    """15.2.4 練習題：計算小群體數量 calculate_groups。"""
-    fn = _student_fn(g, "calculate_groups")
-    if fn is None:
-        return False, "請完成 15.2.5 練習題 calculate_groups 並點擊播放鍵執行！"
-    cases = [
-        ((4, [1, 0, 3, 2]), 2),
-        ((6, [1, 2, 0, 4, 5, 3]), 2),
-        ((3, [0, 1, 2]), 3),
-    ]
-    for args, expect in cases:
-        ok, got = _run_solve(fn, args)
-        if not ok:
-            return False, got
-        if got != expect:
-            return False, f"calculate_groups({args[0]}, {args[1]!r}) 回傳 {got!r}，預期 {expect!r}。"
-    return True, "群體計算正確：獨立群體個數統計完全吻合！"
-
-
-def _check_q152_5(g):
-    """15.2.5 練習題：極端邊界案例驗證。"""
-    fn = _student_fn(g, "test_extreme_case")
-    if fn is None:
-        return False, "請完成 15.2.6 練習題 test_extreme_case 並點擊播放鍵執行！"
-    cases = [
-        (([0, 1, 2, 3, 4],), 5),
-        (([1, 2, 3, 4, 0],), 1),
-        (([0],), 1),
-    ]
-    for args, expect in cases:
-        ok, got = _run_solve(fn, args)
-        if not ok:
-            return False, got
-        if got != expect:
-            return False, f"test_extreme_case({args[0]!r}) 回傳 {got!r}，預期 {expect!r}。"
-    return True, "邊界檢驗正確：全員自環與全員一大環結果完全正確！"
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
 
 
 def _check_solve_c291(g):
-    """15-2 對拍題：solve_small_groups 對官方範例與邊界。"""
+    """15-2 對拍題：僅讀取學生實作之 solve_small_groups(n, friends)，嚴禁撈取範例與解答庫。"""
+    import copy
+    import signal
+    import threading
+
     fn = g.get("solve_small_groups")
     if not callable(fn):
-        return False, "找不到解題函式 solve_small_groups，請在 15.2.5 挑戰題儲存格（cell#23）點擊播放鍵執行！"
+        return False, "找不到解題函式 solve_small_groups，請在 15.2.6 挑戰題（cell#31）實作 def solve_small_groups(n, friends): 並點擊播放鍵執行！"
+    code = getattr(fn, "__code__", None)
+    if code is not None and "___" in getattr(code, "co_names", ()):
+        return False, "solve_small_groups 內尚有未填寫的 ___，請補完後再執行！"
+
     cases = [
-        (3, [0, 2, 1], 2),
         (10, [4, 7, 2, 9, 6, 0, 8, 1, 5, 3], 4),
+        (3, [0, 2, 1], 2),
         (4, [1, 2, 3, 0], 1),
         (5, [0, 1, 2, 3, 4], 5),
         (1, [0], 1),
+        (6, [1, 2, 0, 4, 5, 3], 2),
+        (2, [1, 0], 1),
     ]
     for n, friends, expect in cases:
-        ok, got = _run_solve(fn, (n, friends))
-        if not ok:
-            return False, got
-        if got != expect:
-            return False, f"輸入 n={n}, friends={friends!r}，回傳 {got!r}，預期 {expect!r}。"
-    return True, "官方範例與邊界測資全數通過！獨立小群體總數計算完全正確。"
+        has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
+        is_main = threading.current_thread() is threading.main_thread()
+        can_alarm = has_alarm and is_main
+        old_handler = None
+        if can_alarm:
+            try:
+                old_handler = signal.signal(
+                    signal.SIGALRM,
+                    lambda s, f: (_ for _ in ()).throw(TimeoutError("函式執行逾時（可能陷入死迴圈）")),
+                )
+                signal.alarm(2)
+            except (ValueError, OSError):
+                can_alarm = False
+        try:
+            call_args = copy.deepcopy((n, friends))
+            got = fn(*call_args)
+        except RecursionError:
+            return False, "函式執行超出遞迴深度上限，請檢查終止條件"
+        except TimeoutError as te:
+            return False, str(te)
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+        finally:
+            if can_alarm:
+                try:
+                    signal.alarm(0)
+                    if old_handler is not None:
+                        signal.signal(signal.SIGALRM, old_handler)
+                except (ValueError, OSError):
+                    pass
+
+        if type(got) is not int or got != expect:
+            return False, f"輸入 n={n}, friends={friends!r}，回傳 {got!r}，預期整數 {expect!r}。"
+    return True, "七組官方範例與邊界測資全數通過！獨立小群體總數計算完全正確。"
+
 
 def auto_grade_unit_15_2(env=None):
+    import ast
+    import copy
+    import io
+    import contextlib
+    import signal
+    import threading
+
     env = _student_env(env)
     total_score = 0
     max_score = 100
@@ -404,47 +279,269 @@ def auto_grade_unit_15_2(env=None):
 
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+    cells = _parsed_cells(env)
 
-    # 題目檢驗清單：(子單元, 題型, 題目說明, 配分, 檢驗邏輯)
-        # ----------------------------------------------------------------------
+    def _student_fn(ns, name):
+        fn = ns.get(name)
+        if not callable(fn):
+            return None
+        code = getattr(fn, "__code__", None)
+        if code is not None and "___" in getattr(code, "co_names", ()):
+            return None
+        return fn
+
+    def _run_fn(fn, args):
+        has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
+        is_main = threading.current_thread() is threading.main_thread()
+        can_alarm = has_alarm and is_main
+        old_handler = None
+        if can_alarm:
+            try:
+                old_handler = signal.signal(
+                    signal.SIGALRM,
+                    lambda s, f: (_ for _ in ()).throw(TimeoutError("函式執行逾時（可能陷入死迴圈）")),
+                )
+                signal.alarm(2)
+            except (ValueError, OSError):
+                can_alarm = False
+        try:
+            call_args = copy.deepcopy(args)
+            return True, fn(*call_args)
+        except RecursionError:
+            return False, "函式執行超出遞迴深度上限，請檢查終止條件"
+        except TimeoutError as te:
+            return False, str(te)
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+        finally:
+            if can_alarm:
+                try:
+                    signal.alarm(0)
+                    if old_handler is not None:
+                        signal.signal(signal.SIGALRM, old_handler)
+                except (ValueError, OSError):
+                    pass
+
+    def _capture_stdout(fn, args):
+        buf = io.StringIO()
+        has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
+        is_main = threading.current_thread() is threading.main_thread()
+        can_alarm = has_alarm and is_main
+        old_handler = None
+        if can_alarm:
+            try:
+                old_handler = signal.signal(
+                    signal.SIGALRM,
+                    lambda s, f: (_ for _ in ()).throw(TimeoutError("函式執行逾時（可能陷入死迴圈）")),
+                )
+                signal.alarm(2)
+            except (ValueError, OSError):
+                can_alarm = False
+        try:
+            call_args = copy.deepcopy(args)
+            with contextlib.redirect_stdout(buf):
+                fn(*call_args)
+            return True, buf.getvalue()
+        except RecursionError:
+            return False, "函式執行超出遞迴深度上限，請檢查終止條件"
+        except TimeoutError as te:
+            return False, str(te)
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+        finally:
+            if can_alarm:
+                try:
+                    signal.alarm(0)
+                    if old_handler is not None:
+                        signal.signal(signal.SIGALRM, old_handler)
+                except (ValueError, OSError):
+                    pass
+
+    def _run_cell_sandbox(tree, overrides=None):
+        """在乾淨命名空間中執行 AST，並可依 overrides 覆寫頂層變數（含解包賦值）。"""
+        mod = copy.deepcopy(tree)
+        applied = set()
+        if overrides:
+            new_body = []
+            for stmt in mod.body:
+                if isinstance(stmt, ast.Assert):
+                    continue
+                new_body.append(stmt)
+                targets = []
+                if isinstance(stmt, ast.Assign):
+                    for t in stmt.targets:
+                        for sub in ast.walk(t):
+                            if isinstance(sub, ast.Name):
+                                targets.append(sub.id)
+                elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                    targets.append(stmt.target.id)
+                for name in targets:
+                    if name in overrides and name not in applied:
+                        assign_node = ast.Assign(
+                            targets=[ast.Name(id=name, ctx=ast.Store())],
+                            value=ast.parse(repr(overrides[name]), mode="eval").body,
+                        )
+                        new_body.append(assign_node)
+                        applied.add(name)
+            mod.body = new_body
+            ast.fix_missing_locations(mod)
+            if applied != set(overrides):
+                return False, {}, "缺少題目初始輸入變數，請保留原本的初始變數宣告。"
+        has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
+        is_main = threading.current_thread() is threading.main_thread()
+        can_alarm = has_alarm and is_main
+        old_handler = None
+        if can_alarm:
+            try:
+                old_handler = signal.signal(
+                    signal.SIGALRM,
+                    lambda s, f: (_ for _ in ()).throw(TimeoutError("程式碼執行逾時（可能陷入死迴圈）")),
+                )
+                signal.alarm(2)
+            except (ValueError, OSError):
+                can_alarm = False
+        sandbox = {"__name__": "__grader_sandbox__"}
+        buf = io.StringIO()
+        try:
+            code_obj = compile(mod, "<cell>", "exec")
+            with contextlib.redirect_stdout(buf):
+                exec(code_obj, sandbox)
+            return True, sandbox, buf.getvalue()
+        except RecursionError:
+            return False, {}, "程式碼執行超出遞迴深度上限，請檢查終止條件"
+        except TimeoutError as te:
+            return False, {}, str(te)
+        except Exception as exc:
+            return False, {}, f"{type(exc).__name__}: {exc}"
+        finally:
+            if can_alarm:
+                try:
+                    signal.alarm(0)
+                    if old_handler is not None:
+                        signal.signal(signal.SIGALRM, old_handler)
+                except (ValueError, OSError):
+                    pass
+
+    def _is_int_list(val):
+        return isinstance(val, list) and all(type(v) is int for v in val)
+
+    def _is_nested_int_list(val):
+        return isinstance(val, list) and all(_is_int_list(row) for row in val)
+
+    def _check_q152_1(g):
+        """15-2-1 練習題：追蹤單一小群體成員 trace_cycle(f_list, start)。"""
+        fn = _student_fn(g, "trace_cycle")
+        if fn is None:
+            return False, "請完成 15.2.2 練習題（cell#10）trace_cycle 並點擊播放鍵執行！"
+        cases = [
+            (([1, 2, 0], 0), [0, 1, 2]),
+            (([0, 2, 1], 1), [1, 2]),
+            (([0], 0), [0]),
+            (([0, 1, 2], 1), [1]),
+            (([2, 3, 0, 1], 3), [3, 1]),
+        ]
+        for args, expect in cases:
+            ok, got = _run_fn(fn, args)
+            if not ok:
+                return False, got
+            if not _is_int_list(got) or got != expect:
+                return False, f"trace_cycle({args[0]!r}, {args[1]}) 回傳 {got!r}，預期 list[int]：{expect!r}。"
+        return True, "單環追蹤正確：五組測資（含自環與非 0 起點）完全吻合！"
+
+    def _check_q152_2(g):
+        """15-2-2 練習題：批量標記與未拜訪計數 count_unvisited(n, group)。"""
+        fn = _student_fn(g, "count_unvisited")
+        if fn is None:
+            return False, "請完成 15.2.3 練習題（cell#15）count_unvisited 並點擊播放鍵執行！"
+        cases = [
+            ((5, [0, 4]), 3),
+            ((10, [1, 3, 5, 7, 9]), 5),
+            ((3, [0, 1, 2]), 0),
+            ((4, []), 4),
+        ]
+        for args, expect in cases:
+            ok, got = _run_fn(fn, args)
+            if not ok:
+                return False, got
+            if type(got) is not int or got != expect:
+                return False, f"count_unvisited({args[0]}, {args[1]!r}) 回傳 {got!r}，預期整數 {expect!r}。"
+        return True, "未訪統計正確：四組測資剩餘未拜訪人數完全吻合！"
+
+    def _check_q152_3(g):
+        """15-2-3 練習題：多起點分別追蹤歷程 test_multi_trace(f_arr, starts)。"""
+        fn = _student_fn(g, "test_multi_trace")
+        if fn is None:
+            return False, "請完成 15.2.4 練習題（cell#20）test_multi_trace 並點擊播放鍵執行！"
+        cases = [
+            (([0, 2, 1], [0, 1]), [[0], [1, 2]]),
+            (([1, 0, 3, 2], [0, 2]), [[0, 1], [2, 3]]),
+            (([0, 1, 2], [0, 1, 2]), [[0], [1], [2]]),
+        ]
+        for args, expect in cases:
+            ok, got = _run_fn(fn, args)
+            if not ok:
+                return False, got
+            if not _is_nested_int_list(got) or got != expect:
+                return False, f"test_multi_trace({args[0]!r}, {args[1]!r}) 回傳 {got!r}，預期 {expect!r}。"
+        return True, "多起點歷程正確：三組測資群體成員劃分完全吻合！"
+
+    def _check_q152_4(g):
+        """15-2-4 練習題：計算小群體數量 calculate_groups(n, f_arr)。"""
+        fn = _student_fn(g, "calculate_groups")
+        if fn is None:
+            return False, "請完成 15.2.5 練習題（cell#25）calculate_groups 並點擊播放鍵執行！"
+        cases = [
+            ((4, [1, 0, 3, 2]), 2),
+            ((4, [0, 1, 2, 3]), 4),
+            ((4, [1, 2, 3, 0]), 1),
+            ((6, [1, 2, 0, 4, 5, 3]), 2),
+            ((3, [0, 1, 2]), 3),
+            ((1, [0]), 1),
+            ((5, [1, 2, 3, 4, 0]), 1),
+        ]
+        for args, expect in cases:
+            ok, got = _run_fn(fn, args)
+            if not ok:
+                return False, got
+            if type(got) is not int or got != expect:
+                return False, f"calculate_groups({args[0]}, {args[1]!r}) 回傳 {got!r}，預期整數 {expect!r}。"
+        return True, "群體計算正確：七組測資獨立群體個數統計完全吻合！"
+
+    def _check_q152_5(g):
+        """15-2-5 練習題：極端邊界案例驗證 test_extreme_case(f_list)。"""
+        fn = _student_fn(g, "test_extreme_case")
+        if fn is None:
+            return False, "請完成 15.2.6 練習題（cell#30）test_extreme_case 並點擊播放鍵執行！"
+        cases = [
+            (([0, 1, 2, 3, 4],), 5),
+            (([1, 2, 3, 4, 0],), 1),
+            (([0],), 1),
+            (([0, 2, 1, 4, 5, 3],), 3),
+        ]
+        for args, expect in cases:
+            ok, got = _run_fn(fn, args)
+            if not ok:
+                return False, got
+            if type(got) is not int or got != expect:
+                return False, f"test_extreme_case({args[0]!r}) 回傳 {got!r}，預期整數 {expect!r}。"
+        return True, "邊界檢驗正確：四組測資（含全員自環與大環）結果完全正確！"
+
+    # 題目檢驗清單：(子單元, 題型, 題目說明, 配分, 觀察變數, 檢驗邏輯)
     test_cases = [
-        # ----------------------------------------------------------------------
-        # 15-2-1 單環追蹤 (共 18 分)
-        # ----------------------------------------------------------------------
         ("15-2-1", "練習題", "追蹤單一小群體成員名單", 18, ("trace_cycle",),
          lambda g: _check_q152_1(g)),
-
-        # ----------------------------------------------------------------------
-        # 15-2-2 拜訪標記統計 (共 18 分)
-        # ----------------------------------------------------------------------
         ("15-2-2", "練習題", "統計剩餘未拜訪人數", 18, ("count_unvisited",),
          lambda g: _check_q152_2(g)),
-
-        # ----------------------------------------------------------------------
-        # 15-2-3 多起點追蹤歷程 (共 18 分)
-        # ----------------------------------------------------------------------
         ("15-2-3", "練習題", "多起點各自走訪小群體", 18, ("test_multi_trace",),
          lambda g: _check_q152_3(g)),
-
-        # ----------------------------------------------------------------------
-        # 15-2-4 群體個數計算 (共 18 分)
-        # ----------------------------------------------------------------------
         ("15-2-4", "練習題", "線性掃描計算獨立群體數", 18, ("calculate_groups",),
          lambda g: _check_q152_4(g)),
-
-        # ----------------------------------------------------------------------
-        # 15-2-5 極端邊界驗證 (共 18 分)
-        # ----------------------------------------------------------------------
         ("15-2-5", "練習題", "全員自環與全員一大環", 18, ("test_extreme_case",),
          lambda g: _check_q152_5(g)),
-
-        # ----------------------------------------------------------------------
-        # 15-2-9 對拍題 (共 10 分)
-        # ----------------------------------------------------------------------
-        ("15-2-9", "對拍題", "小群體求解官方範例對拍", 10,
-         ("solve_c291_small_groups", "solve_small_groups"),
+        ("15-2-9", "對拍題", "小群體求解官方範例對拍", 10, ("solve_small_groups",),
          lambda g: _check_solve_c291(g)),
     ]
+
     pass_count = 0
     item_results = []
     item_outputs = []

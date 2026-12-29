@@ -7,7 +7,7 @@
 # 🕵️‍♂️【給順藤摸瓜找到這裡的程式冒險者 —— 一封來自教材團隊的良心提醒信】
 #
 # 嗨！聰明的同學：
-# 如果你有本事一路順著 Colab 的程式碼追查到這裡，並打開了這份評分腳本，
+# 如果你有本事一路順著 Colab 的程式碼追查到 GitHub，並打開了這份評分腳本，
 # 我們要真誠地為你喝采！這代表你具備敏銳的觀察力、駭客的探究精神，以及優異的程式直覺。
 # 這種「打破砂鍋問到底、想搞懂系統底層怎麼運作」的好奇心，正是優秀工程師最珍貴的特質。
 #
@@ -23,12 +23,9 @@
 # ==============================================================================
 
 import sys
-import signal
-import threading
 import os
-import io
+import ast
 import json
-import contextlib
 import urllib.request
 import urllib.parse
 import unicodedata
@@ -41,6 +38,7 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 # 確保輸出支援 UTF-8
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
+
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,13 +73,13 @@ def _student_value(env, names):
     return ", ".join(parts)[:80]
 
 # ------------------------------------------------------------------------------
-# ------------------------------------------------------------------------------
 # 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
 # ------------------------------------------------------------------------------
 LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
 # 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
+GRADER_VERSION = "2026-12-28"
 NOTEBOOK_FILE = "PythAPCS123_15-3_robot_path_apcs_e287.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -105,194 +103,174 @@ def fetch_google_account_info(env=None):
     google_name = str(env.get("google_name") or os.environ.get("GOOGLE_NAME") or "").strip() or None
     return google_email, google_name
 
-# ------------------------------------------------------------------------------
-# ------------------------------------------------------------------------------
-# 🔬 隔離重跑：填空格變數名跨格同名時的取值方式
-#
-# 填空格會重用 res、snapshot 這類名字，
-# 學生依序執行時後一格會覆蓋前一格，直接讀全域值會拿到別的題的答案。
-# 黃金標竿做法：先用每格獨有的常數設定（marker）從 IPython 輸入歷史 _ih
-# 定位學生實際執行的那一格，再在乾淨命名空間隔離重跑，取該格自己的結果。
-# 這樣既不受跨格覆蓋影響，也不會因為範例格含同樣的寫法就放水。
-# ------------------------------------------------------------------------------
 
-
-def _isolated_cell(env, marker, names, prelude=None):
-    """從 _ih 找最後一格含 marker 的程式碼，隔離重跑後回傳 {name: value}。
-
-    回傳 None 表示找不到該格或該格無法執行。取不到的名字不在字典裡，
-    checker 因此能分辨沒跑過與跑過但值不對。
-    prelude 只在這格執行前放進沙盒，用來同時接受題幹寫的名字與格子裡的變數名。
-    """
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
     raw = env.get("_ih") or env.get("In") or []
     if not isinstance(raw, list):
-        return None
-    src = None
-    for item in reversed(raw):
-        text = item if isinstance(item, str) else ""
-        if marker and marker in text:
-            src = text
-            break
-    if src is None:
-        return None
-    sandbox = {"__name__": "__grader_sandbox__"}
-    if isinstance(prelude, dict):
-        sandbox.update(prelude)
-    try:
-        exec(compile(src, "<cell>", "exec"), sandbox)
-    except Exception:
-        return None
-    return {name: sandbox.get(name, "__MISSING__") for name in names}
+        return []
 
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
 
-def _cell_code(env, marker):
-    """回傳該格去掉整行註解後的程式本文。找不到時回傳 None。"""
-    raw = env.get("_ih") or env.get("In") or []
-    if not isinstance(raw, list):
-        return None
-    src = None
-    for item in reversed(raw):
-        text = item if isinstance(item, str) else ""
-        if marker and marker in text:
-            src = text
-            break
-    if src is None:
-        return None
-    kept = []
-    for line in src.splitlines():
-        if line.strip().startswith("#"):
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
+
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
             continue
-        kept.append(line)
-    return "\n".join(kept)
-
-
-# 對拍前先深拷貝參數。元組裡的二維網格也要複製，避免學生函式改到下一筆測資。
-import copy
-
-
-def _run_solve(fn, args):
-    """呼叫學生函式，回傳 (成功與否, 回傳值或中文錯誤訊息)。"""
-    has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
-    is_main = threading.current_thread() is threading.main_thread()
-    can_alarm = has_alarm and is_main
-    old_handler = None
-    if can_alarm:
+        if any(m in item for m in grader_markers):
+            continue
         try:
-            old_handler = signal.signal(signal.SIGALRM, lambda s, f: (_ for _ in ()).throw(TimeoutError("函式執行逾時（可能陷入死迴圈）")))
-            signal.alarm(2)
-        except (ValueError, OSError):
-            can_alarm = False
-    try:
-        if isinstance(args, (list, dict)):
-            args = copy.deepcopy(args)
-        return True, fn(*args)
-    except RecursionError:
-        return False, "函式執行超出遞迴深度上限，請檢查終止條件"
-    except TimeoutError as te:
-        return False, str(te)
-    except Exception as exc:
-        return False, f"{type(exc).__name__}: {exc}"
-    finally:
-        if can_alarm:
-            try:
-                signal.alarm(0)
-                if old_handler is not None:
-                    signal.signal(signal.SIGALRM, old_handler)
-            except (ValueError, OSError):
-                pass
-
-import re
-
-
-def _check_q153_1(g):
-    """15.3.1 填空題：尚未找到最小值前，初值必須是 float('inf')。"""
-    got = _isolated_cell(g, "初始極大值常數：", ("initial_lowest",)) or {}
-    val = got.get("initial_lowest", "__MISSING__")
-    if val != "__MISSING__" and val == float("inf"):
-        return True, "初始極大值正確：initial_lowest 是 float('inf')！"
-    if val != "__MISSING__":
-        return False, f"initial_lowest 目前是 {val!r}，預期是 float('inf')。請不要先填一個普通數字。"
-    return False, "請在 15.3.1 填空題把 ___ 換成 float('inf')，並點擊播放鍵執行！"
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
 
 
-def _check_q153_2(g):
-    """15.3.2 填空題：雙層迴圈更新行座標時要寫入 j。"""
-    marker = "最小值 {lowest} 位於"
-    got = _isolated_cell(g, marker, ("best_r", "best_c", "lowest")) or {}
-    code = _cell_code(g, marker) or ""
-    best_r = got.get("best_r", "__MISSING__")
-    best_c = got.get("best_c", "__MISSING__")
-    lowest = got.get("lowest", "__MISSING__")
-    wrote_j = re.search(r"best_c\s*=\s*j\b", code) is not None
-    if best_r == 0 and best_c == 1 and lowest == 2 and wrote_j:
-        return True, "最小值座標正確：2 位於 (0, 1)，行座標用 j 更新！"
-    if best_r != "__MISSING__":
-        return False, (
-            f"目前 best_r={best_r!r}、best_c={best_c!r}、lowest={lowest!r}。"
-            "這張小地圖的最小值 2 在第 0 列第 1 行，內層迴圈的行座標是 j。"
-        )
-    return False, "請在 15.3.2 填空題把 ___ 換成 j，並點擊播放鍵執行！"
-
-
-def _check_q153_3(g):
-    """15.3.3 填空題：向左的行位移是 -1。"""
-    got = _isolated_cell(g, "四方向行位移 dc：", ("dc",)) or {}
-    dc = got.get("dc", "__MISSING__")
-    if dc == [0, 0, -1, 1]:
-        return True, "四方向行位移正確：dc = [0, 0, -1, 1]！"
-    if dc != "__MISSING__":
-        return False, f"dc 目前是 {dc!r}，預期是 [0, 0, -1, 1]。向左是 -1，向右是 1。"
-    return False, "請在 15.3.3 填空題把向左的 ___ 換成 -1，並點擊播放鍵執行！"
-
-
-def _check_q153_5(g):
-    """15.3.5 填空題：還沒找到下一步時，列號初值是 -1。"""
-    got = _isolated_cell(g, "預設未找到目的地之行號：", ("target_row",)) or {}
-    val = got.get("target_row", "__MISSING__")
-    if val == -1:
-        return True, "無路可走的初值正確：target_row = -1！"
-    if val != "__MISSING__":
-        return False, f"target_row 目前是 {val!r}，預期是 -1。"
-    return False, "請在 15.3.5 填空題把 ___ 換成 -1，並點擊播放鍵執行！"
-
-
-def _check_q153_8(g):
-    """15.3.8 填空題：最壞走訪格數是 100 * 100。"""
-    got = _isolated_cell(g, "最大可能走訪格數：", ("max_operations",)) or {}
-    val = got.get("max_operations", "__MISSING__")
-    if val == 10000:
-        return True, "最大走訪格數正確：100 * 100 = 10000！"
-    if val != "__MISSING__":
-        return False, f"max_operations 目前是 {val!r}，預期是 10000。"
-    return False, "請在 15.3.8 填空題把 ___ 換成 100 * 100，並點擊播放鍵執行！"
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
 
 
 def _check_solve_robot(g):
-    """15-3 對拍題：solve_e287_standard 或 solve_e287_sentinel 對筆記本四組範例。"""
-    fn = g.get("solve_e287_standard") or g.get("solve_e287_sentinel")
-    if not callable(fn):
-        return False, "找不到解題函式 solve_e287_standard 或 solve_e287_sentinel，請在 15.3 練習題儲存格點擊播放鍵執行！"
+    """15-3 對拍題：solve_e287_standard 或 solve_e287_sentinel，嚴禁讀取解答庫。"""
+    import copy
+    import signal
+    import threading
+
+    candidates = []
+    for name in ("solve_e287_standard", "solve_e287_sentinel"):
+        f = g.get(name)
+        if callable(f):
+            candidates.append((name, f))
+    if not candidates:
+        return False, "找不到解題函式 solve_e287_standard 或 solve_e287_sentinel，請在 15.3.6／15.3.7 練習題儲存格點擊播放鍵執行！"
+
     cases = [
         ((1, 7, [[1, 2, 3, 4, 5, 6, 7]]), 28),
         ((3, 4, [[9, 1, 8, 14], [7, 2, 5, 13], [6, 3, 4, 12]]), 62),
         ((1, 1, [[99]]), 99),
         ((2, 2, [[1, 2], [4, 3]]), 10),
+        ((2, 1, [[5], [2]]), 7),
+        ((2, 3, [[10, 1, 20], [30, 2, 40]]), 43),
+        ((3, 3, [[5, 0, 9], [8, 3, 1], [7, 4, 2]]), 30),
+        ((3, 3, [[90, 80, 70], [60, 2, 50], [40, 1, 3]]), 56),
     ]
-    hint = "請檢查：起點是不是全域最小值？鄰居走訪是不是越界或已走過未排除？"
-    got = None
-    for args, expect in cases:
-        ok, got = _run_solve(fn, args)
-        if not ok:
-            return False, got
-        if got != expect:
-            r, c, grid = args
-            return False, (
-                f"第一筆不符：輸入 r={r}, c={c}, grid={grid!r}，"
-                f"你的回傳 {got!r}，預期 {expect}。{hint}"
-            )
-    return True, f"四組筆記本範例全數通過！走訪總和正確（最後一組 {got}）。"
+    hint = "請檢查：起點是不是全域最小值？鄰居走訪是不是越界、已走過或死胡同未正確停止？"
+    first_err = None
+    for _fn_name, fn in candidates:
+        code = getattr(fn, "__code__", None)
+        if code is not None and "___" in getattr(code, "co_names", ()):
+            if first_err is None:
+                first_err = f"{_fn_name} 內尚有未填寫的 ___，請補完後再執行！"
+            continue
+        fn_ok = True
+        fn_err = None
+        got = None
+        for args, expect in cases:
+            has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
+            is_main = threading.current_thread() is threading.main_thread()
+            can_alarm = has_alarm and is_main
+            old_handler = None
+            if can_alarm:
+                try:
+                    old_handler = signal.signal(
+                        signal.SIGALRM,
+                        lambda s, f: (_ for _ in ()).throw(TimeoutError("函式執行逾時（可能陷入死迴圈）")),
+                    )
+                    signal.alarm(2)
+                except (ValueError, OSError):
+                    can_alarm = False
+            try:
+                call_args = copy.deepcopy(args)
+                got = fn(*call_args)
+            except RecursionError:
+                fn_ok, fn_err = False, "函式執行超出遞迴深度上限，請檢查終止條件"
+                break
+            except TimeoutError as te:
+                fn_ok, fn_err = False, str(te)
+                break
+            except Exception as exc:
+                fn_ok, fn_err = False, f"{type(exc).__name__}: {exc}"
+                break
+            finally:
+                if can_alarm:
+                    try:
+                        signal.alarm(0)
+                        if old_handler is not None:
+                            signal.signal(signal.SIGALRM, old_handler)
+                    except (ValueError, OSError):
+                        pass
+
+            if type(got) is not int or got != expect:
+                r, c, grid = args
+                fn_ok = False
+                fn_err = (
+                    f"第一筆不符：輸入 r={r}, c={c}, grid={grid!r}，"
+                    f"你的回傳 {got!r}，預期整數 {expect}。{hint}"
+                )
+                break
+        if fn_ok:
+            return True, f"八組範例與邊界測資全數通過！走訪總和正確（最後一組 {got}）。"
+        if first_err is None:
+            first_err = fn_err
+    return False, first_err or "解題函式未通過測資，請檢查實作邏輯。"
+
 
 def auto_grade_unit_15_3(env=None):
+    import ast
+    import copy
+    import io
+    import math
+    import contextlib
+    import signal
+    import threading
+
     env = _student_env(env)
     total_score = 0
     max_score = 100
@@ -328,46 +306,245 @@ def auto_grade_unit_15_3(env=None):
 
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+    cells = _parsed_cells(env)
 
-    # 題目檢驗清單：(子單元, 題型, 題目說明, 配分, 檢驗邏輯)
-        # ----------------------------------------------------------------------
+    def _student_fn(ns, name):
+        fn = ns.get(name)
+        if not callable(fn):
+            return None
+        code = getattr(fn, "__code__", None)
+        if code is not None and "___" in getattr(code, "co_names", ()):
+            return None
+        return fn
+
+    def _run_fn(fn, args):
+        has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
+        is_main = threading.current_thread() is threading.main_thread()
+        can_alarm = has_alarm and is_main
+        old_handler = None
+        if can_alarm:
+            try:
+                old_handler = signal.signal(
+                    signal.SIGALRM,
+                    lambda s, f: (_ for _ in ()).throw(TimeoutError("函式執行逾時（可能陷入死迴圈）")),
+                )
+                signal.alarm(2)
+            except (ValueError, OSError):
+                can_alarm = False
+        try:
+            call_args = copy.deepcopy(args)
+            return True, fn(*call_args)
+        except RecursionError:
+            return False, "函式執行超出遞迴深度上限，請檢查終止條件"
+        except TimeoutError as te:
+            return False, str(te)
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+        finally:
+            if can_alarm:
+                try:
+                    signal.alarm(0)
+                    if old_handler is not None:
+                        signal.signal(signal.SIGALRM, old_handler)
+                except (ValueError, OSError):
+                    pass
+
+    def _capture_stdout(fn, args):
+        buf = io.StringIO()
+        has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
+        is_main = threading.current_thread() is threading.main_thread()
+        can_alarm = has_alarm and is_main
+        old_handler = None
+        if can_alarm:
+            try:
+                old_handler = signal.signal(
+                    signal.SIGALRM,
+                    lambda s, f: (_ for _ in ()).throw(TimeoutError("函式執行逾時（可能陷入死迴圈）")),
+                )
+                signal.alarm(2)
+            except (ValueError, OSError):
+                can_alarm = False
+        try:
+            call_args = copy.deepcopy(args)
+            with contextlib.redirect_stdout(buf):
+                fn(*call_args)
+            return True, buf.getvalue()
+        except RecursionError:
+            return False, "函式執行超出遞迴深度上限，請檢查終止條件"
+        except TimeoutError as te:
+            return False, str(te)
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+        finally:
+            if can_alarm:
+                try:
+                    signal.alarm(0)
+                    if old_handler is not None:
+                        signal.signal(signal.SIGALRM, old_handler)
+                except (ValueError, OSError):
+                    pass
+
+    def _run_cell_sandbox(tree, overrides=None):
+        """在乾淨命名空間中執行 AST，並可依 overrides 覆寫頂層變數（含解包賦值）。"""
+        mod = copy.deepcopy(tree)
+        applied = set()
+        if overrides:
+            new_body = []
+            for stmt in mod.body:
+                if isinstance(stmt, ast.Assert):
+                    continue
+                new_body.append(stmt)
+                targets = []
+                if isinstance(stmt, ast.Assign):
+                    for t in stmt.targets:
+                        for sub in ast.walk(t):
+                            if isinstance(sub, ast.Name):
+                                targets.append(sub.id)
+                elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                    targets.append(stmt.target.id)
+                for name in targets:
+                    if name in overrides and name not in applied:
+                        assign_node = ast.Assign(
+                            targets=[ast.Name(id=name, ctx=ast.Store())],
+                            value=ast.parse(repr(overrides[name]), mode="eval").body,
+                        )
+                        new_body.append(assign_node)
+                        applied.add(name)
+            mod.body = new_body
+            ast.fix_missing_locations(mod)
+            if applied != set(overrides):
+                return False, {}, "缺少題目初始輸入變數，請保留原本的初始變數宣告。"
+        has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
+        is_main = threading.current_thread() is threading.main_thread()
+        can_alarm = has_alarm and is_main
+        old_handler = None
+        if can_alarm:
+            try:
+                old_handler = signal.signal(
+                    signal.SIGALRM,
+                    lambda s, f: (_ for _ in ()).throw(TimeoutError("程式碼執行逾時（可能陷入死迴圈）")),
+                )
+                signal.alarm(2)
+            except (ValueError, OSError):
+                can_alarm = False
+        sandbox = {"__name__": "__grader_sandbox__"}
+        buf = io.StringIO()
+        try:
+            code_obj = compile(mod, "<cell>", "exec")
+            with contextlib.redirect_stdout(buf):
+                exec(code_obj, sandbox)
+            return True, sandbox, buf.getvalue()
+        except RecursionError:
+            return False, {}, "程式碼執行超出遞迴深度上限，請檢查終止條件"
+        except TimeoutError as te:
+            return False, {}, str(te)
+        except Exception as exc:
+            return False, {}, f"{type(exc).__name__}: {exc}"
+        finally:
+            if can_alarm:
+                try:
+                    signal.alarm(0)
+                    if old_handler is not None:
+                        signal.signal(signal.SIGALRM, old_handler)
+                except (ValueError, OSError):
+                    pass
+
+    def _is_int_list(val):
+        return isinstance(val, list) and all(type(v) is int for v in val)
+
+    def _check_q153_1(g):
+        """15-3-1 填空題：尚未找到最小值前，初值必須是 float('inf')。"""
+        cell = _latest_cell(cells, lambda c: "initial_lowest" in c["top_names"])
+        if cell is None:
+            return False, "請在 15.3.1 填空題（cell#4）把 ___ 換成 float('inf')，並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        val = sb.get("initial_lowest")
+        if type(val) is float and math.isinf(val) and val > 0:
+            return True, "初始極大值正確：initial_lowest 是 float('inf')！"
+        return False, f"initial_lowest 目前是 {val!r}，預期正無窮浮點數 float('inf')。"
+
+    def _check_q153_2(g):
+        """15-3-2 填空題：雙層迴圈更新行座標時要寫入 j。"""
+        cell = _latest_cell(cells, lambda c: {"test_g", "best_r", "best_c", "lowest"} <= c["top_names"])
+        if cell is None:
+            return False, "請在 15.3.2 填空題（cell#9）把 ___ 換成 j，並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        got = (sb.get("best_r"), sb.get("best_c"), sb.get("lowest"))
+        if any(type(v) is not int for v in got) or got != (0, 1, 2):
+            return False, f"目前 (best_r, best_c, lowest) = {got!r}，預期 (0, 1, 2)。內層迴圈的行座標是 j。"
+        for ov, exp in [
+            ({"test_g": [[9, 8], [7, 1]]}, (1, 1, 1)),
+            ({"test_g": [[6, 5, 4], [3, 2, 9]]}, (1, 1, 2)),
+            ({"test_g": [[10, 20, 3], [40, 50, 60]]}, (0, 2, 3)),
+        ]:
+            ok2, sb2, err2 = _run_cell_sandbox(cell["tree"], overrides=ov)
+            if not ok2:
+                return False, f"代換測資執行錯誤：{err2}"
+            got2 = (sb2.get("best_r"), sb2.get("best_c"), sb2.get("lowest"))
+            if any(type(v) is not int for v in got2) or got2 != exp:
+                return False, f"當 {ov} 時得到 {got2!r}，預期 {exp}。請確認寫成 best_c = j。"
+        return True, "最小值座標正確：四組測資行座標 j 更新完全正確！"
+
+    def _check_q153_3(g):
+        """15-3-3 填空題：向左的行位移是 -1。"""
+        cell = _latest_cell(cells, lambda c: {"dr", "dc"} <= c["top_names"])
+        if cell is None:
+            return False, "請在 15.3.3 填空題（cell#14）把向左的 ___ 換成 -1，並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        dr = sb.get("dr")
+        dc = sb.get("dc")
+        if _is_int_list(dr) and dr == [-1, 1, 0, 0] and _is_int_list(dc) and dc == [0, 0, -1, 1]:
+            return True, "四方向位移正確：dr = [-1, 1, 0, 0], dc = [0, 0, -1, 1]！"
+        return False, f"目前 dr={dr!r}, dc={dc!r}，預期 dr=[-1, 1, 0, 0], dc=[0, 0, -1, 1]。"
+
+    def _check_q153_5(g):
+        """15-3-5 填空題：還沒找到下一步時，列號初值是 -1。"""
+        cell = _latest_cell(cells, lambda c: "target_row" in c["top_names"])
+        if cell is None:
+            return False, "請在 15.3.5 填空題（cell#24）把 ___ 換成 -1，並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        val = sb.get("target_row")
+        if type(val) is int and val == -1:
+            return True, "無路可走的初值正確：target_row = -1！"
+        return False, f"target_row 目前是 {val!r}，預期整數 -1。"
+
+    def _check_q153_8(g):
+        """15-3-8 填空題：最壞走訪格數是 100 * 100。"""
+        cell = _latest_cell(cells, lambda c: "max_operations" in c["top_names"])
+        if cell is None:
+            return False, "請在 15.3.8 填空題（cell#39）把 ___ 換成 100 * 100，並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        val = sb.get("max_operations")
+        if type(val) is int and val == 10000:
+            return True, "最大走訪格數正確：100 * 100 = 10000！"
+        return False, f"max_operations 目前是 {val!r}，預期整數 10000。"
+
+    # 題目檢驗清單：(子單元, 題型, 題目說明, 配分, 觀察變數, 檢驗邏輯)
     test_cases = [
-        # ----------------------------------------------------------------------
-        # 15-3-1 貪婪起點：初始極大值 float('inf') (共 18 分)
-        # ----------------------------------------------------------------------
         ("15-3-1", "填空題", "初始極大值 float('inf')", 18, (),
          lambda g: _check_q153_1(g)),
-
-        # ----------------------------------------------------------------------
-        # 15-3-2 雙層迴圈：行座標寫入 j (共 18 分)
-        # ----------------------------------------------------------------------
         ("15-3-2", "填空題", "最小值的行座標 best_c = j", 18, (),
          lambda g: _check_q153_2(g)),
-
-        # ----------------------------------------------------------------------
-        # 15-3-3 四方向：向左的行位移 -1 (共 18 分)
-        # ----------------------------------------------------------------------
         ("15-3-3", "填空題", "向左的行位移 dc 含 -1", 18, (),
          lambda g: _check_q153_3(g)),
-
-        # ----------------------------------------------------------------------
-        # 15-3-5 無路可走：列號初值 -1 (共 18 分)
-        # ----------------------------------------------------------------------
         ("15-3-5", "填空題", "尚未找到下一步時 target_row = -1", 18, (),
          lambda g: _check_q153_5(g)),
-
-        # ----------------------------------------------------------------------
-        # 15-3-8 複雜度：最壞走訪 100 * 100 格 (共 18 分)
-        # ----------------------------------------------------------------------
         ("15-3-8", "填空題", "最大走訪格數 100 * 100", 18, (),
          lambda g: _check_q153_8(g)),
-
-        # ----------------------------------------------------------------------
-        # 15-3-9 對拍題：solve_robot_path 對筆記本範例 (共 10 分)
-        # ----------------------------------------------------------------------
-        ("15-3-9", "對拍題", "solve_robot_path 對筆記本範例與邊界", 10, ("solve_robot_path",),
+        ("15-3-9", "對拍題", "solve_e287 對筆記本範例與邊界", 10, ("solve_e287_standard", "solve_e287_sentinel"),
          lambda g: _check_solve_robot(g)),
     ]
+
     pass_count = 0
     item_results = []
     item_outputs = []

@@ -7,7 +7,7 @@
 # 🕵️‍♂️【給順藤摸瓜找到這裡的程式冒險者 —— 一封來自教材團隊的良心提醒信】
 #
 # 嗨！聰明的同學：
-# 如果你有本事一路順著 Colab 的程式碼追查到這裡，並打開了這份評分腳本，
+# 如果你有本事一路順著 Colab 的程式碼追查到 GitHub，並打開了這份評分腳本，
 # 我們要真誠地為你喝采！這代表你具備敏銳的觀察力、駭客的探究精神，以及優異的程式直覺。
 # 這種「打破砂鍋問到底、想搞懂系統底層怎麼運作」的好奇心，正是優秀工程師最珍貴的特質。
 #
@@ -23,12 +23,9 @@
 # ==============================================================================
 
 import sys
-import signal
-import threading
 import os
-import io
+import ast
 import json
-import contextlib
 import urllib.request
 import urllib.parse
 import unicodedata
@@ -41,6 +38,7 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 # 確保輸出支援 UTF-8
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
+
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,13 +73,13 @@ def _student_value(env, names):
     return ", ".join(parts)[:80]
 
 # ------------------------------------------------------------------------------
-# ------------------------------------------------------------------------------
 # 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
 # ------------------------------------------------------------------------------
 LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
 # 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
+GRADER_VERSION = "2026-12-28"
 NOTEBOOK_FILE = "PythAPCS123_15-10_line_layout_apcs_g596.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -105,266 +103,140 @@ def fetch_google_account_info(env=None):
     google_name = str(env.get("google_name") or os.environ.get("GOOGLE_NAME") or "").strip() or None
     return google_email, google_name
 
-# ------------------------------------------------------------------------------
-# ------------------------------------------------------------------------------
-# 🔬 隔離重跑：填空格變數名跨格同名時的取值方式
-#
-# 填空格會重用 res、snapshot 這類名字，
-# 學生依序執行時後一格會覆蓋前一格，直接讀全域值會拿到別的題的答案。
-# 黃金標竿做法：先用每格獨有的常數設定（marker）從 IPython 輸入歷史 _ih
-# 定位學生實際執行的那一格，再在乾淨命名空間隔離重跑，取該格自己的結果。
-# 這樣既不受跨格覆蓋影響，也不會因為範例格含同樣的寫法就放水。
-# ------------------------------------------------------------------------------
 
-
-def _isolated_cell(env, marker, names, prelude=None):
-    """從 _ih 找最後一格含 marker 的程式碼，隔離重跑後回傳 {name: value}。
-
-    回傳 None 表示找不到該格或該格無法執行。取不到的名字不在字典裡，
-    checker 因此能分辨沒跑過與跑過但值不對。
-    prelude 只在這格執行前放進沙盒，用來同時接受題幹寫的名字與格子裡的變數名。
-    """
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
     raw = env.get("_ih") or env.get("In") or []
     if not isinstance(raw, list):
-        return None
-    src = None
-    for item in reversed(raw):
-        text = item if isinstance(item, str) else ""
-        if marker and marker in text:
-            src = text
-            break
-    if src is None:
-        return None
-    sandbox = {"__name__": "__grader_sandbox__"}
-    if isinstance(prelude, dict):
-        sandbox.update(prelude)
-    try:
-        exec(compile(src, "<cell>", "exec"), sandbox)
-    except Exception:
-        return None
-    return {name: sandbox.get(name, "__MISSING__") for name in names}
+        return []
 
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
 
-def _cell_code(env, marker):
-    """回傳該格去掉整行註解後的程式本文。找不到時回傳 None。"""
-    raw = env.get("_ih") or env.get("In") or []
-    if not isinstance(raw, list):
-        return None
-    src = None
-    for item in reversed(raw):
-        text = item if isinstance(item, str) else ""
-        if marker and marker in text:
-            src = text
-            break
-    if src is None:
-        return None
-    kept = []
-    for line in src.splitlines():
-        if line.strip().startswith("#"):
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
+
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
             continue
-        kept.append(line)
-    return "\n".join(kept)
-
-
-# 對拍前先深拷貝參數。元組裡的二維網格也要複製，避免學生函式改到下一筆測資。
-import copy
-
-
-def _run_solve(fn, args):
-    """呼叫學生函式，回傳 (成功與否, 回傳值或中文錯誤訊息)。"""
-    has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
-    is_main = threading.current_thread() is threading.main_thread()
-    can_alarm = has_alarm and is_main
-    old_handler = None
-    if can_alarm:
+        if any(m in item for m in grader_markers):
+            continue
         try:
-            old_handler = signal.signal(signal.SIGALRM, lambda s, f: (_ for _ in ()).throw(TimeoutError("函式執行逾時（可能陷入死迴圈）")))
-            signal.alarm(2)
-        except (ValueError, OSError):
-            can_alarm = False
-    try:
-        if isinstance(args, (list, dict)):
-            args = copy.deepcopy(args)
-        return True, fn(*args)
-    except RecursionError:
-        return False, "函式執行超出遞迴深度上限，請檢查終止條件"
-    except TimeoutError as te:
-        return False, str(te)
-    except Exception as exc:
-        return False, f"{type(exc).__name__}: {exc}"
-    finally:
-        if can_alarm:
-            try:
-                signal.alarm(0)
-                if old_handler is not None:
-                    signal.signal(signal.SIGALRM, old_handler)
-            except (ValueError, OSError):
-                pass
-
-import re
-
-
-def _fn_from_cell(env, marker, names):
-    """隔離執行填空格，取出學生定義的函式。取不到時回傳 None。"""
-    single = isinstance(names, str)
-    wanted = (names,) if single else tuple(names)
-    got = _isolated_cell(env, marker, wanted) or {}
-    fns = []
-    for name in wanted:
-        fn = got.get(name, "__MISSING__")
-        if not callable(fn):
-            return None
-        fns.append(fn)
-    return fns[0] if single else fns
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
 
 
-def _check_q1510_1(g):
-    """15.10.1 填空題：同一直線上，中間格子數是距離減 1。"""
-    fn = _fn_from_cell(g, "中間動線格數：", "calculate_wire_cells")
-    if fn is None:
-        return False, "請在 15.10.1 填空題把兩處 ___ 換成 1，並點擊播放鍵執行！"
-    cases = [
-        ((2, 1, 2, 6), 4),
-        ((0, 0, 3, 0), 2),
-        ((1, 1, 2, 3), 0),
-        ((5, 2, 5, 3), 0),
-    ]
-    for args, expect in cases:
-        ok, got = _run_solve(fn, args)
-        if not ok:
-            return False, got
-        if got != expect:
-            r1, c1, r2, c2 = args
-            return False, (
-                f"calculate_wire_cells({r1}, {c1}, {r2}, {c2}) 回傳 {got!r}，預期 {expect}。"
-                "同一列或同一行時，中間格數是兩邊距離減 1；歪掉就回傳 0。"
-            )
-    return True, "動線格數正確：同一列 (2, 1) 到 (2, 6) 中間有 4 格！"
-
-
-def _check_q1510_2(g):
-    """15.10.2 填空題：清除水平位元，並檢查垂直位元。"""
-    loaded = _fn_from_cell(g, "清除水平線後應為 2：", ("remove_horizontal", "has_vertical"))
-    if loaded is None:
-        return False, "請在 15.10.2 填空題清除水平線用 ~1、檢查垂直線用 2，並點擊播放鍵執行！"
-    remove_horizontal, has_vertical = loaded
-    remove_cases = [(3, 2), (5, 4), (1, 0), (2, 2)]
-    for state, expect in remove_cases:
-        ok, got = _run_solve(remove_horizontal, (state,))
-        if not ok:
-            return False, got
-        if got != expect:
-            return False, (
-                f"remove_horizontal({state}) 回傳 {got!r}，預期 {expect}。"
-                "水平線是位元 1，要把它清掉請寫 ~1。只留下位元 2 會讓含有其他位元的狀態算錯。"
-            )
-    vertical_cases = [(3, True), (2, True), (1, False), (4, False)]
-    for state, expect in vertical_cases:
-        ok, got = _run_solve(has_vertical, (state,))
-        if not ok:
-            return False, got
-        if got is not expect:
-            return False, (
-                f"has_vertical({state}) 回傳 {got!r}，預期 {expect}。"
-                "垂直線是位元 2。木樁 4 本身不是垂直線。"
-            )
-    return True, "位元運算正確：3 清掉水平線剩下 2，而且 4 不算有垂直線！"
-
-
-def _check_q1510_4(g):
-    """15.10.4 填空題：向上找最近的木樁，電線要跳過。"""
-    fn = _fn_from_cell(g, "從 (2, 0) 向上搜尋木樁列座標：", "find_nearest_up")
-    if fn is None:
-        return False, "請在 15.10.4 填空題把邊界寫成 0、木樁寫成 4，並點擊播放鍵執行！"
-    cases = [
-        ((2, 0, [[4, 0], [0, 0], [0, 0]]), 0),
-        ((3, 0, [[0, 0], [4, 0], [0, 0], [0, 0]]), 1),
-        ((2, 0, [[0], [0], [0]]), None),
-        ((3, 0, [[4, 0], [1, 0], [2, 0], [0, 0]]), 0),
-        ((2, 0, [[0], [0], [4]]), None),
-    ]
-    for args, expect in cases:
-        ok, got = _run_solve(fn, args)
-        if not ok:
-            return False, got
-        if got != expect:
-            r, c, grid = args
-            return False, (
-                f"find_nearest_up({r}, {c}, {grid!r}) 回傳 {got!r}，預期 {expect!r}。"
-                "列座標要走到 0 為止，而且只有 4 才是木樁。1 和 2 是電線，要跳過。"
-            )
-    return True, "向上搜尋正確：電線會跳過，最近的木樁在第 0 列！"
-
-
-def _check_q1510_5(g):
-    """15.10.5 填空題：水平拉線不含兩端，而且用位元 1 疊加上去。"""
-    fn = _fn_from_cell(g, "拉線後橫列", "connect_horizontal_line")
-    if fn is None:
-        return False, "請在 15.10.5 填空題走訪到 c_end、標記寫成 1，並點擊播放鍵執行！"
-    samples = [
-        ([[0, 0, 0, 0, 0, 0]], [0, 0, 1, 1, 0, 0]),
-        ([[0, 0, 2, 0, 0, 0]], [0, 0, 3, 1, 0, 0]),
-    ]
-    for start, expect in samples:
-        grid = copy.deepcopy(start)
-        try:
-            fn(0, 1, 4, grid)
-        except Exception as exc:
-            return False, f"{type(exc).__name__}: {exc}"
-        if grid != [expect]:
-            return False, (
-                f"connect_horizontal_line(0, 1, 4, {start!r}) 之後是 {grid!r}，預期 {[expect]!r}。"
-                "中間只含行 2 和行 3，兩端不要標。原本有垂直線的格子要變成 3，不能把 2 洗掉。"
-            )
-    return True, "水平拉線正確：行 2、行 3 標成 1，原本的垂直線還留著！"
-
-
-def _check_q1510_6(g):
-    """15.10.6 填空題：向左只清水平線，十字要留下垂直線。"""
-    fn = _fn_from_cell(g, "向左清除後橫列狀態", "clear_left_horizontal")
-    if fn is None:
-        return False, "請在 15.10.6 填空題用位元 1 判斷、用 ~1 清除，並點擊播放鍵執行！"
-    samples = [
-        ([[4, 3, 1, 4]], 3, [4, 2, 0, 4]),
-        ([[4, 1, 4, 1, 4]], 4, [4, 1, 4, 0, 4]),
-    ]
-    for start, col, expect in samples:
-        grid = copy.deepcopy(start)
-        try:
-            fn(0, col, grid)
-        except Exception as exc:
-            return False, f"{type(exc).__name__}: {exc}"
-        if grid != [expect]:
-            return False, (
-                f"clear_left_horizontal(0, {col}, {start!r}) 之後是 {grid!r}，預期 {[expect]!r}。"
-                "只清位元 1。十字 3 要變成 2。遇到木樁 4 就要停，後面的線不要清。"
-            )
-    return True, "向左清除正確：十字留下垂直線，木樁另一側的線還在！"
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
 
 
 def _check_solve_line(g):
-    """15-10 對拍題：solve_g596 對筆記本內的四組範例。"""
+    """15-10 對拍題：僅讀取學生實作之 solve_g596，嚴禁讀取範例或解答庫。"""
+    import copy
+    import signal
+    import threading
+
     fn = g.get("solve_g596")
     if not callable(fn):
-        return False, "找不到解題函式 solve_g596，請在 15.10.7 挑戰題儲存格（cell#33）點擊播放鍵執行！"
+        return False, "找不到解題函式 solve_g596，請在 15.10.7 挑戰題儲存格（cell#36）點擊播放鍵執行！"
+    code = getattr(fn, "__code__", None)
+    if code is not None and "___" in getattr(code, "co_names", ()):
+        return False, "solve_g596 內尚有未填寫的 ___，請補完後再執行！"
+
     cases = [
-        (3, 5, [(0, 0, 0), (0, 2, 0), (2, 2, 0), (2, 0, 0), (2, 4, 0), (2, 2, 1)], (10, 6)),
-        (5, 5, [(2, 2, 0), (2, 4, 0), (4, 4, 0), (4, 0, 0), (0, 3, 0), (4, 3, 0), (4, 3, 1)], (12, 7)),
-        (4, 4, [(0, 0, 0), (3, 3, 0)], (2, 2)),
-        (5, 5, [(2, 0, 0), (2, 4, 0), (0, 2, 0), (4, 2, 0), (2, 0, 1)], (9, 6)),
+        ((3, 5, [(0, 0, 0), (0, 2, 0), (2, 2, 0), (2, 0, 0), (2, 4, 0), (2, 2, 1)]), (10, 6)),
+        ((5, 5, [(2, 2, 0), (2, 4, 0), (4, 4, 0), (4, 0, 0), (0, 3, 0), (4, 3, 0), (4, 3, 1)]), (12, 7)),
+        ((4, 4, [(0, 0, 0), (3, 3, 0)]), (2, 2)),
+        ((5, 5, [(2, 0, 0), (2, 4, 0), (0, 2, 0), (4, 2, 0), (2, 0, 1)]), (9, 6)),
+        ((3, 3, [(1, 1, 0), (1, 2, 0)]), (2, 2)),
+        ((4, 4, [(0, 0, 0), (0, 3, 0), (0, 0, 1), (0, 3, 1)]), (4, 0)),
     ]
     hint = "請檢查：同一列/行相鄰兩柱才連線？拔除柱子時兩端線段是否正確清除？"
     got = None
-    for m, n, ops, expect in cases:
-        ok, got = _run_solve(fn, (m, n, ops))
-        if not ok:
-            return False, got
-        if got != expect:
-            return False, (
-                f"第一筆不符：輸入 m={m}, n={n}, ops={ops!r}，"
-                f"你的回傳 {got!r}，預期 {expect!r}。{hint}"
-            )
-    return True, f"四組筆記本範例全數通過！歷史最大面積與最終面積完全正確（最後一組 {got}）。"
+    for args, expect in cases:
+        has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
+        is_main = threading.current_thread() is threading.main_thread()
+        can_alarm = has_alarm and is_main
+        old_handler = None
+        if can_alarm:
+            try:
+                old_handler = signal.signal(
+                    signal.SIGALRM,
+                    lambda s, f: (_ for _ in ()).throw(TimeoutError("函式執行逾時（可能陷入死迴圈）")),
+                )
+                signal.alarm(2)
+            except (ValueError, OSError):
+                can_alarm = False
+        try:
+            call_args = copy.deepcopy(args)
+            got = fn(*call_args)
+        except RecursionError:
+            return False, "函式執行超出遞迴深度上限，請檢查終止條件"
+        except TimeoutError as te:
+            return False, str(te)
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+        finally:
+            if can_alarm:
+                try:
+                    signal.alarm(0)
+                    if old_handler is not None:
+                        signal.signal(signal.SIGALRM, old_handler)
+                except (ValueError, OSError):
+                    pass
+
+        if type(got) is not tuple or len(got) != 2 or not all(type(x) is int for x in got) or got != expect:
+            m, n, ops = args
+            return False, f"第一筆不符：輸入 m={m}, n={n}, ops={ops!r}，回傳 {got!r}，預期整數元組 {expect!r}。{hint}"
+    return True, f"六組官方範例與邊界測資全數通過！歷史最大面積與最終面積完全正確（最後一組 {got}）。"
+
 
 def auto_grade_unit_15_10(env=None):
     env = _student_env(env)
@@ -402,46 +274,263 @@ def auto_grade_unit_15_10(env=None):
 
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+    cells = _parsed_cells(env)
 
-    # 題目檢驗清單：(子單元, 題型, 題目說明, 配分, 檢驗邏輯)
-        # ----------------------------------------------------------------------
+    import ast
+    import copy
+    import io
+    import contextlib
+    import signal
+    import threading
+
+    def _collect_assign_targets(target):
+        names = []
+        if isinstance(target, ast.Name):
+            names.append(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.extend(_collect_assign_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.extend(_collect_assign_targets(target.value))
+        return names
+
+    def _run_cell_sandbox(tree, overrides=None):
+        """在乾淨命名空間中執行 AST，並可依 overrides 覆寫首次宣告之頂層變數。"""
+        mod = copy.deepcopy(tree)
+        applied = set()
+        if overrides:
+            new_body = []
+            for stmt in mod.body:
+                new_body.append(stmt)
+                targets = []
+                if isinstance(stmt, ast.Assign):
+                    for t in stmt.targets:
+                        targets.extend(_collect_assign_targets(t))
+                elif isinstance(stmt, ast.AnnAssign):
+                    targets.extend(_collect_assign_targets(stmt.target))
+                for name in targets:
+                    if name in overrides and name not in applied:
+                        assign_node = ast.Assign(
+                            targets=[ast.Name(id=name, ctx=ast.Store())],
+                            value=ast.parse(repr(overrides[name]), mode="eval").body,
+                        )
+                        new_body.append(assign_node)
+                        applied.add(name)
+            mod.body = new_body
+            ast.fix_missing_locations(mod)
+            if applied != set(overrides):
+                return False, {}, "缺少題目初始輸入變數，請保留原本的初始變數宣告。"
+        has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
+        is_main = threading.current_thread() is threading.main_thread()
+        can_alarm = has_alarm and is_main
+        old_handler = None
+        if can_alarm:
+            try:
+                old_handler = signal.signal(
+                    signal.SIGALRM,
+                    lambda s, f: (_ for _ in ()).throw(TimeoutError("程式碼執行逾時（可能陷入死迴圈）")),
+                )
+                signal.alarm(2)
+            except (ValueError, OSError):
+                can_alarm = False
+        sandbox = {"__name__": "__grader_sandbox__"}
+        buf = io.StringIO()
+        try:
+            code_obj = compile(mod, "<cell>", "exec")
+            with contextlib.redirect_stdout(buf):
+                exec(code_obj, sandbox)
+            return True, sandbox, buf.getvalue()
+        except RecursionError:
+            return False, {}, "程式碼執行超出遞迴深度上限，請檢查終止條件"
+        except TimeoutError as te:
+            return False, {}, str(te)
+        except Exception as exc:
+            return False, {}, f"{type(exc).__name__}: {exc}"
+        finally:
+            if can_alarm:
+                try:
+                    signal.alarm(0)
+                    if old_handler is not None:
+                        signal.signal(signal.SIGALRM, old_handler)
+                except (ValueError, OSError):
+                    pass
+
+    def _call_with_guard(fn, args, deepcopy_args=True):
+        """預設深拷貝參數並以 2 秒逾時防護呼叫函式。"""
+        has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
+        is_main = threading.current_thread() is threading.main_thread()
+        can_alarm = has_alarm and is_main
+        old_handler = None
+        if can_alarm:
+            try:
+                old_handler = signal.signal(
+                    signal.SIGALRM,
+                    lambda s, f: (_ for _ in ()).throw(TimeoutError("函式執行逾時（可能陷入死迴圈）")),
+                )
+                signal.alarm(2)
+            except (ValueError, OSError):
+                can_alarm = False
+        try:
+            call_args = copy.deepcopy(args) if deepcopy_args else args
+            return True, fn(*call_args)
+        except RecursionError:
+            return False, "函式執行超出遞迴深度上限，請檢查終止條件"
+        except TimeoutError as te:
+            return False, str(te)
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+        finally:
+            if can_alarm:
+                try:
+                    signal.alarm(0)
+                    if old_handler is not None:
+                        signal.signal(signal.SIGALRM, old_handler)
+                except (ValueError, OSError):
+                    pass
+
+    def _fn_from_latest(fn_name):
+        """從非 demo 的最新已解析儲存格中取出函式。"""
+        cell = _latest_cell(cells, lambda c: fn_name in c["top_names"])
+        if cell is None:
+            return None, None, f"找不到函式 {fn_name}，請在對應作答格完成實作並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return None, None, f"執行時發生錯誤：{err}"
+        fn = sb.get(fn_name)
+        if not callable(fn):
+            return None, None, f"{fn_name} 不是可呼叫的函式，請檢查定義！"
+        code = getattr(fn, "__code__", None)
+        if code is not None and "___" in getattr(code, "co_names", ()):
+            return None, None, f"{fn_name} 內尚有未填寫的 ___，請補完後再執行！"
+        return fn, cell["tree"], None
+
+    def _is_plain_int(val):
+        return type(val) is int
+
+    def _is_int_tuple(val, length=None):
+        return type(val) is tuple and (length is None or len(val) == length) and all(type(x) is int for x in val)
+
+    def _check_q1510_1(g):
+        """15.10.1 填空題：同一直線上，中間格子數是距離減 1。"""
+        fn, _tree, err = _fn_from_latest("calculate_wire_cells")
+        if err is not None:
+            return False, "請在 15.10.1 填空題（cell#4）把兩處 ___ 換成 1，並點擊播放鍵執行！"
+        for args, expect in [
+            ((2, 1, 2, 6), 4),
+            ((0, 0, 3, 0), 2),
+            ((1, 1, 2, 3), 0),
+            ((5, 2, 5, 3), 0),
+            ((6, 4, 2, 4), 3),
+            ((2, 6, 2, 1), 4),
+        ]:
+            ok, got = _call_with_guard(fn, args)
+            if not ok:
+                return False, got
+            if not _is_plain_int(got) or got != expect:
+                return False, f"calculate_wire_cells{args!r} 回傳 {got!r}，預期整數 {expect}。"
+        return True, "動線格數正確：五組水平／垂直／斜線／相鄰測資全數通過！"
+
+    def _check_q1510_2(g):
+        """15.10.2 填空題：清除水平位元，並檢查垂直位元。"""
+        cell = _latest_cell(cells, lambda c: {"remove_horizontal", "has_vertical"} <= c["top_names"])
+        if cell is None:
+            return False, "請在 15.10.2 填空題（cell#9）清除水平線用 ~1、檢查垂直線用 2，並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        rm_fn = sb.get("remove_horizontal")
+        hv_fn = sb.get("has_vertical")
+        if not callable(rm_fn) or not callable(hv_fn):
+            return False, "找不到 remove_horizontal 或 has_vertical 函式！"
+        for state, expect in [(3, 2), (5, 4), (1, 0), (2, 2), (7, 6)]:
+            ok1, got1 = _call_with_guard(rm_fn, (state,))
+            if not ok1:
+                return False, got1
+            if not _is_plain_int(got1) or got1 != expect:
+                return False, f"remove_horizontal({state}) 回傳 {got1!r}，預期整數 {expect}。"
+        for state, expect in [(3, True), (2, True), (1, False), (4, False), (6, True)]:
+            ok2, got2 = _call_with_guard(hv_fn, (state,))
+            if not ok2:
+                return False, got2
+            if got2 is not expect:
+                return False, f"has_vertical({state}) 回傳 {got2!r}，預期 bool {expect!r}。"
+        return True, "位元運算正確：清除水平位元與檢查垂直位元皆精準無誤！"
+
+    def _check_q1510_4(g):
+        """15.10.4 填空題：向上找最近的木樁，電線要跳過。"""
+        fn, _tree, err = _fn_from_latest("find_nearest_up")
+        if err is not None:
+            return False, "請在 15.10.4 填空題（cell#19）把邊界寫成 0、木樁寫成 4，並點擊播放鍵執行！"
+        for args, expect in [
+            ((2, 0, [[4, 0], [0, 0], [0, 0]]), 0),
+            ((3, 0, [[0, 0], [4, 0], [0, 0], [0, 0]]), 1),
+            ((2, 0, [[0], [0], [0]]), None),
+            ((3, 0, [[4, 0], [1, 0], [2, 0], [0, 0]]), 0),
+            ((2, 0, [[0], [0], [4]]), None),
+        ]:
+            ok, got = _call_with_guard(fn, args)
+            if not ok:
+                return False, got
+            if expect is None:
+                if got is not None:
+                    return False, f"find_nearest_up{args[:2]!r} 回傳 {got!r}，預期 None。"
+            elif not _is_plain_int(got) or got != expect:
+                return False, f"find_nearest_up{args[:2]!r} 回傳 {got!r}，預期整數 {expect}。"
+        return True, "向上搜尋正確：電線會跳過，五組邊界測資全數通過！"
+
+    def _check_q1510_5(g):
+        """15.10.5 填空題：水平拉線不含兩端，而且用位元 1 疊加上去。"""
+        fn, _tree, err = _fn_from_latest("connect_horizontal_line")
+        if err is not None:
+            return False, "請在 15.10.5 填空題（cell#24）走訪到 c_end、標記寫成 1，並點擊播放鍵執行！"
+        for start, row_idx, c_s, c_e, expect in [
+            ([[0, 0, 0, 0, 0, 0]], 0, 1, 4, [[0, 0, 1, 1, 0, 0]]),
+            ([[0, 0, 2, 0, 0, 0]], 0, 1, 4, [[0, 0, 3, 1, 0, 0]]),
+            ([[4, 0, 2, 1, 4]], 0, 0, 4, [[4, 1, 3, 1, 4]]),
+            ([[0, 0, 0, 0], [0, 0, 2, 0]], 1, 0, 3, [[0, 0, 0, 0], [0, 1, 3, 0]]),
+        ]:
+            grid = copy.deepcopy(start)
+            ok, _ret = _call_with_guard(fn, (row_idx, c_s, c_e, grid), deepcopy_args=False)
+            if not ok:
+                return False, _ret
+            if grid != expect:
+                return False, f"connect_horizontal_line({row_idx}, {c_s}, {c_e}, {start!r}) 之後是 {grid!r}，預期 {expect!r}。"
+        return True, "水平拉線正確：端點不覆蓋且保留原本垂直位元！"
+
+    def _check_q1510_6(g):
+        """15.10.6 填空題：向左只清水平線，十字要留下垂直線。"""
+        fn, _tree, err = _fn_from_latest("clear_left_horizontal")
+        if err is not None:
+            return False, "請在 15.10.6 填空題（cell#29）用位元 1 判斷、用 ~1 清除，並點擊播放鍵執行！"
+        for start, row_idx, col, expect in [
+            ([[4, 3, 1, 4]], 0, 3, [[4, 2, 0, 4]]),
+            ([[4, 1, 4, 1, 4]], 0, 4, [[4, 1, 4, 0, 4]]),
+            ([[1, 3, 4]], 0, 2, [[0, 2, 4]]),
+            ([[4, 1, 1, 4], [4, 3, 1, 4]], 1, 3, [[4, 1, 1, 4], [4, 2, 0, 4]]),
+        ]:
+            grid = copy.deepcopy(start)
+            ok, _ret = _call_with_guard(fn, (row_idx, col, grid), deepcopy_args=False)
+            if not ok:
+                return False, _ret
+            if grid != expect:
+                return False, f"clear_left_horizontal({row_idx}, {col}, {start!r}) 之後是 {grid!r}，預期 {expect!r}。"
+        return True, "向左清除正確：十字留下垂直線，木樁另一側完整保留！"
+
     test_cases = [
-        # ----------------------------------------------------------------------
-        # 15-10-1 動線格數：距離減 1 (共 18 分)
-        # ----------------------------------------------------------------------
         ("15-10-1", "填空題", "同一直線的中間格數", 18, (),
          lambda g: _check_q1510_1(g)),
-
-        # ----------------------------------------------------------------------
-        # 15-10-2 位元：清除水平、檢查垂直 (共 18 分)
-        # ----------------------------------------------------------------------
         ("15-10-2", "填空題", "清除水平線並檢查垂直線", 18, (),
          lambda g: _check_q1510_2(g)),
-
-        # ----------------------------------------------------------------------
-        # 15-10-4 向上搜尋最近木樁 (共 18 分)
-        # ----------------------------------------------------------------------
         ("15-10-4", "填空題", "向上找最近的木樁 4", 18, (),
          lambda g: _check_q1510_4(g)),
-
-        # ----------------------------------------------------------------------
-        # 15-10-5 水平拉線不含端點 (共 18 分)
-        # ----------------------------------------------------------------------
         ("15-10-5", "填空題", "水平拉線只標中間格", 18, (),
          lambda g: _check_q1510_5(g)),
-
-        # ----------------------------------------------------------------------
-        # 15-10-6 向左清除並保留十字 (共 18 分)
-        # ----------------------------------------------------------------------
         ("15-10-6", "填空題", "向左只清水平線", 18, (),
          lambda g: _check_q1510_6(g)),
-
-        # ----------------------------------------------------------------------
-        # 15-10-9 對拍題 (共 10 分)
-        # ----------------------------------------------------------------------
-        ("15-10-9", "對拍題", "solve_case 對筆記本範例與邊界", 10, ("solve_case", "solve_g596"),
+        ("15-10-9", "對拍題", "solve_g596 對筆記本範例與邊界", 10, ("solve_g596",),
          lambda g: _check_solve_line(g)),
     ]
+
     pass_count = 0
     item_results = []
     item_outputs = []
@@ -479,9 +568,9 @@ def auto_grade_unit_15_10(env=None):
         })
 
     if total_score >= 90:
-        badge = "🏆 傳奇大師（金牌徽章 🥇）—— 徹底精通射線拉線與位元清除，考場零 WA！"
+        badge = "🏆 傳奇大師（金牌徽章 🥇）—— 徹底精通位元遮罩與射線連線模擬，考場零 WA！"
     elif total_score >= 80:
-        badge = "🥈 卓越冒險者（銀牌徽章 🥈）—— 表現極佳，木樁搜尋與水平動線清晰扎實！"
+        badge = "🥈 卓越冒險者（銀牌徽章 🥈）—— 表現極佳，立柱與拔柱邏輯掌握清晰扎實！"
     elif total_score >= 60:
         badge = "🥉 扎根學徒（銅牌徽章 🥉）—— 基礎已建立，請針對紅叉題目稍作微調！"
     else:

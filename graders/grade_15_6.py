@@ -7,7 +7,7 @@
 # 🕵️‍♂️【給順藤摸瓜找到這裡的程式冒險者 —— 一封來自教材團隊的良心提醒信】
 #
 # 嗨！聰明的同學：
-# 如果你有本事一路順著 Colab 的程式碼追查到這裡，並打開了這份評分腳本，
+# 如果你有本事一路順著 Colab 的程式碼追查到 GitHub，並打開了這份評分腳本，
 # 我們要真誠地為你喝采！這代表你具備敏銳的觀察力、駭客的探究精神，以及優異的程式直覺。
 # 這種「打破砂鍋問到底、想搞懂系統底層怎麼運作」的好奇心，正是優秀工程師最珍貴的特質。
 #
@@ -23,12 +23,9 @@
 # ==============================================================================
 
 import sys
-import signal
-import threading
 import os
-import io
+import ast
 import json
-import contextlib
 import urllib.request
 import urllib.parse
 import unicodedata
@@ -41,6 +38,7 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 # 確保輸出支援 UTF-8
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
+
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,13 +73,13 @@ def _student_value(env, names):
     return ", ".join(parts)[:80]
 
 # ------------------------------------------------------------------------------
-# ------------------------------------------------------------------------------
 # 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
 # ------------------------------------------------------------------------------
 LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
 # 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
+GRADER_VERSION = "2026-12-28"
 NOTEBOOK_FILE = "PythAPCS123_15-6_traffic_cost_apcs_f606.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -105,242 +103,93 @@ def fetch_google_account_info(env=None):
     google_name = str(env.get("google_name") or os.environ.get("GOOGLE_NAME") or "").strip() or None
     return google_email, google_name
 
-# ------------------------------------------------------------------------------
-# ------------------------------------------------------------------------------
-# 🔬 隔離重跑：填空格變數名跨格同名時的取值方式
-#
-# 填空格會重用 res、snapshot 這類名字，
-# 學生依序執行時後一格會覆蓋前一格，直接讀全域值會拿到別的題的答案。
-# 黃金標竿做法：先用每格獨有的常數設定（marker）從 IPython 輸入歷史 _ih
-# 定位學生實際執行的那一格，再在乾淨命名空間隔離重跑，取該格自己的結果。
-# 這樣既不受跨格覆蓋影響，也不會因為範例格含同樣的寫法就放水。
-# ------------------------------------------------------------------------------
 
-
-def _isolated_cell(env, marker, names, prelude=None):
-    """從 _ih 找最後一格含 marker 的程式碼，隔離重跑後回傳 {name: value}。
-
-    回傳 None 表示找不到該格或該格無法執行。取不到的名字不在字典裡，
-    checker 因此能分辨沒跑過與跑過但值不對。
-    prelude 只在這格執行前放進沙盒，用來同時接受題幹寫的名字與格子裡的變數名。
-    """
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
     raw = env.get("_ih") or env.get("In") or []
     if not isinstance(raw, list):
-        return None
-    src = None
-    for item in reversed(raw):
-        text = item if isinstance(item, str) else ""
-        if marker and marker in text:
-            src = text
-            break
-    if src is None:
-        return None
-    sandbox = {"__name__": "__grader_sandbox__"}
-    if isinstance(prelude, dict):
-        sandbox.update(prelude)
-    try:
-        exec(compile(src, "<cell>", "exec"), sandbox)
-    except Exception:
-        return None
-    return {name: sandbox.get(name, "__MISSING__") for name in names}
+        return []
 
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
 
-def _cell_code(env, marker):
-    """回傳該格去掉整行註解後的程式本文。找不到時回傳 None。"""
-    raw = env.get("_ih") or env.get("In") or []
-    if not isinstance(raw, list):
-        return None
-    src = None
-    for item in reversed(raw):
-        text = item if isinstance(item, str) else ""
-        if marker and marker in text:
-            src = text
-            break
-    if src is None:
-        return None
-    kept = []
-    for line in src.splitlines():
-        if line.strip().startswith("#"):
-            continue
-        kept.append(line)
-    return "\n".join(kept)
-
-
-# 對拍前先深拷貝參數。元組裡的二維網格也要複製，避免學生函式改到下一筆測資。
-import copy
-
-
-def _run_solve(fn, args):
-    """呼叫學生函式，回傳 (成功與否, 回傳值或中文錯誤訊息)。"""
-    has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
-    is_main = threading.current_thread() is threading.main_thread()
-    can_alarm = has_alarm and is_main
-    old_handler = None
-    if can_alarm:
-        try:
-            old_handler = signal.signal(signal.SIGALRM, lambda s, f: (_ for _ in ()).throw(TimeoutError("函式執行逾時（可能陷入死迴圈）")))
-            signal.alarm(2)
-        except (ValueError, OSError):
-            can_alarm = False
-    try:
-        if isinstance(args, (list, dict)):
-            args = copy.deepcopy(args)
-        return True, fn(*args)
-    except RecursionError:
-        return False, "函式執行超出遞迴深度上限，請檢查終止條件"
-    except TimeoutError as te:
-        return False, str(te)
-    except Exception as exc:
-        return False, f"{type(exc).__name__}: {exc}"
-    finally:
-        if can_alarm:
-            try:
-                signal.alarm(0)
-                if old_handler is not None:
-                    signal.signal(signal.SIGALRM, old_handler)
-            except (ValueError, OSError):
-                pass
-
-import re
-
-
-def _fill_norm(text):
-    """去掉空白、行尾註解、尾逗號與成對的外層括號，方便比對填空算式。"""
-    text = text.split("#", 1)[0]
-    text = re.sub(r"\s+", "", text).rstrip(",")
-    while len(text) >= 2 and text.startswith("(") and text.endswith(")"):
-        inner = text[1:-1]
-        if inner.count("(") != inner.count(")"):
-            break
-        text = inner
-    return text
-
-
-def _fill_rhs(code, name, which="last"):
-    """取出某個名字的賦值右式。which 為 first 或 last。"""
-    found = []
-    pattern = re.compile(rf"^[ \t]*{re.escape(name)}[ \t]*=[ \t]*(.+)$")
-    for line in code.splitlines():
-        matched = pattern.match(line)
-        if matched:
-            found.append(matched.group(1).strip())
-    if not found:
-        return ""
-    return found[0] if which == "first" else found[-1]
-
-
-def _is_plain_int(val):
-    """True 與 False 也是 int，填空題要的是普通整數。"""
-    return isinstance(val, int) and not isinstance(val, bool)
-
-
-def _check_q156_3(g):
-    """15.6.3 填空題：流量矩陣每一列都要是新的一條全 0 清單。"""
-    got = _isolated_cell(
-        g,
-        "聚合矩陣尺寸：",
-        ("traffic_matrix",),
-        prelude={"m": 4},
-    ) or {}
-    matrix = got.get("traffic_matrix", "__MISSING__")
-    if matrix == "__MISSING__":
-        return False, "請在 15.6.3 填空題寫上 [[0] * m for _ in range(m)]（格子裡的 m_cities 也可以），並點擊播放鍵執行！"
-    wide = (
-        isinstance(matrix, list)
-        and len(matrix) == 4
-        and all(isinstance(row, list) and len(row) == 4 and all(x == 0 for x in row) for row in matrix)
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
     )
-    if not wide:
-        return False, f"traffic_matrix 目前是 {matrix!r}。要做成 4 列 4 欄，而且每一格都是 0。"
-    if len({id(row) for row in matrix}) != 4:
-        return False, "各列共用同一個串列。請用 [[0] * m for _ in range(m)]，讓每一列都是新的清單。"
-    matrix[0][0] = 7
-    if matrix[1][0] == 0 and matrix[2][0] == 0 and matrix[3][0] == 0:
-        return True, "流量矩陣正確：4 列 4 欄的 0，而且每一列都是獨立的清單！"
-    return False, "改了第一列之後，其他列也跟著變。請讓推導式每次都做出一條新的清單。"
+
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
+        try:
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
 
 
-def _check_q156_4(g):
-    """15.6.4 填空題：同站要比較 u 與 v，不能直接寫 True。"""
-    marker = "是否為站點內部流量："
-    got = _isolated_cell(g, marker, ("is_same_station",)) or {}
-    code = _cell_code(g, marker) or ""
-    val = got.get("is_same_station", "__MISSING__")
-    compared = re.search(r"\bu\s*==\s*v\b|\bv\s*==\s*u\b", code) is not None
-    if val is True and compared:
-        return True, "同站判定正確：u 與 v 都是 2，u == v 為 True！"
-    if val != "__MISSING__":
-        return False, (
-            f"is_same_station 目前是 {val!r}。"
-            "這一格 u 與 v 都是 2，請寫 u == v。直接寫 True 不算這題。"
-        )
-    return False, "請在 15.6.4 填空題把 ___ 換成 u == v，並點擊播放鍵執行！"
-
-
-def _check_q156_5(g):
-    """15.6.5 填空題：超出 1000 的部分要乘 2，不能直接填 1000。"""
-    marker = "流量 1500 單位費用："
-    got = _isolated_cell(g, marker, ("cost_excess",), prelude={"flow": 1500}) or {}
-    code = _cell_code(g, marker) or ""
-    val = got.get("cost_excess", "__MISSING__")
-    rhs = _fill_norm(_fill_rhs(code, "cost_excess", "first"))
-    tail = rhs[5:] if rhs.startswith("3000+") else ""
-    allowed = {
-        "(flow-1000)*2",
-        "(flow_excess-1000)*2",
-        "2*(flow-1000)",
-        "2*(flow_excess-1000)",
-    }
-    if _is_plain_int(val) and val == 4000 and tail in allowed:
-        return True, "超額費用正確：1500 單位是 3000 + (1500 - 1000) * 2 = 4000！"
-    if val != "__MISSING__":
-        return False, (
-            f"cost_excess 目前是 {val!r}。"
-            "1500 超過 1000 的部分是 500，500 * 2 = 1000，再加基本 3000 得到 4000。"
-            "請寫 (flow - 1000) * 2。格子裡的 flow_excess 也可以。直接填 1000 不算這題。"
-        )
-    return False, "請在 15.6.5 填空題把 ___ 換成 (flow - 1000) * 2，並點擊播放鍵執行！"
-
-
-def _check_q156_7(g):
-    """15.6.7 填空題：擂台初值必須是 float('inf')，不能先寫 217。"""
-    marker = "擂台挑選出的極小值："
-    got = _isolated_cell(g, marker, ("ans_cost",)) or {}
-    code = _cell_code(g, marker) or ""
-    val = got.get("ans_cost", "__MISSING__")
-    rhs = _fill_norm(_fill_rhs(code, "ans_cost", "first")).lower().replace('"', "'")
-    if _is_plain_int(val) and val == 217 and rhs == "float('inf')":
-        return True, "擂台初值正確：float('inf') 比完 [257, 217, 261] 得到 217！"
-    if val != "__MISSING__":
-        return False, (
-            f"ans_cost 目前是 {val!r}。"
-            "迴圈前要先設成 float('inf')，三個花費比完才會留下 217。一開始就寫 217 不算這題。"
-        )
-    return False, "請在 15.6.7 填空題把 ___ 換成 float('inf')，並點擊播放鍵執行！"
-
-
-def _check_q156_8(g):
-    """15.6.8 填空題：最壞操作次數要寫出算式，不能直接填 250000。"""
-    marker = "最大基本操作總次數："
-    got = _isolated_cell(g, marker, ("max_ops",)) or {}
-    code = _cell_code(g, marker) or ""
-    val = got.get("max_ops", "__MISSING__")
-    rhs = _fill_norm(_fill_rhs(code, "max_ops", "first"))
-    if _is_plain_int(val) and val == 250000 and rhs == "50*(50*50+50*50)":
-        return True, "最壞操作次數正確：50 * (50 * 50 + 50 * 50) = 250000！"
-    if val != "__MISSING__":
-        return False, (
-            f"max_ops 目前是 {val!r}。"
-            "請寫 50 * (50 * 50 + 50 * 50)。直接填 250000 不算這題。"
-        )
-    return False, "請在 15.6.8 填空題把 ___ 換成 50 * (50 * 50 + 50 * 50)，並點擊播放鍵執行！"
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
 
 
 def _check_solve_traffic(g):
-    """15-6 對拍題：solve_f606_stream 對筆記本內的四組範例。"""
+    """15-6 對拍題：僅讀取學生實作之 solve_f606_stream，嚴禁讀取解答庫。"""
+    import copy
+    import signal
+    import threading
+
     fn = g.get("solve_f606_stream")
     if not callable(fn):
-        return False, "找不到解題函式 solve_f606_stream，請在 15.6.7 挑戰題儲存格（cell#33）點擊播放鍵執行！"
+        return False, "找不到解題函式 solve_f606_stream，請在 15.6.7 挑戰題儲存格（cell#36）點擊播放鍵執行！"
+    code = getattr(fn, "__code__", None)
+    if code is not None and "___" in getattr(code, "co_names", ()):
+        return False, "solve_f606_stream 內尚有未填寫的 ___，請補完後再執行！"
+
     cases = [
         ((2, 3, 3, [[30, 23, 23], [5, 25, 3]], [[0, 0], [0, 1], [0, 2]]), 217),
         (
@@ -354,22 +203,61 @@ def _check_solve_traffic(g):
             13470,
         ),
         ((1, 1, 1, [[999]], [[0]]), 999),
+        ((1, 2, 1, [[0, 1000]], [[0]]), 3000),
+        ((1, 2, 1, [[0, 1001]], [[0]]), 3002),
+        ((3, 2, 1, [[0, 600], [0, 600], [100, 0]], [[0, 0, 1]]), 3700),
     ]
     hint = "請檢查：同站是不是只加流量本身？1000 以內的跨站是不是乘 3？超過 1000 是不是先加 3000，再把超出的部分乘 2？"
     got = None
     for args, expect in cases:
-        ok, got = _run_solve(fn, args)
-        if not ok:
-            return False, got
-        if got != expect:
+        has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
+        is_main = threading.current_thread() is threading.main_thread()
+        can_alarm = has_alarm and is_main
+        old_handler = None
+        if can_alarm:
+            try:
+                old_handler = signal.signal(
+                    signal.SIGALRM,
+                    lambda s, f: (_ for _ in ()).throw(TimeoutError("函式執行逾時（可能陷入死迴圈）")),
+                )
+                signal.alarm(2)
+            except (ValueError, OSError):
+                can_alarm = False
+        try:
+            call_args = copy.deepcopy(args)
+            got = fn(*call_args)
+        except RecursionError:
+            return False, "函式執行超出遞迴深度上限，請檢查終止條件"
+        except TimeoutError as te:
+            return False, str(te)
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+        finally:
+            if can_alarm:
+                try:
+                    signal.alarm(0)
+                    if old_handler is not None:
+                        signal.signal(signal.SIGALRM, old_handler)
+                except (ValueError, OSError):
+                    pass
+
+        if type(got) is not int or got != expect:
             n, m, k, q, schemes = args
             return False, (
-                f"第一筆不符：輸入 n={n}, m={m}, k={k}, Q={q!r}, schemes={schemes!r}，"
-                f"你的回傳 {got!r}，預期 {expect}。{hint}"
+                f"第一筆不符：輸入 n={n}, m={m}, k={k}, queries={q!r}, schemes={schemes!r}，"
+                f"你的回傳 {got!r}，預期整數 {expect}。{hint}"
             )
-    return True, f"三組筆記本範例全數通過！最低傳輸費用正確（最後一組 {got}）。"
+    return True, f"六組官方範例與邊界測資全數通過！最低傳輸費用正確（最後一組 {got}）。"
+
 
 def auto_grade_unit_15_6(env=None):
+    import ast
+    import copy
+    import io
+    import contextlib
+    import signal
+    import threading
+
     env = _student_env(env)
     total_score = 0
     max_score = 100
@@ -405,46 +293,260 @@ def auto_grade_unit_15_6(env=None):
 
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+    cells = _parsed_cells(env)
 
-    # 題目檢驗清單：(子單元, 題型, 題目說明, 配分, 檢驗邏輯)
-        # ----------------------------------------------------------------------
+    def _collect_assign_targets(target):
+        names = []
+        if isinstance(target, ast.Name):
+            names.append(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.extend(_collect_assign_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.extend(_collect_assign_targets(target.value))
+        return names
+
+    def _run_cell_sandbox(tree, overrides=None):
+        """在乾淨命名空間中執行 AST，並可依 overrides 覆寫首次宣告之頂層變數。"""
+        mod = copy.deepcopy(tree)
+        applied = set()
+        if overrides:
+            new_body = []
+            for stmt in mod.body:
+                new_body.append(stmt)
+                targets = []
+                if isinstance(stmt, ast.Assign):
+                    for t in stmt.targets:
+                        targets.extend(_collect_assign_targets(t))
+                elif isinstance(stmt, ast.AnnAssign):
+                    targets.extend(_collect_assign_targets(stmt.target))
+                for name in targets:
+                    if name in overrides and name not in applied:
+                        assign_node = ast.Assign(
+                            targets=[ast.Name(id=name, ctx=ast.Store())],
+                            value=ast.parse(repr(overrides[name]), mode="eval").body,
+                        )
+                        new_body.append(assign_node)
+                        applied.add(name)
+            mod.body = new_body
+            ast.fix_missing_locations(mod)
+            if applied != set(overrides):
+                return False, {}, "缺少題目初始輸入變數，請保留原本的初始變數宣告。"
+        has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
+        is_main = threading.current_thread() is threading.main_thread()
+        can_alarm = has_alarm and is_main
+        old_handler = None
+        if can_alarm:
+            try:
+                old_handler = signal.signal(
+                    signal.SIGALRM,
+                    lambda s, f: (_ for _ in ()).throw(TimeoutError("程式碼執行逾時（可能陷入死迴圈）")),
+                )
+                signal.alarm(2)
+            except (ValueError, OSError):
+                can_alarm = False
+        sandbox = {"__name__": "__grader_sandbox__"}
+        buf = io.StringIO()
+        try:
+            code_obj = compile(mod, "<cell>", "exec")
+            with contextlib.redirect_stdout(buf):
+                exec(code_obj, sandbox)
+            return True, sandbox, buf.getvalue()
+        except RecursionError:
+            return False, {}, "程式碼執行超出遞迴深度上限，請檢查終止條件"
+        except TimeoutError as te:
+            return False, {}, str(te)
+        except Exception as exc:
+            return False, {}, f"{type(exc).__name__}: {exc}"
+        finally:
+            if can_alarm:
+                try:
+                    signal.alarm(0)
+                    if old_handler is not None:
+                        signal.signal(signal.SIGALRM, old_handler)
+                except (ValueError, OSError):
+                    pass
+
+    def _is_plain_int(val):
+        return type(val) is int
+
+    def _is_pos_inf_node(node):
+        if isinstance(node, ast.Call):
+            if (
+                isinstance(node.func, ast.Name)
+                and node.func.id == "float"
+                and len(node.args) == 1
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+                and node.args[0].value.strip().lower() in ("inf", "+inf", "infinity", "+infinity")
+            ):
+                return True
+        if isinstance(node, ast.Attribute) and node.attr == "inf":
+            if isinstance(node.value, ast.Name) and node.value.id == "math":
+                return True
+        return False
+
+    def _check_q156_3(g):
+        """15-6-3 填空題：流量矩陣每一列都要是新的一條全 0 清單。"""
+        cell = _latest_cell(cells, lambda c: {"m_cities", "traffic_matrix"} <= c["top_names"])
+        if cell is None:
+            return False, "請在 15.6.3 填空題（cell#14）寫上 [[0] * m_cities for _ in range(m_cities)]，並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        mat = sb.get("traffic_matrix")
+        valid = (
+            isinstance(mat, list) and len(mat) == 4
+            and all(isinstance(row, list) and len(row) == 4 and all(_is_plain_int(v) and v == 0 for v in row) for row in mat)
+            and len({id(row) for row in mat}) == 4
+        )
+        if not valid:
+            return False, "traffic_matrix 必須是 4x4 全 0 的二維清單，且每一列各自獨立不共用記憶體！"
+        ok2, sb2, err2 = _run_cell_sandbox(cell["tree"], overrides={"m_cities": 3})
+        if not ok2:
+            return False, f"代換測資執行錯誤：{err2}"
+        mat2 = sb2.get("traffic_matrix")
+        valid2 = (
+            isinstance(mat2, list) and len(mat2) == 3
+            and all(isinstance(row, list) and len(row) == 3 and all(_is_plain_int(v) and v == 0 for v in row) for row in mat2)
+            and len({id(row) for row in mat2}) == 3
+        )
+        if not valid2:
+            return False, "代換為 m_cities=3 後維度或獨立性不正確，請勿硬寫尺寸 4！"
+        return True, "流量矩陣正確：不同維度下皆為獨立全 0 二維清單！"
+
+    def _check_q156_4(g):
+        """15-6-4 填空題：同站要比較 u 與 v，不能直接寫 True。"""
+        cell = _latest_cell(cells, lambda c: {"u", "v", "is_same_station"} <= c["top_names"])
+        if cell is None:
+            return False, "請在 15.6.4 填空題（cell#19）把 ___ 換成 u == v，並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        if sb.get("is_same_station") is not True:
+            return False, f"is_same_station 目前是 {sb.get('is_same_station')!r}，u=2, v=2 時應為 True。"
+        for ov, exp in [
+            ({"u": 2, "v": 3}, False),
+            ({"u": 5, "v": 5}, True),
+        ]:
+            ok2, sb2, err2 = _run_cell_sandbox(cell["tree"], overrides=ov)
+            if not ok2:
+                return False, f"代換測資執行錯誤：{err2}"
+            if sb2.get("is_same_station") is not exp:
+                return False, f"當 {ov} 時 is_same_station 為 {sb2.get('is_same_station')!r}，預期 {exp!r}。請勿硬寫 True！"
+        return True, "同站判定正確：三組測資皆正確比對 u == v！"
+
+    def _check_q156_5(g):
+        """15-6-5 填空題：超出 1000 的部分要乘 2，不能直接填 1000。"""
+        cell = _latest_cell(cells, lambda c: {"flow_excess", "cost_excess"} <= c["top_names"])
+        if cell is None:
+            return False, "請在 15.6.5 填空題（cell#24）把 ___ 換成 (flow_excess - 1000) * 2，並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        val = sb.get("cost_excess")
+        if not _is_plain_int(val) or val != 4000:
+            return False, f"cost_excess 目前是 {val!r}，預期整數 4000（3000 + (1500 - 1000) * 2）。"
+        for ov, exp in [
+            ({"flow_excess": 1200}, 3400),
+            ({"flow_excess": 2500}, 6000),
+        ]:
+            ok2, sb2, err2 = _run_cell_sandbox(cell["tree"], overrides=ov)
+            if not ok2:
+                return False, f"代換測資執行錯誤：{err2}"
+            got2 = sb2.get("cost_excess")
+            if not _is_plain_int(got2) or got2 != exp:
+                return False, f"當 {ov} 時 cost_excess 為 {got2!r}，預期整數 {exp}。請勿硬寫答案！"
+        return True, "超額費用正確：三組測資皆正確計算階梯費率！"
+
+    def _check_q156_7(g):
+        """15-6-7 填空題：擂台初值必須是正無窮大，不能直接寫 217。"""
+        cell = _latest_cell(cells, lambda c: "ans_cost" in c["top_names"])
+        if cell is None:
+            return False, "請在 15.6.7 填空題（cell#34）把 ___ 換成 float('inf')，並點擊播放鍵執行！"
+        first_init = None
+        first_for_idx = None
+        for idx, stmt in enumerate(cell["tree"].body):
+            if isinstance(stmt, ast.For) and first_for_idx is None:
+                first_for_idx = idx
+            if first_init is None:
+                if isinstance(stmt, ast.Assign):
+                    if any(isinstance(t, ast.Name) and t.id == "ans_cost" for t in stmt.targets):
+                        first_init = stmt.value
+                elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == "ans_cost":
+                    first_init = stmt.value
+        if first_for_idx is None:
+            return False, "請保留原本的 for 迴圈逐一比較三種花費！"
+        if first_init is None or not _is_pos_inf_node(first_init):
+            return False, "ans_cost 的初始值必須設成 float('inf')（或 math.inf），不能一開始就寫死 217 或其他數字！"
+        for stmt in cell["tree"].body[first_for_idx + 1:]:
+            if isinstance(stmt, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "ans_cost" for t in stmt.targets):
+                return False, "請勿在 for 迴圈之後另外覆寫 ans_cost！"
+            if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == "ans_cost":
+                return False, "請勿在 for 迴圈之後另外覆寫 ans_cost！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        val = sb.get("ans_cost")
+        if not (_is_plain_int(val) and val == 217):
+            return False, f"ans_cost 目前是 {val!r}，預期整數 217。"
+        for test_seq, exp in [
+            ([500, 123, 999], 123),
+            ([888, 777, 666], 666),
+        ]:
+            mod = copy.deepcopy(cell["tree"])
+            mod.body[first_for_idx].iter = ast.parse(repr(test_seq), mode="eval").body
+            ast.fix_missing_locations(mod)
+            ok2, sb2, err2 = _run_cell_sandbox(mod)
+            if not ok2:
+                return False, f"代換測資執行錯誤：{err2}"
+            got2 = sb2.get("ans_cost")
+            if not (_is_plain_int(got2) and got2 == exp):
+                return False, f"當候選花費改為 {test_seq!r} 時，ans_cost 為 {got2!r}，預期整數 {exp}。請勿硬寫 217！"
+        return True, "擂台初值與比較邏輯正確：三組候選資料皆正確挑出最小值！"
+
+    def _check_q156_8(g):
+        """15-6-8 填空題：最壞操作次數要寫出算式，不能直接填 250000。"""
+        cell = _latest_cell(cells, lambda c: "max_ops" in c["top_names"])
+        if cell is None:
+            return False, "請在 15.6.8 填空題（cell#39）把 ___ 換成 50 * (50 * 50 + 50 * 50)，並點擊播放鍵執行！"
+        assign_rhs = None
+        for stmt in cell["tree"].body:
+            if isinstance(stmt, ast.Assign):
+                if any(isinstance(t, ast.Name) and t.id == "max_ops" for t in stmt.targets):
+                    assign_rhs = stmt.value
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == "max_ops":
+                assign_rhs = stmt.value
+        if assign_rhs is None or not any(isinstance(n, ast.BinOp) for n in ast.walk(assign_rhs)):
+            return False, "請寫出操作次數算式（如 50 * (50 * 50 + 50 * 50)），不要直接填死數字 250000！"
+        for node in ast.walk(assign_rhs):
+            if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+                if node.value > 5000:
+                    return False, "請直接用題目上限 50 組成複雜度算式（如 50 * (50 * 50 + 50 * 50)），不要塞入大常數混充算式！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        val = sb.get("max_ops")
+        if _is_plain_int(val) and val == 250000:
+            return True, "最壞操作次數正確：算式求得 250000！"
+        return False, f"max_ops 目前是 {val!r}，預期整數 250000。"
+
+    # 題目檢驗清單：(子單元, 題型, 題目說明, 配分, 觀察變數, 檢驗邏輯)
     test_cases = [
-        # ----------------------------------------------------------------------
-        # 15-6-3 流量矩陣：每一列各自一條 0 (共 18 分)
-        # ----------------------------------------------------------------------
         ("15-6-3", "填空題", "4x4 流量矩陣且各列獨立", 18, (),
          lambda g: _check_q156_3(g)),
-
-        # ----------------------------------------------------------------------
-        # 15-6-4 同站：u == v (共 18 分)
-        # ----------------------------------------------------------------------
         ("15-6-4", "填空題", "同站判定 u == v", 18, (),
          lambda g: _check_q156_4(g)),
-
-        # ----------------------------------------------------------------------
-        # 15-6-5 超額：超出 1000 的部分乘 2 (共 18 分)
-        # ----------------------------------------------------------------------
         ("15-6-5", "填空題", "超出 1000 的部分乘 2", 18, (),
          lambda g: _check_q156_5(g)),
-
-        # ----------------------------------------------------------------------
-        # 15-6-7 擂台：初值 float('inf') (共 18 分)
-        # ----------------------------------------------------------------------
         ("15-6-7", "填空題", "擂台初值 float('inf')", 18, (),
          lambda g: _check_q156_7(g)),
-
-        # ----------------------------------------------------------------------
-        # 15-6-8 複雜度：50 * (50 * 50 + 50 * 50) (共 18 分)
-        # ----------------------------------------------------------------------
         ("15-6-8", "填空題", "最壞操作次數的算式", 18, (),
          lambda g: _check_q156_8(g)),
-
-        # ----------------------------------------------------------------------
-        # 15-6-9 對拍題：solve_traffic_cost 對筆記本範例 (共 10 分)
-        # ----------------------------------------------------------------------
-        ("15-6-9", "對拍題", "solve_traffic_cost 對筆記本範例與邊界", 10, ("solve_traffic_cost",),
+        ("15-6-9", "對拍題", "solve_f606_stream 對筆記本範例與邊界", 10, ("solve_f606_stream",),
          lambda g: _check_solve_traffic(g)),
     ]
+
     pass_count = 0
     item_results = []
     item_outputs = []

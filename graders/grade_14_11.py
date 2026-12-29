@@ -201,8 +201,8 @@ def _check_solve_drink(g):
         ((3, 5, 10, 12, 8, [10, 10, 10]), 1),
         ((24, 5, 10, 12, 8, [1] * 24), 0),
         ((4, 5, 10, 12, 8, [1100, 500, 500, 500]), 20),
-        # 下寬上窄（w1 > w2，封殺誤套 min/max 交換寬度）
-        ((2, 10, 5, 4, 10, [300, 200]), 5),
+        # 下寬上窄（封殺誤交換 w1, w2）
+        ((1, 6, 4, 5, 5, [200]), 6),
     ]
 
     for args, expect in cases:
@@ -439,11 +439,10 @@ def auto_grade_unit_14_11(env=None):
             ((3300, 25, 300, 100, 3300, 12, 30), 42),
             ((300, 25, 300, 100, 3300, 12, 30), 12),
             ((200, 25, 300, 100, 3300, 12, 30), 8),
-            ((1300, 25, 300, 100, 3300, 12, 30), 22),
-            ((500, 16, 128, 36, 308, 8, 5), 13),
-            # 非整除有餘數（封殺 ceil / round 取代 //）
             ((249, 25, 300, 100, 3300, 12, 30), 9),
+            ((1300, 25, 300, 100, 3300, 12, 30), 22),
             ((1399, 25, 300, 100, 3300, 12, 30), 22),
+            ((500, 16, 128, 36, 308, 8, 5), 13),
         ]
         for args, expect in cases:
             try:
@@ -472,7 +471,7 @@ def auto_grade_unit_14_11(env=None):
         replaced = False
         for stmt in mod2.body:
             if isinstance(stmt, ast.For):
-                stmt.iter = ast.parse("[75, 200, 1000]", mode="eval").body
+                stmt.iter = ast.parse("[10, 20, 200, 1000]", mode="eval").body
                 replaced = True
                 break
         if not replaced:
@@ -482,8 +481,8 @@ def auto_grade_unit_14_11(env=None):
         if not ok2:
             return False, f"代換注水序列執行錯誤：{err2}"
         dhs2, cur2 = sb2.get("dh_list"), sb2.get("cur_h")
-        if not (isinstance(dhs2, list) and all(type(v) is int for v in dhs2) and dhs2 == [3, 8, 31] and type(cur2) is int and cur2 == 42):
-            return False, f"當注水序列改為 [75, 200, 1000] 時得到 dh_list={dhs2!r}, cur_h={cur2!r}，預期 [3, 8, 31] 與 42！"
+        if not (isinstance(dhs2, list) and all(type(v) is int for v in dhs2) and dhs2 == [0, 1, 8, 33] and type(cur2) is int and cur2 == 42):
+            return False, f"當注水序列改為 [10, 20, 200, 1000] 時得到 dh_list={dhs2!r}, cur_h={cur2!r}，預期 [0, 1, 8, 33] 與 42！"
         return True, "高度增量與狀態移轉計算正確：雙組注水序列動態模擬全數通過！"
 
     # 題目檢驗清單：(子單元, 題型, 題目說明, 配分, 觀察變數, 檢驗邏輯)

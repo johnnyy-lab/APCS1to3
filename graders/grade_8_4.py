@@ -337,8 +337,6 @@ def auto_grade_unit_8_4(env=None):
             if ok1 and ns1.get("status") == "STOCK ADEQUATE" and ok2 and ns2.get("status") == "RESTOCK NEEDED":
                 return (True, "len(items) >= 3 判定庫存狀態成功！")
             return (False, "請在 8-4-1 填空題空格填入函數名稱 len！")
-        if env.get("status") == "STOCK ADEQUATE":
-            return (True, "len(items) >= 3 判定庫存狀態成功！")
         return (False, "請在 8-4-1 填空題空格填入函數名稱 len！")
 
     def _chk_842_fill(g):
@@ -351,8 +349,6 @@ def auto_grade_unit_8_4(env=None):
             if ok1 and ns1.get("tot_mny") == 300 and ok2 and ns2.get("tot_mny") == 30:
                 return (True, "sum(pcktmny084) 總和計算完全正確！")
             return (False, "請在 8-4-2 填空題空格填入函數名稱 sum！")
-        if env.get("tot_mny") == 300:
-            return (True, "sum(pcktmny084) 總和計算完全正確！")
         return (False, "請在 8-4-2 填空題空格填入函數名稱 sum！")
 
     def _chk_843_fill(g):
@@ -366,8 +362,6 @@ def auto_grade_unit_8_4(env=None):
                     and ok2 and ns2.get("top_score") == 9 and ns2.get("low_score") == 1):
                 return (True, "max(sc) 與 min(sc) 極值提取成功！")
             return (False, "請在 8-4-3 填空題分別填入函數名稱 max 與 min！")
-        if env.get("top_score") == 95 and env.get("low_score") == 60:
-            return (True, "max(sc) 與 min(sc) 極值提取成功！")
         return (False, "請在 8-4-3 填空題分別填入函數名稱 max 與 min！")
 
     def _chk_844_fill(g):
@@ -380,8 +374,6 @@ def auto_grade_unit_8_4(env=None):
             if ok1 and ns1.get("price_diff") == 320 and ok2 and ns2.get("price_diff") == 40:
                 return (True, "max(prices) - min(prices) 算式完全正確！")
             return (False, "請在 8-4-4 填空題空格分別填入 max 與 min！")
-        if env.get("price_diff") == 320:
-            return (True, "max(prices) - min(prices) 算式完全正確！")
         return (False, "請在 8-4-4 填空題空格分別填入 max 與 min！")
 
     def _chk_845_fill(g):
@@ -394,8 +386,6 @@ def auto_grade_unit_8_4(env=None):
             if ok1 and ns1.get("core_sum") == 175 and ok2 and ns2.get("core_sum") == 12:
                 return (True, "sum(sc084) - max(sc084) - min(sc084) 公式正確！")
             return (False, "請在 8-4-5 填空題依序填入函數 sum, max, min！")
-        if env.get("core_sum") == 175:
-            return (True, "sum(sc084) - max(sc084) - min(sc084) 公式正確！")
         return (False, "請在 8-4-5 填空題依序填入函數 sum, max, min！")
 
     # --- 練習題 ---

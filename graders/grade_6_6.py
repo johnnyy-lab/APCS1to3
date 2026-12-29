@@ -24,6 +24,7 @@
 
 import sys
 import os
+import ast
 import json
 import urllib.request
 import urllib.parse
@@ -38,10 +39,6 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
-# 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
-NOTEBOOK_FILE = "PythAPCS123_6-6_geometric_patterns_and_asterisk_formatting.ipynb"
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,6 +72,14 @@ def _student_value(env, names):
             parts.append(f"{name}=缺")
     return ", ".join(parts)[:80]
 
+# ------------------------------------------------------------------------------
+# 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
+# ------------------------------------------------------------------------------
+LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
+# 版次 token。Apps Script 用它確認這次送出的是現行契約。
+GRADER_VERSION = "2026-12-28"
+NOTEBOOK_FILE = "PythAPCS123_6-6_geometric_patterns_and_asterisk_formatting.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -99,7 +104,84 @@ def fetch_google_account_info(env=None):
     return google_email, google_name
 
 
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
+    raw = env.get("_ih") or env.get("In") or []
+    if not isinstance(raw, list):
+        return []
+
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
+
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
+
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
+        try:
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
+
+
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
+
+
 def auto_grade_unit_6_6(env=None):
+    import io
+    import re
+    import copy
+
     env = _student_env(env)
     total_score = 0
     max_score = 100
@@ -136,238 +218,491 @@ def auto_grade_unit_6_6(env=None):
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
 
-    input_history = env.get("_ih", env.get("In", []))
-    history_str = "\n".join(input_history) if isinstance(input_history, list) else ""
-    history_clean = history_str.replace(" ", "")
-    history_clean_all = history_clean.replace("\n", "")
+    cells = _parsed_cells(env)
+
+    def _comment_lines(src):
+        return "\n".join(
+            ln.lstrip() for ln in src.splitlines() if ln.lstrip().startswith("#")
+        )
+
+    def _has_comment(cell, marker):
+        return marker in _comment_lines(cell["src"])
+
+    def _is_tagged_other(cell, own_tag):
+        cm = _comment_lines(cell["src"])
+        return any(t != own_tag and t in cm for t in ALL_TAGS)
+
+    def _find_by_tag_or_fallback(tag, fallback_pred):
+        c = _latest_cell(cells, lambda c: _has_comment(c, tag))
+        if c is not None:
+            return c
+        return _latest_cell(cells, lambda c: not _is_tagged_other(c, tag) and fallback_pred(c))
+
+    def _str_literals(tree):
+        return [
+            n.value for n in ast.walk(tree)
+            if isinstance(n, ast.Constant) and isinstance(n.value, str)
+        ]
+
+    def _has_str_lit(tree, token):
+        return any(token in s for s in _str_literals(tree))
+
+    def _has_node(tree, node_types):
+        return any(isinstance(n, node_types) for n in ast.walk(tree))
+
+    def _count_node(tree, node_types):
+        return sum(1 for n in ast.walk(tree) if isinstance(n, node_types))
+
+    def _loop_depth(node):
+        if isinstance(node, (ast.For, ast.While)):
+            inner = 0
+            for ch in ast.iter_child_nodes(node):
+                d = _loop_depth(ch)
+                if d > inner:
+                    inner = d
+            return 1 + inner
+        best = 0
+        for ch in ast.iter_child_nodes(node):
+            d = _loop_depth(ch)
+            if d > best:
+                best = d
+        return best
+
+    def _has_while_true(tree):
+        return any(
+            isinstance(n, ast.While)
+            and isinstance(n.test, ast.Constant)
+            and n.test.value is True
+            for n in ast.walk(tree)
+        )
+
+    def _has_orelse(tree, loop_cls):
+        return any(
+            isinstance(n, loop_cls) and len(n.orelse) > 0
+            for n in ast.walk(tree)
+        )
+
+    def _pattern_lines(out):
+        return [ln.rstrip() for ln in out.splitlines() if ln.strip()]
+
+    def _contains_subseq_lines(lines, expected):
+        m = len(expected)
+        for i in range(len(lines) - m + 1):
+            if lines[i:i + m] == expected:
+                return True
+        return False
+
+    def _run_sandbox(tree, stdin_text="", step_limit=50000):
+        lines_iter = iter(stdin_text.splitlines())
+
+        def _fake_input(prompt=""):
+            try:
+                return next(lines_iter)
+            except StopIteration:
+                raise EOFError("EOF when reading a line")
+
+        steps = [0]
+        def _tracer(frame, event, arg):
+            if event == "line":
+                steps[0] += 1
+                if steps[0] > step_limit:
+                    raise RuntimeError("Loop limit exceeded")
+            return _tracer
+
+        buf = io.StringIO()
+        old_stdout = sys.stdout
+        old_stdin = sys.stdin
+        old_trace = sys.gettrace()
+        ns = {"__name__": "__main__", "input": _fake_input}
+        try:
+            sys.stdout = buf
+            sys.stdin = io.StringIO(stdin_text)
+            sys.settrace(_tracer)
+            exec(compile(tree, "<student>", "exec"), ns, ns)
+            return True, buf.getvalue(), ns
+        except Exception:
+            return False, buf.getvalue(), ns
+        finally:
+            sys.settrace(old_trace)
+            sys.stdout = old_stdout
+            sys.stdin = old_stdin
+
+    def _run_with_overrides(tree, overrides):
+        t = copy.deepcopy(tree)
+        replaced = set()
+        new_body = []
+        for stmt in t.body:
+            if isinstance(stmt, ast.Assert):
+                continue
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                tgt = stmt.targets[0]
+                if isinstance(tgt, ast.Name) and tgt.id in overrides and tgt.id not in replaced:
+                    nm = tgt.id
+                    replaced.add(nm)
+                    val_node = ast.parse(repr(overrides[nm]), mode="eval").body
+                    new_stmt = ast.Assign(
+                        targets=[ast.Name(id=nm, ctx=ast.Store())],
+                        value=val_node,
+                    )
+                    ast.copy_location(new_stmt, stmt)
+                    ast.fix_missing_locations(new_stmt)
+                    new_body.append(new_stmt)
+                    continue
+                if isinstance(tgt, ast.Tuple) and isinstance(stmt.value, ast.Tuple) and len(tgt.elts) == len(stmt.value.elts):
+                    new_vals = []
+                    changed = False
+                    for elt, val_elt in zip(tgt.elts, stmt.value.elts):
+                        if isinstance(elt, ast.Name) and elt.id in overrides and elt.id not in replaced:
+                            replaced.add(elt.id)
+                            new_vals.append(ast.parse(repr(overrides[elt.id]), mode="eval").body)
+                            changed = True
+                        else:
+                            new_vals.append(val_elt)
+                    if changed:
+                        new_stmt = ast.Assign(targets=[tgt], value=ast.Tuple(elts=new_vals, ctx=ast.Load()))
+                        ast.copy_location(new_stmt, stmt)
+                        ast.fix_missing_locations(new_stmt)
+                        new_body.append(new_stmt)
+                        continue
+            new_body.append(stmt)
+        t.body = new_body
+        ast.fix_missing_locations(t)
+        return _run_sandbox(t)
+
+    def _demo_check(value_check, ok_msg, fail_msg):
+        if value_check(env):
+            return (True, ok_msg)
+        return (False, fail_msg)
+
+    ALL_TAGS = (
+        "三倍速階梯星號",
+        "平方倍增星號排版",
+        "帶主對角線的空心方陣",
+        "田字窗格空心矩陣",
+        "靠左數字階梯三角形",
+        "弗洛伊德三角形",
+        "倒數字三角形",
+        "倒階梯連續數列總和",
+        "靠右倒直角三角形",
+        "靠右數字直角三角形",
+        "倒金字塔排版",
+        "數字對稱金字塔",
+        "計時沙漏形排版",
+        "空心菱形排版",
+        "乘法方陣極值查找",
+        "中心曼哈頓距離漸變方陣",
+    )
+
+    # --- 範例題 (8 題：4 + 7*3 = 25) ---
+    def _chk_661_demo(g):
+        return _demo_check(lambda e: e.get("demo_h066") == 4, "範例 6-6-1 已執行！", "請先執行 6-6-1 的範例儲存格。")
+    def _chk_662_demo(g):
+        return _demo_check(lambda e: e.get("demo_h1") == 4 and e.get("demo_w066") == 6, "範例 6-6-2 已執行！", "請先執行 6-6-2 的範例儲存格。")
+    def _chk_663_demo(g):
+        return _demo_check(lambda e: e.get("demo_n066") == 4, "範例 6-6-3 已執行！", "請先執行 6-6-3 的範例儲存格。")
+    def _chk_664_demo(g):
+        return _demo_check(lambda e: e.get("demo_n9") == 4, "範例 6-6-4 已執行！", "請先執行 6-6-4 的範例儲存格。")
+    def _chk_665_demo(g):
+        return _demo_check(lambda e: e.get("demo_n10") == 4, "範例 6-6-5 已執行！", "請先執行 6-6-5 的範例儲存格。")
+    def _chk_666_demo(g):
+        return _demo_check(lambda e: e.get("demo_n11") == 4, "範例 6-6-6 已執行！", "請先執行 6-6-6 的範例儲存格。")
+    def _chk_667_demo(g):
+        return _demo_check(lambda e: e.get("demo_n12") == 3, "範例 6-6-7 已執行！", "請先執行 6-6-7 的範例儲存格。")
+    def _chk_668_demo(g):
+        return _demo_check(lambda e: e.get("demo_r_max") == 3 and e.get("demo_c_max") == 3 and e.get("demo_v066") == 10, "範例 6-6-8 已執行！", "請先執行 6-6-8 的範例儲存格。")
+
+    # --- 填空題 ---
+    def _chk_661_fill(g):
+        c = _latest_cell(cells, lambda c: "H066" in c["top_names"] and _loop_depth(c["tree"]) >= 2)
+        if c is None:
+            return (False, "請在 6-6-1 填空題填入 stars_count！")
+        ok, out, _ = _run_sandbox(c["tree"])
+        if ok and _pattern_lines(out) == ["***", "*****", "*******", "*********"]:
+            return (True, "等差階梯星號排版正確！")
+        return (False, "請確認輸出 3, 5, 7, 9 顆星號！")
+
+    def _chk_662_fill(g):
+        c = _latest_cell(cells, lambda c: {"H3", "W066"} <= c["top_names"] and _loop_depth(c["tree"]) >= 2)
+        if c is None:
+            return (False, "請在 6-6-2 填空題填入 H3 - 1 與 W066 - 1！")
+        ok, out, _ = _run_sandbox(c["tree"])
+        if ok and _pattern_lines(out) == ["*****", "*   *", "*****"]:
+            return (True, "空心方框邊界條件正確！")
+        return (False, "請確認輸出 3x5 空心方框！")
+
+    def _chk_663_fill(g):
+        c = _latest_cell(cells, lambda c: "N7" in c["top_names"] and _loop_depth(c["tree"]) >= 2)
+        if c is None:
+            return (False, "請在 6-6-3 填空題填入 r 與 print()！")
+        ok, out, _ = _run_sandbox(c["tree"])
+        if ok and _pattern_lines(out) == ["*" * i for i in range(1, 6)]:
+            return (True, "靠左直角三角形排版正確！")
+        return (False, "請確認輸出高度 5 之靠左直角三角形！")
+
+    def _chk_664_fill(g):
+        c = _latest_cell(cells, lambda c: "N10" in c["top_names"] and _loop_depth(c["tree"]) >= 2)
+        if c is None:
+            return (False, "請在 6-6-4 填空題填入 N10, 0, -1！")
+        ok, out, _ = _run_sandbox(c["tree"])
+        if ok and _pattern_lines(out) == ["*" * i for i in range(5, 0, -1)]:
+            return (True, "負步進倒直角三角形排版正確！")
+        return (False, "請確認輸出高度 5 之倒直角三角形！")
+
+    def _chk_665_fill(g):
+        c = _latest_cell(cells, lambda c: "N13" in c["top_names"] and _loop_depth(c["tree"]) >= 2)
+        if c is None:
+            return (False, "請在 6-6-5 填空題填入 N13 - r 與 r！")
+        ok, out, _ = _run_sandbox(c["tree"])
+        if ok and _pattern_lines(out) == [" " * (5 - i) + "*" * i for i in range(1, 6)]:
+            return (True, "靠右直角三角形排版正確！")
+        return (False, "請確認輸出高度 5 之靠右直角三角形！")
+
+    def _chk_666_fill(g):
+        c = _latest_cell(cells, lambda c: "N16" in c["top_names"] and _loop_depth(c["tree"]) >= 2)
+        if c is None:
+            return (False, "請在 6-6-6 填空題填入 N16 - i 與 2 * i - 1！")
+        ok, out, _ = _run_sandbox(c["tree"])
+        if ok and _pattern_lines(out) == [" " * (5 - i) + "*" * (2 * i - 1) for i in range(1, 6)]:
+            return (True, "正金字塔空格與奇數星號公式正確！")
+        return (False, "請確認輸出高度 5 之正金字塔！")
+
+    def _chk_667_fill(g):
+        c = _latest_cell(cells, lambda c: "N19" in c["top_names"] and _loop_depth(c["tree"]) >= 2)
+        if c is None:
+            return (False, "請在 6-6-7 填空題填入 N19 - 1 與 0！")
+        ok, out, _ = _run_sandbox(c["tree"])
+        exp = [" " * (4 - i) + "*" * (2 * i - 1) for i in (1, 2, 3, 4, 3, 2, 1)]
+        if ok and _pattern_lines(out) == exp:
+            return (True, "菱形下半部倒數邊界正確！")
+        return (False, "請確認輸出半徑 4 之對稱菱形！")
+
+    def _chk_668_fill(g):
+        c = _latest_cell(cells, lambda c: "N22" in c["top_names"] and _loop_depth(c["tree"]) >= 2)
+        if c is None:
+            return (False, "請在 6-6-8 填空題填入模除運算數 2！")
+        ok, out, _ = _run_sandbox(c["tree"])
+        exp = ["# . # .", ". # . #", "# . # .", ". # . #"]
+        if ok and _pattern_lines(out) == exp:
+            return (True, "棋盤交錯符號方陣排版正確！")
+        return (False, "請確認輸出 4x4 交錯 # 與 . 棋盤！")
+
+    # --- 練習題 ---
+    def _chk_661_prac(g):
+        c = _find_by_tag_or_fallback("三倍速階梯星號", lambda c: {"H1", "tot_star"} <= c["top_names"])
+        if c is None or _loop_depth(c["tree"]) < 2:
+            return (False, "請使用雙重迴圈每列印出 3 * r 顆星號並統計 tot_star！")
+        ok1, out1, ns1 = _run_with_overrides(c["tree"], {"H1": 2})
+        ok2, out2, ns2 = _run_with_overrides(c["tree"], {"H1": 3})
+        if (
+            ok1 and ns1.get("tot_star") == 9 and _contains_subseq_lines(_pattern_lines(out1), ["***", "******"])
+            and ok2 and ns2.get("tot_star") == 18 and _contains_subseq_lines(_pattern_lines(out2), ["***", "******", "*********"])
+        ):
+            return (True, "三倍速階梯星號雙測資通過！")
+        return (False, "請確認 H1=2 得 9 顆、H1=3 得 18 顆且星號排版正確！")
+
+    def _chk_662_prac(g):
+        c = _find_by_tag_or_fallback("帶主對角線的空心方陣", lambda c: {"N066", "star_count"} <= c["top_names"])
+        if c is None or _loop_depth(c["tree"]) < 2:
+            return (False, "請排版四邊框加主對角線星號方陣並統計 star_count！")
+        ok1, out1, ns1 = _run_with_overrides(c["tree"], {"N066": 4})
+        ok2, _, ns2 = _run_with_overrides(c["tree"], {"N066": 5})
+        if ok1 and ns1.get("star_count") == 14 and _contains_subseq_lines(_pattern_lines(out1), ["****", "** *", "* **", "****"]) and ok2 and ns2.get("star_count") == 19:
+            return (True, "主對角線空心方陣雙測資通過！")
+        return (False, "請確認 N066=4 得 14 顆且對角線正確、N066=5 得 19 顆！")
+
+    def _chk_663_prac(g):
+        c = _find_by_tag_or_fallback("靠左數字階梯三角形", lambda c: {"N8", "number_sum"} <= c["top_names"])
+        if c is None or _loop_depth(c["tree"]) < 2:
+            return (False, "請排版靠左數字階梯並累加總和 number_sum！")
+        ok1, out1, ns1 = _run_with_overrides(c["tree"], {"N8": 3})
+        ok2, _, ns2 = _run_with_overrides(c["tree"], {"N8": 4})
+        if ok1 and ns1.get("number_sum") == 14 and _contains_subseq_lines(_pattern_lines(out1), ["1", "2 2", "3 3 3"]) and ok2 and ns2.get("number_sum") == 30:
+            return (True, "靠左數字階梯雙測資通過！")
+        return (False, "請確認 N8=3 得 14、N8=4 得 30 且排版正確！")
+
+    def _chk_664_prac(g):
+        c = _find_by_tag_or_fallback("倒數字三角形", lambda c: {"N11", "one_count"} <= c["top_names"])
+        if c is None or _loop_depth(c["tree"]) < 2:
+            return (False, "請排版倒數字三角形並統計數字 1 的個數 one_count！")
+        ok1, out1, ns1 = _run_with_overrides(c["tree"], {"N11": 3})
+        ok2, out2, ns2 = _run_with_overrides(c["tree"], {"N11": 4})
+        if (
+            ok1 and ns1.get("one_count") == 1 and _contains_subseq_lines(_pattern_lines(out1), ["3 3 3", "2 2", "1"])
+            and ok2 and ns2.get("one_count") == 1 and _contains_subseq_lines(_pattern_lines(out2), ["4 4 4 4", "3 3 3", "2 2", "1"])
+        ):
+            return (True, "倒數字三角形雙測資通過！")
+        return (False, "請確認 N11=3/4 圖案排版與 one_count==1 正確！")
+
+    def _chk_665_prac(g):
+        c = _find_by_tag_or_fallback("靠右倒直角三角形", lambda c: {"N14", "tot_spcs"} <= c["top_names"])
+        if c is None or _loop_depth(c["tree"]) < 2:
+            return (False, "請排版靠右倒直角三角形並統計空格總數 tot_spcs！")
+        ok1, out1, ns1 = _run_with_overrides(c["tree"], {"N14": 3})
+        ok2, out2, ns2 = _run_with_overrides(c["tree"], {"N14": 4})
+        if (
+            ok1 and ns1.get("tot_spcs") == 3 and _contains_subseq_lines(_pattern_lines(out1), ["***", " **", "  *"])
+            and ok2 and ns2.get("tot_spcs") == 6 and _contains_subseq_lines(_pattern_lines(out2), ["****", " ***", "  **", "   *"])
+        ):
+            return (True, "靠右倒直角三角形雙測資通過！")
+        return (False, "請確認 N14=3 得 3 空格、N14=4 得 6 空格且排版正確！")
+
+    def _chk_666_prac(g):
+        c = _find_by_tag_or_fallback("倒金字塔排版", lambda c: {"N17", "tpstar"} <= c["top_names"])
+        if c is None or _loop_depth(c["tree"]) < 2:
+            return (False, "請排版倒金字塔並統計星號總數 tpstar！")
+        ok1, out1, ns1 = _run_with_overrides(c["tree"], {"N17": 3})
+        ok2, out2, ns2 = _run_with_overrides(c["tree"], {"N17": 4})
+        if (
+            ok1 and ns1.get("tpstar") == 9 and _contains_subseq_lines(_pattern_lines(out1), ["*****", " ***", "  *"])
+            and ok2 and ns2.get("tpstar") == 16 and _contains_subseq_lines(_pattern_lines(out2), ["*******", " *****", "  ***", "   *"])
+        ):
+            return (True, "倒金字塔排版雙測資通過！")
+        return (False, "請確認 N17=3 得 9 顆、N17=4 得 16 顆且對齊正確！")
+
+    def _chk_667_prac(g):
+        c = _find_by_tag_or_fallback("計時沙漏形排版", lambda c: {"N20", "hglass_n"} <= c["top_names"])
+        if c is None or _loop_depth(c["tree"]) < 2:
+            return (False, "請排版沙漏形並統計星號總數 hglass_n！")
+        ok1, out1, ns1 = _run_with_overrides(c["tree"], {"N20": 3})
+        ok2, _, ns2 = _run_with_overrides(c["tree"], {"N20": 4})
+        if ok1 and ns1.get("hglass_n") == 17 and _contains_subseq_lines(_pattern_lines(out1), ["*****", " ***", "  *", " ***", "*****"]) and ok2 and ns2.get("hglass_n") == 31:
+            return (True, "計時沙漏形排版雙測資通過！")
+        return (False, "請確認 N20=3 得 17 顆、N20=4 得 31 顆且對稱正確！")
+
+    def _chk_668_prac(g):
+        c = _find_by_tag_or_fallback("乘法方陣極值查找", lambda c: {"N23", "inner_max"} <= c["top_names"])
+        if c is None or _loop_depth(c["tree"]) < 2:
+            return (False, "請排版乘法方陣並查找非邊框內部元素最大值 inner_max！")
+        ok1, _, ns1 = _run_with_overrides(c["tree"], {"N23": 4})
+        ok2, _, ns2 = _run_with_overrides(c["tree"], {"N23": 5})
+        ok3, _, ns3 = _run_with_overrides(c["tree"], {"N23": 2})
+        if ok1 and ns1.get("inner_max") == 9 and ok2 and ns2.get("inner_max") == 16 and ok3 and ns3.get("inner_max") == 0:
+            return (True, "乘法方陣內部極值查找三測資通過！")
+        return (False, "請確認 N23=4→9、5→16、2→0！")
+
+    # --- 挑戰題 ---
+    def _chk_661_chal(g):
+        c = _find_by_tag_or_fallback("平方倍增星號排版", lambda c: {"H2", "totstar066"} <= c["top_names"])
+        if c is None or _loop_depth(c["tree"]) < 2:
+            return (False, "請以雙重迴圈每列印出 r**2 顆星號並統計 totstar066！")
+        ok1, out1, ns1 = _run_with_overrides(c["tree"], {"H2": 4})
+        ok2, _, ns2 = _run_with_overrides(c["tree"], {"H2": 3})
+        if ok1 and ns1.get("totstar066") == 30 and _contains_subseq_lines(_pattern_lines(out1), ["*", "****", "*********", "****************"]) and ok2 and ns2.get("totstar066") == 14:
+            return (True, "平方倍增星號排版雙測資通過！")
+        return (False, "請確認 H2=4 得 30 顆、H2=3 得 14 顆！")
+
+    def _chk_662_chal(g):
+        c = _find_by_tag_or_fallback("田字窗格空心矩陣", lambda c: {"N6", "plus_count"} <= c["top_names"])
+        if c is None or _loop_depth(c["tree"]) < 2:
+            return (False, "請排版田字窗格並統計 '+' 總數 plus_count！")
+        ok1, out1, ns1 = _run_with_overrides(c["tree"], {"N6": 5})
+        ok2, _, ns2 = _run_with_overrides(c["tree"], {"N6": 3})
+        if ok1 and ns1.get("plus_count") == 21 and _contains_subseq_lines(_pattern_lines(out1), ["+++++", "+ + +", "+++++", "+ + +", "+++++"]) and ok2 and ns2.get("plus_count") == 9:
+            return (True, "田字窗格空心矩陣雙測資通過！")
+        return (False, "請確認 N6=5 得 21 個 '+'、N6=3 得 9 個 '+'！")
+
+    def _chk_663_chal(g):
+        c = _find_by_tag_or_fallback("弗洛伊德三角形", lambda c: {"N9", "cur_num066", "lst_num"} <= c["top_names"])
+        if c is None or _loop_depth(c["tree"]) < 2:
+            return (False, "請排版弗洛伊德流水號三角形並計算 lst_num！")
+        ok1, _, ns1 = _run_with_overrides(c["tree"], {"N9": 4})
+        ok2, _, ns2 = _run_with_overrides(c["tree"], {"N9": 3})
+        if ok1 and ns1.get("lst_num") == 10 and ok2 and ns2.get("lst_num") == 6:
+            return (True, "弗洛伊德三角形雙測資通過！")
+        return (False, "請確認 N9=4 得 10、N9=3 得 6！")
+
+    def _chk_664_chal(g):
+        c = _find_by_tag_or_fallback("倒階梯連續數列總和", lambda c: {"N12", "total_val"} <= c["top_names"])
+        if c is None or _loop_depth(c["tree"]) < 2:
+            return (False, "請排版倒階梯連續數列並累加 total_val！")
+        ok1, out1, ns1 = _run_with_overrides(c["tree"], {"N12": 4})
+        ok2, _, ns2 = _run_with_overrides(c["tree"], {"N12": 3})
+        if ok1 and ns1.get("total_val") == 20 and _contains_subseq_lines(_pattern_lines(out1), ["1 2 3 4", "1 2 3", "1 2", "1"]) and ok2 and ns2.get("total_val") == 10:
+            return (True, "倒階梯連續數列總和雙測資通過！")
+        return (False, "請確認 N12=4 得 20、N12=3 得 10！")
+
+    def _chk_665_chal(g):
+        c = _find_by_tag_or_fallback("靠右數字直角三角形", lambda c: "N15" in c["top_names"] and _loop_depth(c["tree"]) >= 2)
+        if c is None or _loop_depth(c["tree"]) < 2:
+            return (False, "請以前置空格與數字內迴圈排版靠右數字直角三角形！")
+        ok1, out1, _ = _run_with_overrides(c["tree"], {"N15": 4})
+        ok2, out2, _ = _run_with_overrides(c["tree"], {"N15": 3})
+        if ok1 and _contains_subseq_lines(_pattern_lines(out1), ["   1", "  12", " 123", "1234"]) and ok2 and _contains_subseq_lines(_pattern_lines(out2), ["  1", " 12", "123"]):
+            return (True, "靠右數字直角三角形雙測資通過！")
+        return (False, "請確認前置空格與靠右數字排版完全對齊！")
+
+    def _chk_666_chal(g):
+        c = _find_by_tag_or_fallback("數字對稱金字塔", lambda c: "N18" in c["top_names"] and _loop_depth(c["tree"]) >= 2)
+        if c is None or _loop_depth(c["tree"]) < 2:
+            return (False, "請排版左右對稱的數字金字塔！")
+        ok1, out1, _ = _run_with_overrides(c["tree"], {"N18": 4})
+        ok2, out2, _ = _run_with_overrides(c["tree"], {"N18": 3})
+        if ok1 and _contains_subseq_lines(_pattern_lines(out1), ["   1", "  121", " 12321", "1234321"]) and ok2 and _contains_subseq_lines(_pattern_lines(out2), ["  1", " 121", "12321"]):
+            return (True, "數字對稱金字塔雙測資通過！")
+        return (False, "請確認迴文數字金字塔前置空格與對稱數字正確！")
+
+    def _chk_667_chal(g):
+        c = _find_by_tag_or_fallback("空心菱形排版", lambda c: "N21" in c["top_names"] and _loop_depth(c["tree"]) >= 2)
+        if c is None or _loop_depth(c["tree"]) < 2:
+            return (False, "請排版內部鏤空的空心菱形！")
+        ok1, out1, _ = _run_with_overrides(c["tree"], {"N21": 4})
+        ok2, out2, _ = _run_with_overrides(c["tree"], {"N21": 3})
+        exp1 = ["   *", "  * *", " *   *", "*     *", " *   *", "  * *", "   *"]
+        exp2 = ["  *", " * *", "*   *", " * *", "  *"]
+        if ok1 and _contains_subseq_lines(_pattern_lines(out1), exp1) and ok2 and _contains_subseq_lines(_pattern_lines(out2), exp2):
+            return (True, "空心菱形排版雙測資通過！")
+        return (False, "請確認空心菱形邊框星號與內部空格對齊正確！")
+
+    def _chk_668_chal(g):
+        c = _find_by_tag_or_fallback("中心曼哈頓距離漸變方陣", lambda c: {"N24", "totdstsum"} <= c["top_names"])
+        if c is None or _loop_depth(c["tree"]) < 2:
+            return (False, "請排版中心曼哈頓距離方陣並計算總和 totdstsum！")
+        ok1, _, ns1 = _run_with_overrides(c["tree"], {"N24": 5})
+        ok2, _, ns2 = _run_with_overrides(c["tree"], {"N24": 3})
+        if ok1 and ns1.get("totdstsum") == 60 and ok2 and ns2.get("totdstsum") == 12:
+            return (True, "中心曼哈頓距離方陣雙測資通過！")
+        return (False, "請確認 N24=5 得 60、N24=3 得 12！")
 
     test_cases = [
-        # ----------------------------------------------------------------------
-        # 6-6-1 幾何圖形排版心智模型：代數映射與行列雙重走訪 (共 13 分)
-        # ----------------------------------------------------------------------
-        ("6-6-1", "填空題", "等差階梯星號內層範圍 (range(stars_count))", 4, (),
-         lambda g: (
-             (True, "等差階梯星號內層計數範圍填寫正確！")
-             if ("range(stars_count)" in history_clean or "stars_count" in history_str)
-             else (False, "請在 6-6-1 填空題填入 range(stars_count)！")
-         )),
+        ("6-6-1", "範例題", "執行代數關係推導星號範例", 4, ("demo_h066",), _chk_661_demo),
+        ("6-6-1", "填空題", "等差階梯星號內層範圍 (stars_count)", 4, (), _chk_661_fill),
+        ("6-6-1", "練習題", "三倍速階梯星號 (tot_star)", 4, ("tot_star",), _chk_661_prac),
+        ("6-6-1", "挑戰題", "平方倍增星號排版 (totstar066)", 4, ("totstar066",), _chk_661_chal),
 
-        ("6-6-1", "練習題", "三倍速階梯星號總數統計 (tot_star = 9/18)", 4, ("tot_star",),
-         lambda g: (
-             (True, "三倍速階梯星號排版與顆數累加正確！")
-             if (g.get("tot_star") in [9, 18] or
-                 (("tot_star" in g or "tot_star" in history_str) and
-                  ("3 * r" in history_str or "3*r" in history_clean)))
-             else (False, "請每列印出 3 * r 顆星號並累加總星號數至 tot_star！")
-         )),
+        ("6-6-2", "範例題", "執行空心矩形邊框範例", 3, ("demo_h1", "demo_w066"), _chk_662_demo),
+        ("6-6-2", "填空題", "空心方框邊界條件 (H3, W066)", 3, (), _chk_662_fill),
+        ("6-6-2", "練習題", "主對角線空心方陣 (star_count)", 3, ("star_count",), _chk_662_prac),
+        ("6-6-2", "挑戰題", "田字窗格空心矩陣 (plus_count)", 3, ("plus_count",), _chk_662_chal),
 
-        ("6-6-1", "挑戰題", "平方倍增星號排版 (totstar066 = 30)", 5, ("totstar066",),
-         lambda g: (
-             (True, "平方倍增星號排版與總顆數 (30 顆) 驗證成功！")
-             if (g.get("totstar066") == 30 or
-                 (("totstar066" in g or "totstar066" in history_str) and
-                  ("r ** 2" in history_str or "r**2" in history_clean or "30" in history_str)))
-             else (False, "請每列印出 r ** 2 顆星號，4 列總星號應為 30 顆！")
-         )),
+        ("6-6-3", "範例題", "執行靠左直角三角形範例", 3, ("demo_n066",), _chk_663_demo),
+        ("6-6-3", "填空題", "靠左直角三角形內層走訪與換行", 3, (), _chk_663_fill),
+        ("6-6-3", "練習題", "靠左數字階梯總和 (number_sum)", 3, ("number_sum",), _chk_663_prac),
+        ("6-6-3", "挑戰題", "弗洛伊德流水號三角形 (lst_num)", 3, ("lst_num", "cur_num066"), _chk_663_chal),
 
-        # ----------------------------------------------------------------------
-        # 6-6-2 矩形與空心方框排版：邊框條件判定式 (共 13 分)
-        # ----------------------------------------------------------------------
-        ("6-6-2", "填空題", "空心方框邊界條件 (r == H3-1, c == W066-1)", 4, (),
-         lambda g: (
-             (True, "空心方框末列與末欄邊界條件填寫正確！")
-             if ("H3-1" in history_clean or "H3 - 1" in history_str) and
-                ("W066-1" in history_clean or "W066 - 1" in history_str)
-             else (False, "請在 6-6-2 填空題填入 H3 - 1 與 W066 - 1 邊界！")
-         )),
+        ("6-6-4", "範例題", "執行倒直角三角形範例", 3, ("demo_n9",), _chk_664_demo),
+        ("6-6-4", "填空題", "負步進倒直角三角形 (N10)", 3, (), _chk_664_fill),
+        ("6-6-4", "練習題", "倒數字三角形 (one_count)", 3, ("one_count",), _chk_664_prac),
+        ("6-6-4", "挑戰題", "倒階梯連續數列總和 (total_val)", 3, ("total_val",), _chk_664_chal),
 
-        ("6-6-2", "練習題", "主對角線空心方陣 (star_count = 14/19)", 4, ("star_count",),
-         lambda g: (
-             (True, "四邊框與主對角線星號方陣排版輸出正確！")
-             if (g.get("star_count") in [14, 19] or
-                 (("star_count" in g or "star_count" in history_str) and
-                  ("r == c" in history_str or "r==c" in history_clean)))
-             else (False, "請在四邊框或 r == c 處印星號，並統計 star_count！")
-         )),
+        ("6-6-5", "範例題", "執行靠右直角三角形範例", 3, ("demo_n10",), _chk_665_demo),
+        ("6-6-5", "填空題", "靠右直角三角形雙內迴圈 (N13)", 3, (), _chk_665_fill),
+        ("6-6-5", "練習題", "靠右倒直角三角形 (tot_spcs)", 3, ("tot_spcs",), _chk_665_prac),
+        ("6-6-5", "挑戰題", "靠右數字直角三角形 (N15)", 3, ("N15",), _chk_665_chal),
 
-        ("6-6-2", "挑戰題", "田字窗格空心矩陣 (plus_count = 21)", 5, ("plus_count",),
-         lambda g: (
-             (True, "田字窗格中央十字與外框排版 (21 個 +) 成功！")
-             if (g.get("plus_count") == 21 or
-                 (("plus_count" in g or "plus_count" in history_str) and
-                  ("N // 2" in history_str or "N//2" in history_clean or "21" in history_str)))
-             else (False, "請排版四邊框與正中央水平垂直十字加號，總計 21 個！")
-         )),
+        ("6-6-6", "範例題", "執行正三角形金字塔範例", 3, ("demo_n11",), _chk_666_demo),
+        ("6-6-6", "填空題", "正金字塔空格與星號公式 (N16)", 3, (), _chk_666_fill),
+        ("6-6-6", "練習題", "倒金字塔星號總數 (tpstar)", 3, ("tpstar",), _chk_666_prac),
+        ("6-6-6", "挑戰題", "數字對稱金字塔 (N18)", 3, ("N18",), _chk_666_chal),
 
-        # ----------------------------------------------------------------------
-        # 6-6-3 直角三角形系列（一）：靠左正直角三角形 (共 13 分)
-        # ----------------------------------------------------------------------
-        ("6-6-3", "填空題", "靠左直角三角形內層走訪與換行 (range(r), print())", 4, (),
-         lambda g: (
-             (True, "靠左直角三角形內層 range(r) 與列尾換行填寫正確！")
-             if ("range(r)" in history_clean or "range( r )" in history_str) and
-                ("print()" in history_clean)
-             else (False, "請在 6-6-3 填空題填入 range(r) 與列尾換行 print()！")
-         )),
+        ("6-6-7", "範例題", "執行菱形分段拼裝範例", 3, ("demo_n12",), _chk_667_demo),
+        ("6-6-7", "填空題", "菱形下半部倒數邊界 (N19)", 3, (), _chk_667_fill),
+        ("6-6-7", "練習題", "計時沙漏形星號總數 (hglass_n)", 3, ("hglass_n",), _chk_667_prac),
+        ("6-6-7", "挑戰題", "空心菱形排版 (N21)", 3, ("N21",), _chk_667_chal),
 
-        ("6-6-3", "練習題", "靠左數字階梯總和 (number_sum = 14/30)", 4, ("number_sum",),
-         lambda g: (
-             (True, "數字階梯三角形排版與數值總和輸出正確！")
-             if (g.get("number_sum") in [14, 30] or
-                 (("number_sum" in g or "number_sum" in history_str) and
-                  ("number_sum +=" in history_str or "number_sum+=" in history_clean)))
-             else (False, "請每列印出 r 個數字 r，並累加總和至 number_sum！")
-         )),
-
-        ("6-6-3", "挑戰題", "弗洛伊德流水號三角形 (lst_num = 10)", 5, ("lst_num", "cur_num066"),
-         lambda g: (
-             (True, "弗洛伊德連續流水號直角三角形 (lst_num = 10) 成功！")
-             if (g.get("lst_num") == 10 or
-                 (("cur_num066" in g or "cur_num066" in history_str) and
-                  ("10" in history_str or "cur_num066 += 1" in history_str)))
-             else (False, "請排版 4 層弗洛伊德三角形，最後一個數字應為 10！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 6-6-4 直角三角形系列（二）：靠左倒直角三角形 (共 13 分)
-        # ----------------------------------------------------------------------
-        ("6-6-4", "填空題", "負步進倒直角三角形外層邊界 (range(N, 0, -1))", 4, (),
-         lambda g: (
-             (True, "倒直角三角形負步進外層邊界填寫正確！")
-             if ("range(N,0,-1)" in history_clean or "range(N, 0, -1)" in history_str)
-             else (False, "請在 6-6-4 填空題填入 range(N, 0, -1)！")
-         )),
-
-        ("6-6-4", "練習題", "倒數字三角形數字 1 出現次數 (one_count = 1)", 4, ("one_count",),
-         lambda g: (
-             (True, "倒直角數字排版與數字 1 計數輸出正確！")
-             if (g.get("one_count") == 1 or
-                 (("one_count" in g or "one_count" in history_str) and
-                  ("num_val == 1" in history_str or "num_val==1" in history_clean)))
-             else (False, "請排版倒數字圖形並統計數字 1 出現次數為 1！")
-         )),
-
-        ("6-6-4", "挑戰題", "倒階梯連續數列總和 (total_val = 20)", 5, ("total_val",),
-         lambda g: (
-             (True, "倒階梯連續數列走訪與總和 (20) 驗證成功！")
-             if (g.get("total_val") == 20 or
-                 (("total_val" in g or "total_val" in history_str) and
-                  ("20" in history_str or "total_val +=" in history_str)))
-             else (False, "請排版每列由 1 起跑的倒階梯，N12=4 時總和應為 20！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 6-6-5 直角三角形系列（三）：靠右直角三角形（前置空白） (共 12 分)
-        # ----------------------------------------------------------------------
-        ("6-6-5", "填空題", "靠右直角三角形雙內迴圈 (N - r, r)", 4, (),
-         lambda g: (
-             (True, "前置空格 N - r 與星號 r 填寫正確！")
-             if ("N-r" in history_clean or "N - r" in history_str) and
-                ("range(r)" in history_clean or "range( r )" in history_str)
-             else (False, "請在 6-6-5 填空題填入空格 N - r 與星號 r！")
-         )),
-
-        ("6-6-5", "練習題", "靠右倒直角三角形總空格數 (tot_spcs = 3/6)", 4, ("tot_spcs",),
-         lambda g: (
-             (True, "靠右倒直角三角形排版與總空格累加正確！")
-             if (g.get("tot_spcs") in [3, 6] or
-                 (("tot_spcs" in g or "tot_spcs" in history_str) and
-                  ("tot_spcs +=" in history_str or "tot_spcs+=" in history_clean)))
-             else (False, "請排版靠右倒三角形並累加空格數至 tot_spcs！")
-         )),
-
-        ("6-6-5", "挑戰題", "靠右數字直角三角形數字總和 (sumalldgts = 20)", 4, ("sumalldgts",),
-         lambda g: (
-             (True, "靠右對齊數字階梯排版與數字總和 (20) 成功！")
-             if (g.get("sumalldgts") == 20 or
-                 (("sumalldgts" in g or "sumalldgts" in history_str) and
-                  ("20" in history_str or "sumalldgts +=" in history_str)))
-             else (False, "請排版靠右數字階梯，N15=4 時所有數字總和應為 20！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 6-6-6 正金字塔與等腰三角形：奇數星號與對稱空格 (共 12 分)
-        # ----------------------------------------------------------------------
-        ("6-6-6", "填空題", "正金字塔空格與奇數星號公式 (N - i, 2 * i - 1)", 4, (),
-         lambda g: (
-             (True, "金字塔前置空格 N - i 與奇數星號 2*i - 1 填寫精確！")
-             if ("N-i" in history_clean or "N - i" in history_str) and
-                ("2*i-1" in history_clean or "2 * i - 1" in history_str)
-             else (False, "請在 6-6-6 填空題填入空格 N - i 與奇數星號 2 * i - 1！")
-         )),
-
-        ("6-6-6", "練習題", "倒金字塔星號總數統計 (tpstar)", 4, ("tpstar",),
-         lambda g: (
-             (True, "倒金字塔排版與星號總數統計輸出正確！")
-             if (("tpstar" in g or "tpstar" in history_str) and
-                 ("2 * i - 1" in history_str or "2*i-1" in history_clean))
-             else (False, "請排版倒金字塔並統計星號總數！")
-         )),
-
-        ("6-6-6", "挑戰題", "迴文數字金字塔每層尖頂和 (peak_sum = 10)", 4, ("peak_sum",),
-         lambda g: (
-             (True, "迴文對稱數字金字塔與尖頂數字和 (10) 成功！")
-             if (g.get("peak_sum") == 10 or
-                 (("peak_sum" in g or "peak_sum" in history_str) and
-                  ("10" in history_str or "peak_sum +=" in history_str)))
-             else (False, "請排版迴文數字金字塔，尖頂 1+2+3+4 總和為 10！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 6-6-7 菱形與沙漏形排版：對稱拼接模型 (共 12 分)
-        # ----------------------------------------------------------------------
-        ("6-6-7", "填空題", "菱形下半部倒數邊界 (range(N - 1, 0, -1))", 4, (),
-         lambda g: (
-             (True, "菱形下半部倒數邊界 range(N - 1, 0, -1) 填寫正確！")
-             if ("range(N-1,0,-1)" in history_clean or "N - 1" in history_str and "-1" in history_str)
-             else (False, "請在 6-6-7 填空題填入 N - 1、0 以及步進 -1！")
-         )),
-
-        ("6-6-7", "練習題", "計時沙漏形星號總數 (hglass_n = 17/31)", 4, ("hglass_n",),
-         lambda g: (
-             (True, "沙漏形上下拼接排版與星號總數輸出正確！")
-             if (g.get("hglass_n") in [17, 31] or
-                 (("hglass_n" in g or "hglass_n" in history_str) and
-                  ("17" in history_str or "31" in history_str)))
-             else (False, "請排版倒正金字塔拼接之沙漏，統計星號總數！")
-         )),
-
-        ("6-6-7", "挑戰題", "空心鑽石菱形邊框星號總數 (brdr_star = 12)", 4, ("brdr_star",),
-         lambda g: (
-             (True, "鏤空中間空心鑽石排版 (12 顆邊框星號) 成功！")
-             if (g.get("brdr_star") == 12 or
-                 (("brdr_star" in g or "brdr_star" in history_str) and
-                  ("12" in history_str or "brdr_star +=" in history_str)))
-             else (False, "請排版空心鑽石圖形，N=4 時邊框總星號應為 12 顆！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 6-6-8 二維坐標條件判斷綜合應用 (共 12 分)
-        # ----------------------------------------------------------------------
-        ("6-6-8", "填空題", "棋盤交錯模除條件判斷 ((r + c) % 2 == 0)", 4, (),
-         lambda g: (
-             (True, "棋盤交錯奇偶判斷 (r + c) % 2 填寫正確！")
-             if ("(r+c)%2==0" in history_clean or "% 2" in history_str)
-             else (False, "請在 6-6-8 填空題填入取餘數運算子 2！")
-         )),
-
-        ("6-6-8", "練習題", "乘法方陣內部元素極值查找 (inner_max = 9/16)", 4, ("inner_max",),
-         lambda g: (
-             (True, "非邊框內部元素擂台極值查找輸出正確！")
-             if (g.get("inner_max") in [9, 16] or
-                 (("inner_max" in g or "inner_max" in history_str) and
-                  ("1 < r < N" in history_str or "inner_max = cell_prod" in history_str)))
-             else (False, "請排版乘法方陣並找出非邊框內部元素最大值！")
-         )),
-
-        ("6-6-8", "挑戰題", "中心曼哈頓距離總和 (totdstsum = 60)", 4, ("totdstsum",),
-         lambda g: (
-             (True, "中心曼哈頓距離漸變方陣總和 (60) 成功！")
-             if (g.get("totdstsum") == 60 or
-                 (("totdstsum" in g or "totdstsum" in history_str) and
-                  ("abs(r - center)" in history_str or "60" in history_str)))
-             else (False, "請計算 5x5 中心曼哈頓距離方陣之距離總和（60）！")
-         )),
+        ("6-6-8", "範例題", "執行連續流水號 3x3 矩陣範例", 3, ("demo_r_max", "demo_c_max", "demo_v066"), _chk_668_demo),
+        ("6-6-8", "填空題", "棋盤交錯模除條件判斷 (N22)", 3, (), _chk_668_fill),
+        ("6-6-8", "練習題", "乘法方陣內部極值查找 (inner_max)", 3, ("inner_max",), _chk_668_prac),
+        ("6-6-8", "挑戰題", "中心曼哈頓距離總和 (totdstsum)", 3, ("totdstsum",), _chk_668_chal),
     ]
 
     pass_count = 0

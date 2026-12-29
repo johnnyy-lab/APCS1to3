@@ -24,6 +24,7 @@
 
 import sys
 import os
+import ast
 import json
 import urllib.request
 import urllib.parse
@@ -38,10 +39,6 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
-# 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
-NOTEBOOK_FILE = "PythAPCS123_6-5_nested_loops_and_clock_model.ipynb"
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,6 +72,14 @@ def _student_value(env, names):
             parts.append(f"{name}=缺")
     return ", ".join(parts)[:80]
 
+# ------------------------------------------------------------------------------
+# 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
+# ------------------------------------------------------------------------------
+LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
+# 版次 token。Apps Script 用它確認這次送出的是現行契約。
+GRADER_VERSION = "2026-12-28"
+NOTEBOOK_FILE = "PythAPCS123_6-5_nested_loops_and_clock_model.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -99,7 +104,84 @@ def fetch_google_account_info(env=None):
     return google_email, google_name
 
 
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
+    raw = env.get("_ih") or env.get("In") or []
+    if not isinstance(raw, list):
+        return []
+
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
+
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
+
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
+        try:
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
+
+
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
+
+
 def auto_grade_unit_6_5(env=None):
+    import io
+    import re
+    import copy
+
     env = _student_env(env)
     total_score = 0
     max_score = 100
@@ -136,232 +218,490 @@ def auto_grade_unit_6_5(env=None):
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
 
-    input_history = env.get("_ih", env.get("In", []))
-    history_str = "\n".join(input_history) if isinstance(input_history, list) else ""
-    history_clean = history_str.replace(" ", "")
+    cells = _parsed_cells(env)
+
+    def _comment_lines(src):
+        return "\n".join(
+            ln.lstrip() for ln in src.splitlines() if ln.lstrip().startswith("#")
+        )
+
+    def _has_comment(cell, marker):
+        return marker in _comment_lines(cell["src"])
+
+    def _is_tagged_other(cell, own_tag):
+        cm = _comment_lines(cell["src"])
+        return any(t != own_tag and t in cm for t in ALL_TAGS)
+
+    def _find_by_tag_or_fallback(tag, fallback_pred):
+        c = _latest_cell(cells, lambda c: _has_comment(c, tag))
+        if c is not None:
+            return c
+        return _latest_cell(cells, lambda c: not _is_tagged_other(c, tag) and fallback_pred(c))
+
+    def _str_literals(tree):
+        return [
+            n.value for n in ast.walk(tree)
+            if isinstance(n, ast.Constant) and isinstance(n.value, str)
+        ]
+
+    def _has_str_lit(tree, token):
+        return any(token in s for s in _str_literals(tree))
+
+    def _has_node(tree, node_types):
+        return any(isinstance(n, node_types) for n in ast.walk(tree))
+
+    def _count_node(tree, node_types):
+        return sum(1 for n in ast.walk(tree) if isinstance(n, node_types))
+
+    def _loop_depth(node):
+        if isinstance(node, (ast.For, ast.While)):
+            inner = 0
+            for ch in ast.iter_child_nodes(node):
+                d = _loop_depth(ch)
+                if d > inner:
+                    inner = d
+            return 1 + inner
+        best = 0
+        for ch in ast.iter_child_nodes(node):
+            d = _loop_depth(ch)
+            if d > best:
+                best = d
+        return best
+
+    def _has_while_true(tree):
+        return any(
+            isinstance(n, ast.While)
+            and isinstance(n.test, ast.Constant)
+            and n.test.value is True
+            for n in ast.walk(tree)
+        )
+
+    def _has_orelse(tree, loop_cls):
+        return any(
+            isinstance(n, loop_cls) and len(n.orelse) > 0
+            for n in ast.walk(tree)
+        )
+
+    def _pattern_lines(out):
+        return [ln.rstrip() for ln in out.splitlines() if ln.strip()]
+
+    def _contains_subseq_lines(lines, expected):
+        m = len(expected)
+        for i in range(len(lines) - m + 1):
+            if lines[i:i + m] == expected:
+                return True
+        return False
+
+    def _run_sandbox(tree, stdin_text="", step_limit=50000):
+        lines_iter = iter(stdin_text.splitlines())
+
+        def _fake_input(prompt=""):
+            try:
+                return next(lines_iter)
+            except StopIteration:
+                raise EOFError("EOF when reading a line")
+
+        steps = [0]
+        def _tracer(frame, event, arg):
+            if event == "line":
+                steps[0] += 1
+                if steps[0] > step_limit:
+                    raise RuntimeError("Loop limit exceeded")
+            return _tracer
+
+        buf = io.StringIO()
+        old_stdout = sys.stdout
+        old_stdin = sys.stdin
+        old_trace = sys.gettrace()
+        ns = {"__name__": "__main__", "input": _fake_input}
+        try:
+            sys.stdout = buf
+            sys.stdin = io.StringIO(stdin_text)
+            sys.settrace(_tracer)
+            exec(compile(tree, "<student>", "exec"), ns, ns)
+            return True, buf.getvalue(), ns
+        except Exception:
+            return False, buf.getvalue(), ns
+        finally:
+            sys.settrace(old_trace)
+            sys.stdout = old_stdout
+            sys.stdin = old_stdin
+
+    def _run_with_overrides(tree, overrides):
+        t = copy.deepcopy(tree)
+        replaced = set()
+        new_body = []
+        for stmt in t.body:
+            if isinstance(stmt, ast.Assert):
+                continue
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                tgt = stmt.targets[0]
+                if isinstance(tgt, ast.Name) and tgt.id in overrides and tgt.id not in replaced:
+                    nm = tgt.id
+                    replaced.add(nm)
+                    val_node = ast.parse(repr(overrides[nm]), mode="eval").body
+                    new_stmt = ast.Assign(
+                        targets=[ast.Name(id=nm, ctx=ast.Store())],
+                        value=val_node,
+                    )
+                    ast.copy_location(new_stmt, stmt)
+                    ast.fix_missing_locations(new_stmt)
+                    new_body.append(new_stmt)
+                    continue
+                if isinstance(tgt, ast.Tuple) and isinstance(stmt.value, ast.Tuple) and len(tgt.elts) == len(stmt.value.elts):
+                    new_vals = []
+                    changed = False
+                    for elt, val_elt in zip(tgt.elts, stmt.value.elts):
+                        if isinstance(elt, ast.Name) and elt.id in overrides and elt.id not in replaced:
+                            replaced.add(elt.id)
+                            new_vals.append(ast.parse(repr(overrides[elt.id]), mode="eval").body)
+                            changed = True
+                        else:
+                            new_vals.append(val_elt)
+                    if changed:
+                        new_stmt = ast.Assign(targets=[tgt], value=ast.Tuple(elts=new_vals, ctx=ast.Load()))
+                        ast.copy_location(new_stmt, stmt)
+                        ast.fix_missing_locations(new_stmt)
+                        new_body.append(new_stmt)
+                        continue
+            new_body.append(stmt)
+        t.body = new_body
+        ast.fix_missing_locations(t)
+        return _run_sandbox(t)
+
+    def _demo_check(value_check, ok_msg, fail_msg):
+        if value_check(env):
+            return (True, ok_msg)
+        return (False, fail_msg)
+
+    ALL_TAGS = (
+        "保全人員巡邏大樓房間",
+        "籃球投籃自主訓練",
+        "二維座標乘積篩選",
+        "棋盤黑白染色統計",
+        "二維乘積表排版",
+        "斑馬線條紋矩陣排版",
+        "餘數矩陣排版",
+        "加法方陣與對角線元素和",
+        "階梯數列總和計算",
+        "倒階梯遞減走訪",
+        "目標和兩數匹配",
+        "畢氏三元數",
+        "二維搜尋目標和與步數統計",
+        "半質數拆解",
+        "三角形三邊長整數解枚舉",
+        "湊零錢硬幣枚舉",
+    )
+
+    # --- 範例題 (8 題：4 + 7*3 = 25) ---
+    def _chk_651_demo(g):
+        return _demo_check(lambda e: e.get("demo_hour") == 2 and e.get("demo_minute") == 45, "範例 6-5-1 已執行！", "請先執行 6-5-1 的範例儲存格。")
+    def _chk_652_demo(g):
+        return _demo_check(lambda e: e.get("demo_totpt") == 6, "範例 6-5-2 已執行！", "請先執行 6-5-2 的範例儲存格。")
+    def _chk_653_demo(g):
+        return _demo_check(lambda e: e.get("demo_h") == 3 and e.get("demo_w") == 4, "範例 6-5-3 已執行！", "請先執行 6-5-3 的範例儲存格。")
+    def _chk_654_demo(g):
+        return _demo_check(
+            lambda e: _latest_cell(cells, lambda c: "demo_i" in c["top_names"] and _has_str_lit(c["tree"], "迷你 3x3 乘法表"), include_demo=True) is not None,
+            "範例 6-5-4 已執行！",
+            "請先執行 6-5-4 的範例儲存格。",
+        )
+    def _chk_655_demo(g):
+        return _demo_check(lambda e: e.get("demo_n065") == 4, "範例 6-5-5 已執行！", "請先執行 6-5-5 的範例儲存格。")
+    def _chk_656_demo(g):
+        return _demo_check(lambda e: e.get("demo_n6") == 4 and e.get("demo_prcnt") == 6, "範例 6-5-6 已執行！", "請先執行 6-5-6 的範例儲存格。")
+    def _chk_657_demo(g):
+        return _demo_check(lambda e: e.get("demo_f065") is True and e.get("demo_target_r") == 2 and e.get("demo_target_c") == 2, "範例 6-5-7 已執行！", "請先執行 6-5-7 的範例儲存格。")
+    def _chk_658_demo(g):
+        return _demo_check(lambda e: e.get("demo_n7") == 5 and e.get("demo_c1") == 5 and e.get("demo_c2") == 25 and e.get("demo_c3") == 125, "範例 6-5-8 已執行！", "請先執行 6-5-8 的範例儲存格。")
+
+    # --- 填空題 ---
+    def _chk_651_fill(g):
+        c = _latest_cell(cells, lambda c: "tottrnndys" in c["top_names"] and _loop_depth(c["tree"]) >= 2)
+        if c is None:
+            return (False, "請在 6-5-1 填空題填入外層 for week 與內層 for day！")
+        ok, _, ns = _run_sandbox(c["tree"])
+        if ok and ns.get("tottrnndys") == 6:
+            return (True, "雙重集訓週數與天數走訪 (6 天) 正確！")
+        return (False, "請確認 tottrnndys == 6！")
+
+    def _chk_652_fill(g):
+        c = _latest_cell(cells, lambda c: "pair_count" in c["top_names"] and _loop_depth(c["tree"]) >= 2)
+        if c is None:
+            return (False, "請在 6-5-2 填空題將內層變數更正為 j！")
+        ok, out, ns = _run_sandbox(c["tree"])
+        if ok and ns.get("pair_count") == 9 and "(1, 3)" in out and "(3, 1)" in out:
+            return (True, "內層變數獨立命名 j 配對 9 組正確！")
+        return (False, "請確認 pair_count == 9 且輸出 (1, 1) 至 (3, 3)！")
+
+    def _chk_653_fill(g):
+        c = _latest_cell(cells, lambda c: _loop_depth(c["tree"]) >= 2 and _has_str_lit(c["tree"], " ") and "cell_sum" in c["unparsed"])
+        if c is None:
+            return (False, "請在 6-5-3 填空題填入 end=' ' 與 print()！")
+        ok, out, _ = _run_sandbox(c["tree"])
+        lines = _pattern_lines(out)
+        if ok and lines == ["2 3 4", "3 4 5", "4 5 6"]:
+            return (True, "矩陣水平輸出與列尾換行正確！")
+        return (False, "請確認輸出 3 列 3 欄矩陣！")
+
+    def _chk_654_fill(g):
+        c = _latest_cell(cells, lambda c: _loop_depth(c["tree"]) >= 2 and _has_str_lit(c["tree"], "x"))
+        if c is None:
+            return (False, "請在 6-5-4 填空題填入 1、6 與 print()！")
+        ok, out, _ = _run_sandbox(c["tree"])
+        lines = _pattern_lines(out)
+        if ok and len(lines) == 5 and "5x5=25" in lines[-1]:
+            return (True, "1~5 乘法表內層邊界與換行正確！")
+        return (False, "請確認輸出完整 5 列乘法表至 5x5=25！")
+
+    def _chk_655_fill(g):
+        c = _latest_cell(cells, lambda c: "N065" in c["top_names"] and _loop_depth(c["tree"]) >= 2)
+        if c is None:
+            return (False, "請在 6-5-5 填空題填入 row 與 print()！")
+        ok, out, _ = _run_sandbox(c["tree"])
+        lines = _pattern_lines(out)
+        if ok and lines == ["1", "2 2", "3 3 3", "4 4 4 4"]:
+            return (True, "同數階梯內層依賴 row 與換行正確！")
+        return (False, "請確認輸出 4 列同數階梯三角形！")
+
+    def _chk_656_fill(g):
+        c = _latest_cell(cells, lambda c: {"N3", "evnprdprs"} <= c["top_names"] and _loop_depth(c["tree"]) >= 2)
+        if c is None:
+            return (False, "請在 6-5-6 填空題填入 num_a！")
+        ok, _, ns = _run_sandbox(c["tree"])
+        if ok and ns.get("evnprdprs") == 7:
+            return (True, "不重複數對防重複枚舉 (evnprdprs = 7) 正確！")
+        return (False, "請確認內層起點為 num_a + 1 且算出 evnprdprs == 7！")
+
+    def _chk_657_fill(g):
+        c = _latest_cell(cells, lambda c: "fnd" in c["top_names"] and _loop_depth(c["tree"]) >= 2)
+        if c is None or _count_node(c["tree"], ast.Break) < 2:
+            return (False, "請在 6-5-7 填空題填入 True、break 與外層 if fnd: break！")
+        ok, _, ns = _run_sandbox(c["tree"])
+        if ok and ns.get("fnd") is True and ns.get("res_x") == 3 and ns.get("res_y") == 4:
+            return (True, "雙重中斷旗標連鎖跳出 (3, 4) 正確！")
+        return (False, "請確認算出 res_x=3, res_y=4 且雙層皆 break！")
+
+    def _chk_658_fill(g):
+        c = _latest_cell(cells, lambda c: "total_runs" in c["top_names"] and _loop_depth(c["tree"]) >= 3)
+        if c is None:
+            return (False, "請在 6-5-8 填空題補齊三重迴圈範圍 (1,4) 與 (1,5)！")
+        ok, _, ns = _run_sandbox(c["tree"])
+        if ok and ns.get("total_runs") == 24:
+            return (True, "三重迴圈層次與執行次數 (24) 正確！")
+        return (False, "請確認 total_runs == 24！")
+
+    # --- 練習題 ---
+    def _chk_651_prac(g):
+        c = _find_by_tag_or_fallback("保全人員巡邏大樓房間", lambda c: {"tot_flrs", "rms_flr", "insp_cnt"} <= c["top_names"])
+        if c is None or _loop_depth(c["tree"]) < 2:
+            return (False, "請使用雙重迴圈走訪樓層與房間並累加 insp_cnt！")
+        ok1, _, ns1 = _run_with_overrides(c["tree"], {"tot_flrs": 2, "rms_flr": 3})
+        ok2, _, ns2 = _run_with_overrides(c["tree"], {"tot_flrs": 3, "rms_flr": 4})
+        if ok1 and ns1.get("insp_cnt") == 6 and ok2 and ns2.get("insp_cnt") == 12:
+            return (True, "巡邏大樓房間雙測資通過！")
+        return (False, "請確認 (2,3) 得 6、(3,4) 得 12！")
+
+    def _chk_652_prac(g):
+        c = _find_by_tag_or_fallback("二維座標乘積篩選", lambda c: {"max_r", "max_c", "threshold", "qlfd_clls"} <= c["top_names"])
+        if c is None or _loop_depth(c["tree"]) < 2:
+            return (False, "請使用雙重迴圈統計 r*c >= threshold 的 qlfd_clls！")
+        ok1, _, ns1 = _run_with_overrides(c["tree"], {"max_r": 3, "max_c": 4, "threshold": 6})
+        ok2, _, ns2 = _run_with_overrides(c["tree"], {"max_r": 2, "max_c": 3, "threshold": 4})
+        if ok1 and ns1.get("qlfd_clls") == 5 and ok2 and ns2.get("qlfd_clls") == 2:
+            return (True, "二維座標乘積篩選雙測資通過！")
+        return (False, "請確認 (3,4,6) 得 5、(2,3,4) 得 2！")
+
+    def _chk_653_prac(g):
+        c = _find_by_tag_or_fallback("二維乘積表排版", lambda c: {"R065", "C065", "sum_val065"} <= c["top_names"])
+        if c is None or _loop_depth(c["tree"]) < 2:
+            return (False, "請使用雙重迴圈排版乘積矩陣並累加 sum_val065！")
+        ok1, _, ns1 = _run_with_overrides(c["tree"], {"R065": 2, "C065": 3})
+        ok2, _, ns2 = _run_with_overrides(c["tree"], {"R065": 2, "C065": 2})
+        if ok1 and ns1.get("sum_val065") == 18 and ok2 and ns2.get("sum_val065") == 9:
+            return (True, "乘積矩陣排版與總和雙測資通過！")
+        return (False, "請確認 (2,3) 得 18、(2,2) 得 9！")
+
+    def _chk_654_prac(g):
+        c = _find_by_tag_or_fallback("餘數矩陣排版", lambda c: {"R1", "C1", "zero_count"} <= c["top_names"])
+        if c is None or _loop_depth(c["tree"]) < 2:
+            return (False, "請排版 row_a % col_b 矩陣並統計餘數為 0 之 zero_count！")
+        ok1, _, ns1 = _run_with_overrides(c["tree"], {"R1": 3, "C1": 3})
+        ok2, _, ns2 = _run_with_overrides(c["tree"], {"R1": 2, "C1": 4})
+        if ok1 and ns1.get("zero_count") == 5 and ok2 and ns2.get("zero_count") == 3:
+            return (True, "餘數矩陣與整除次數雙測資通過！")
+        return (False, "請確認 (3,3) 得 5、(2,4) 得 3！")
+
+    def _chk_655_prac(g):
+        c = _find_by_tag_or_fallback("階梯數列總和計算", lambda c: {"N1", "grnd_tot"} <= c["top_names"])
+        if c is None or _loop_depth(c["tree"]) < 2:
+            return (False, "請使用階梯雙重迴圈累加總和至 grnd_tot！")
+        ok1, _, ns1 = _run_with_overrides(c["tree"], {"N1": 3})
+        ok2, _, ns2 = _run_with_overrides(c["tree"], {"N1": 4})
+        if ok1 and ns1.get("grnd_tot") == 10 and ok2 and ns2.get("grnd_tot") == 20:
+            return (True, "階梯數列總和雙測資通過！")
+        return (False, "請確認 N1=3 得 10、N1=4 得 20！")
+
+    def _chk_656_prac(g):
+        c = _find_by_tag_or_fallback("目標和兩數匹配", lambda c: {"tg065", "mtch_cnt"} <= c["top_names"])
+        if c is None or _loop_depth(c["tree"]) < 2:
+            return (False, "請枚舉 1<=i<j<=10 統計 i+j==tg065 的 mtch_cnt！")
+        ok1, _, ns1 = _run_with_overrides(c["tree"], {"tg065": 10})
+        ok2, _, ns2 = _run_with_overrides(c["tree"], {"tg065": 17})
+        if ok1 and ns1.get("mtch_cnt") == 4 and ok2 and ns2.get("mtch_cnt") == 2:
+            return (True, "目標和兩數匹配雙測資通過！")
+        return (False, "請確認 tg065=10 得 4、tg065=17 得 2！")
+
+    def _chk_657_prac(g):
+        c = _find_by_tag_or_fallback("二維搜尋目標和與步數統計", lambda c: {"target_sum", "stps065", "fnd065"} <= c["top_names"])
+        if c is None or _loop_depth(c["tree"]) < 2 or _count_node(c["tree"], ast.Break) < 2:
+            return (False, "請使用雙重迴圈與旗標連鎖 break 搜尋 target_sum！")
+        ok1, _, ns1 = _run_with_overrides(c["tree"], {"target_sum": 5})
+        ok2, _, ns2 = _run_with_overrides(c["tree"], {"target_sum": 7})
+        if ok1 and ns1.get("stps065") == 4 and ok2 and ns2.get("stps065") == 6:
+            return (True, "二維搜尋目標和連鎖跳出雙測資通過！")
+        return (False, "請確認 target_sum=5 得 4 步、7 得 6 步！")
+
+    def _chk_658_prac(g):
+        c = _find_by_tag_or_fallback("三角形三邊長整數解枚舉", lambda c: {"P", "vld_trng"} <= c["top_names"])
+        if c is None or _loop_depth(c["tree"]) < 3:
+            return (False, "請使用三重迴圈枚舉合法三角形組合數 vld_trng！")
+        ok1, _, ns1 = _run_with_overrides(c["tree"], {"P": 12})
+        ok2, _, ns2 = _run_with_overrides(c["tree"], {"P": 15})
+        if ok1 and ns1.get("vld_trng") == 3 and ok2 and ns2.get("vld_trng") == 7:
+            return (True, "三角形三邊長枚舉雙測資通過！")
+        return (False, "請確認 P=12 得 3、P=15 得 7！")
+
+    # --- 挑戰題 ---
+    def _chk_651_chal(g):
+        c = _find_by_tag_or_fallback("籃球投籃自主訓練", lambda c: {"num_sets", "shts_set", "sc065"} <= c["top_names"])
+        if c is None or _loop_depth(c["tree"]) < 2:
+            return (False, "請使用雙重迴圈模擬投籃訓練並計算 tot_shts, hits, sc065！")
+        ok1, _, ns1 = _run_with_overrides(c["tree"], {"num_sets": 3, "shts_set": 5})
+        ok2, _, ns2 = _run_with_overrides(c["tree"], {"num_sets": 2, "shts_set": 4})
+        if ok1 and ns1.get("tot_shts") == 15 and ns1.get("hits") == 8 and ns1.get("sc065") == 16 and ok2 and ns2.get("tot_shts") == 8 and ns2.get("hits") == 4 and ns2.get("sc065") == 8:
+            return (True, "投籃訓練條件結算雙測資通過！")
+        return (False, "請確認 (3,5) 得 (15,8,16)、(2,4) 得 (8,4,8)！")
+
+    def _chk_652_chal(g):
+        c = _find_by_tag_or_fallback("棋盤黑白染色統計", lambda c: {"R", "C", "wht_cnt", "blck_cnt"} <= c["top_names"])
+        if c is None or _loop_depth(c["tree"]) < 2:
+            return (False, "請以雙重迴圈統計白格 wht_cnt 與黑格 blck_cnt！")
+        ok1, _, ns1 = _run_with_overrides(c["tree"], {"R": 4, "C": 5})
+        ok2, _, ns2 = _run_with_overrides(c["tree"], {"R": 3, "C": 3})
+        if ok1 and ns1.get("wht_cnt") == 10 and ns1.get("blck_cnt") == 10 and ok2 and ns2.get("wht_cnt") == 5 and ns2.get("blck_cnt") == 4:
+            return (True, "棋盤黑白染色統計雙測資通過！")
+        return (False, "請確認 (4,5) 得 (10,10)、(3,3) 得 (5,4)！")
+
+    def _chk_653_chal(g):
+        c = _find_by_tag_or_fallback("斑馬線條紋矩陣排版", lambda c: {"H", "W", "hash_count"} <= c["top_names"])
+        if c is None or _loop_depth(c["tree"]) < 2:
+            return (False, "請排版斑馬線矩陣並統計 '#' 總數 hash_count！")
+        ok1, _, ns1 = _run_with_overrides(c["tree"], {"H": 4, "W": 5})
+        ok2, _, ns2 = _run_with_overrides(c["tree"], {"H": 2, "W": 3})
+        if ok1 and ns1.get("hash_count") == 12 and ok2 and ns2.get("hash_count") == 4:
+            return (True, "斑馬線條紋矩陣雙測資通過！")
+        return (False, "請確認 (4,5) 得 12、(2,3) 得 4！")
+
+    def _chk_654_chal(g):
+        c = _find_by_tag_or_fallback("加法方陣與對角線元素和", lambda c: {"N", "totmatsum", "diag_sum"} <= c["top_names"])
+        if c is None or _loop_depth(c["tree"]) < 2:
+            return (False, "請計算加法方陣總和 totmatsum 與主對角線和 diag_sum！")
+        ok1, _, ns1 = _run_with_overrides(c["tree"], {"N": 4})
+        ok2, _, ns2 = _run_with_overrides(c["tree"], {"N": 3})
+        if ok1 and ns1.get("totmatsum") == 80 and ns1.get("diag_sum") == 20 and ok2 and ns2.get("totmatsum") == 36 and ns2.get("diag_sum") == 12:
+            return (True, "加法方陣與對角線和雙測資通過！")
+        return (False, "請確認 N=4 得 (80,20)、N=3 得 (36,12)！")
+
+    def _chk_655_chal(g):
+        c = _find_by_tag_or_fallback("倒階梯遞減走訪", lambda c: {"N2", "odd_count"} <= c["top_names"])
+        if c is None or _loop_depth(c["tree"]) < 2:
+            return (False, "請排版倒階梯圖形並統計奇數出現總次數 odd_count！")
+        ok1, _, ns1 = _run_with_overrides(c["tree"], {"N2": 5})
+        ok2, _, ns2 = _run_with_overrides(c["tree"], {"N2": 3})
+        if ok1 and ns1.get("odd_count") == 9 and ok2 and ns2.get("odd_count") == 4:
+            return (True, "倒階梯遞減與奇數統計雙測資通過！")
+        return (False, "請確認 N2=5 得 9、N2=3 得 4！")
+
+    def _chk_656_chal(g):
+        c = _find_by_tag_or_fallback("畢氏三元數", lambda c: "max_edge" in c["top_names"] and _loop_depth(c["tree"]) >= 2)
+        if c is None or _loop_depth(c["tree"]) < 2:
+            return (False, "請以雙重迴圈枚舉畢氏三元組並輸出總組數！")
+        def _last_count(out_text):
+            for ln in reversed(out_text.splitlines()):
+                s = ln.strip()
+                if not s or "驗證通過" in s or "挑戰題" in s:
+                    continue
+                nums = re.findall(r"\d+", s)
+                if nums:
+                    return nums[-1]
+            return None
+        ok1, out1, _ = _run_with_overrides(c["tree"], {"max_edge": 20})
+        ok2, out2, _ = _run_with_overrides(c["tree"], {"max_edge": 10})
+        if ok1 and _last_count(out1) == "6" and ok2 and _last_count(out2) == "2":
+            return (True, "畢氏三元組枚舉雙測資通過！")
+        return (False, "請確認 max_edge=20 輸出總組數 6、max_edge=10 輸出總組數 2！")
+
+    def _chk_657_chal(g):
+        c = _find_by_tag_or_fallback("半質數拆解", lambda c: "N4" in c["top_names"] and _loop_depth(c["tree"]) >= 2)
+        if c is None or _loop_depth(c["tree"]) < 2 or _count_node(c["tree"], ast.Break) < 2:
+            return (False, "請使用雙重迴圈與旗標連鎖 break 拆解 N4 = p * q！")
+        ok1, out1, _ = _run_with_overrides(c["tree"], {"N4": 77})
+        ok2, out2, _ = _run_with_overrides(c["tree"], {"N4": 15})
+        if ok1 and "7" in out1 and "11" in out1 and ok2 and "3" in out2 and "5" in out2:
+            return (True, "半質數拆解雙測資通過！")
+        return (False, "請確認 N4=77 輸出 7 與 11、N4=15 輸出 3 與 5！")
+
+    def _chk_658_chal(g):
+        c = _find_by_tag_or_fallback("湊零錢硬幣枚舉", lambda c: {"totamnt065", "coin_ways"} <= c["top_names"])
+        if c is None or _loop_depth(c["tree"]) < 3:
+            return (False, "請使用三重迴圈枚舉硬幣湊錢組合數 coin_ways！")
+        ok1, _, ns1 = _run_with_overrides(c["tree"], {"totamnt065": 25})
+        ok2, _, ns2 = _run_with_overrides(c["tree"], {"totamnt065": 10})
+        if ok1 and ns1.get("coin_ways") == 12 and ok2 and ns2.get("coin_ways") == 4:
+            return (True, "湊零錢硬幣枚舉雙測資通過！")
+        return (False, "請確認 totamnt065=25 得 12、10 得 4！")
 
     test_cases = [
-        # ----------------------------------------------------------------------
-        # 6-5-1 雙重迴圈心智模型：時鐘的分針與時針 (共 13 分)
-        # ----------------------------------------------------------------------
-        ("6-5-1", "填空題", "雙重集訓週數與天數走訪 (for week, for day)", 4, ("tottrnndys",),
-         lambda g: (
-             (True, "雙重迴圈外層週數與內層天數填寫正確！")
-             if (g.get("tottrnndys") == 6 or
-                 ("forweekinrange" in history_clean and "fordayinrange" in history_clean))
-             else (False, "請在 6-5-1 填空題填入外層 for week 與內層 for day 迴圈！")
-         )),
+        ("6-5-1", "範例題", "執行時鐘分針時針雙重迴圈範例", 4, ("demo_hour", "demo_minute"), _chk_651_demo),
+        ("6-5-1", "填空題", "雙重集訓週數與天數走訪 (tottrnndys)", 4, ("tottrnndys",), _chk_651_fill),
+        ("6-5-1", "練習題", "巡邏大樓房間二維走訪 (insp_cnt)", 4, ("insp_cnt",), _chk_651_prac),
+        ("6-5-1", "挑戰題", "投籃訓練條件得分結算 (tot_shts, sc065)", 4, ("tot_shts", "sc065"), _chk_651_chal),
 
-        ("6-5-1", "練習題", "巡邏大樓房間二維走訪 (F{floor}-R{room})", 4, ("insp_cnt",),
-         lambda g: (
-             (True, "大樓樓層與房間雙層巡查累加輸出正確！")
-             if (("insp_cnt" in g or "insp_cnt" in history_str) and
-                 ("F{floor}-R{room}" in history_str or "floor" in history_str and "room" in history_str))
-             else (False, "請走訪 tot_flrs 與 rms_flr，累加 insp_cnt！")
-         )),
+        ("6-5-2", "範例題", "執行二維座標網格命名範例", 3, ("demo_totpt",), _chk_652_demo),
+        ("6-5-2", "填空題", "內層變數獨立命名 (pair_count = 9)", 3, ("pair_count",), _chk_652_fill),
+        ("6-5-2", "練習題", "二維座標乘積篩選 (qlfd_clls)", 3, ("qlfd_clls",), _chk_652_prac),
+        ("6-5-2", "挑戰題", "西洋棋盤黑白染色統計 (wht_cnt, blck_cnt)", 3, ("wht_cnt", "blck_cnt"), _chk_652_chal),
 
-        ("6-5-1", "挑戰題", "投籃訓練條件得分結算 (tot_shts = 15, sc065 = 16)", 5, ("tot_shts", "sc065"),
-         lambda g: (
-             (True, "雙重迴圈模擬投籃條件判定與得分累加成功！")
-             if (("tot_shts" in g or "tot_shts" in history_str) and
-                 ("sc065" in g or "sc065" in history_str) and
-                 ("(set_idx + shot_idx) % 2 == 0" in history_str or "16" in history_str or g.get("sc065") == 16))
-             else (False, "請模擬 3 組各 5 球投籃，偶數得分累加，驗證 sc065 = 16！")
-         )),
+        ("6-5-3", "範例題", "執行星號矩陣 end 參數範例", 3, ("demo_h", "demo_w"), _chk_653_demo),
+        ("6-5-3", "填空題", "矩陣水平輸出與列尾換行", 3, (), _chk_653_fill),
+        ("6-5-3", "練習題", "乘積矩陣排版與總和 (sum_val065)", 3, ("sum_val065",), _chk_653_prac),
+        ("6-5-3", "挑戰題", "斑馬線條紋矩陣排版 (hash_count)", 3, ("hash_count",), _chk_653_chal),
 
-        # ----------------------------------------------------------------------
-        # 6-5-2 變數命名鐵律與常見命名天坑（遮蔽同名 Bug） (共 13 分)
-        # ----------------------------------------------------------------------
-        ("6-5-2", "填空題", "內層變數獨立命名避免衝突 (for j in range(1, 4))", 4, ("pair_count",),
-         lambda g: (
-             (True, "內層計數器獨立命名 j 填寫正確，9 組配對無誤！")
-             if (g.get("pair_count") == 9 or "forjinrange" in history_clean or "({i}, {j})" in history_str)
-             else (False, "請在 6-5-2 填空題將內層變數更正為 j！")
-         )),
+        ("6-5-4", "範例題", "執行迷你 3x3 乘法表範例", 3, ("demo_i",), _chk_654_demo),
+        ("6-5-4", "填空題", "1~5 乘法表內層邊界與換行", 3, (), _chk_654_fill),
+        ("6-5-4", "練習題", "取餘數矩陣與整除次數 (zero_count)", 3, ("zero_count",), _chk_654_prac),
+        ("6-5-4", "挑戰題", "加法方陣與對角線和 (totmatsum, diag_sum)", 3, ("totmatsum", "diag_sum"), _chk_654_chal),
 
-        ("6-5-2", "練習題", "二維座標乘積合格篩選 (qlfd_clls)", 4, ("qlfd_clls",),
-         lambda g: (
-             (True, "二維網格座標乘積門檻篩選統計正確！")
-             if (("qlfd_clls" in g or "qlfd_clls" in history_str) and
-                 ("product >= threshold" in history_str or "qlfd_clls +=" in history_str))
-             else (False, "請走訪 r 與 c，統計 product >= threshold 的合格格子數！")
-         )),
+        ("6-5-5", "範例題", "執行階梯數字三角展開範例", 3, ("demo_n065",), _chk_655_demo),
+        ("6-5-5", "填空題", "同數階梯內層上限與換行", 3, (), _chk_655_fill),
+        ("6-5-5", "練習題", "階梯數列總和計算 (grnd_tot)", 3, ("grnd_tot",), _chk_655_prac),
+        ("6-5-5", "挑戰題", "倒階梯遞減與奇數統計 (odd_count)", 3, ("odd_count",), _chk_655_chal),
 
-        ("6-5-2", "挑戰題", "西洋棋盤黑白染色統計 (wht_cnt = 10, blck_cnt = 10)", 5, ("wht_cnt", "blck_cnt"),
-         lambda g: (
-             (True, "棋盤黑白染色雙重走訪與總格數驗證成功！")
-             if (("wht_cnt" in g or "wht_cnt" in history_str) and
-                 ("blck_cnt" in g or "blck_cnt" in history_str) and
-                 ("(r + c) % 2 == 0" in history_str or "(r+c)%2==0" in history_clean))
-             else (False, "請以 (r + c) % 2 == 0 分類統計 4x5 棋盤之白格與黑格！")
-         )),
+        ("6-5-6", "範例題", "執行不重複握手配對範例", 3, ("demo_n6", "demo_prcnt"), _chk_656_demo),
+        ("6-5-6", "填空題", "不重複數對防重複枚舉 (evnprdprs)", 3, (), _chk_656_fill),
+        ("6-5-6", "練習題", "目標和兩數匹配 (mtch_cnt)", 3, ("mtch_cnt",), _chk_656_prac),
+        ("6-5-6", "挑戰題", "畢氏三元組枚舉 (max_edge)", 3, ("max_edge",), _chk_656_chal),
 
-        # ----------------------------------------------------------------------
-        # 6-5-3 end 參數與 print() 換行節奏控制（矩陣視覺化排版） (共 13 分)
-        # ----------------------------------------------------------------------
-        ("6-5-3", "填空題", "矩陣水平輸出與列尾換行 (end=' ', print())", 4, (),
-         lambda g: (
-             (True, "矩陣 end=' ' 水平排版與列尾換行填寫正確！")
-             if ('end=" "' in history_str or "end=' '" in history_str) and
-                ("print()" in history_clean)
-             else (False, "請在 6-5-3 填空題填入 end=' ' 以及列尾換行 print()！")
-         )),
+        ("6-5-7", "範例題", "執行旗標連鎖跳出範例", 3, ("demo_f065", "demo_target_r", "demo_target_c"), _chk_657_demo),
+        ("6-5-7", "填空題", "雙重中斷旗標連鎖跳出 (fnd)", 3, (), _chk_657_fill),
+        ("6-5-7", "練習題", "二維搜尋目標和與步數 (stps065, fnd065)", 3, ("stps065", "fnd065"), _chk_657_prac),
+        ("6-5-7", "挑戰題", "半質數拆解密碼鎖 (N4)", 3, ("N4",), _chk_657_chal),
 
-        ("6-5-3", "練習題", "乘積矩陣排版與總和累加 (sum_val065 = 18)", 4, ("sum_val065",),
-         lambda g: (
-             (True, "乘積矩陣排版與數值總和累加輸出正確！")
-             if (("sum_val065" in g or "sum_val065" in history_str) and
-                 ("18" in history_str or g.get("sum_val065") == 18))
-             else (False, "請排版 r * c 矩陣並累加數值總和至 sum_val065！")
-         )),
-
-        ("6-5-3", "挑戰題", "斑馬線條紋矩陣排版 (hash_count = 12)", 5, ("hash_count",),
-         lambda g: (
-             (True, "奇偶欄位交錯斑馬線條紋矩陣輸出成功！")
-             if (g.get("hash_count") == 12 or
-                 (("hash_count" in g or "hash_count" in history_str) and
-                  ("12" in history_str or ("#" in history_str and "-" in history_str))))
-             else (False, "請依欄位奇偶排版 # 與 -，統計 4x5 矩陣中井字號為 12！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 6-5-4 九九乘法表排版藝術與對齊格式化 (共 13 分)
-        # ----------------------------------------------------------------------
-        ("6-5-4", "填空題", "乘法表內層邊界與列尾換行 (range(1, 6), print())", 4, (),
-         lambda g: (
-             (True, "九九乘法表內層 range(1, 6) 與換行填寫精確！")
-             if ("range(1,6)" in history_clean or "range(1, 6)" in history_str) and
-                ("print()" in history_clean)
-             else (False, "請在 6-5-4 填空題填入內層 1 到 6 與換行指令 print()！")
-         )),
-
-        ("6-5-4", "練習題", "取餘數矩陣排版與整除次數 (zero_count = 5)", 4, ("zero_count",),
-         lambda g: (
-             (True, "模運算矩陣排版與整除個數 (zero_count = 5) 正確！")
-             if (g.get("zero_count") == 5 or
-                 (("zero_count" in g or "zero_count" in history_str) and
-                  ("5" in history_str or "a % b" in history_str or "a%b" in history_clean)))
-             else (False, "請排版 a % b 矩陣並統計餘數為 0 的整除次數！")
-         )),
-
-        ("6-5-4", "挑戰題", "加法方陣與主對角線和 (total = 80, diag_sum = 20)", 5, ("totmatsum", "diag_sum"),
-         lambda g: (
-             (True, "方陣全元素總和 (80) 與主對角線和 (20) 計算成功！")
-             if ((g.get("totmatsum") == 80 and g.get("diag_sum") == 20) or
-                 (("totmatsum" in g or "totmatsum" in history_str) and
-                  ("diag_sum" in g or "diag_sum" in history_str) and
-                  ("80" in history_str or "20" in history_str or "i == j" in history_str)))
-             else (False, "請計算 4x4 加法方陣全元素總和與 i == j 對角線和！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 6-5-5 內層邊界依賴外層變數（三角形與階梯模型） (共 12 分)
-        # ----------------------------------------------------------------------
-        ("6-5-5", "填空題", "同數階梯內層上限與換行 (range(1, row + 1), print())", 4, (),
-         lambda g: (
-             (True, "同數階梯內層依賴 row 與換行填寫正確！")
-             if ("row+1" in history_clean or "row + 1" in history_str) and
-                ("print()" in history_clean)
-             else (False, "請在 6-5-5 填空題填入 row + 1 與換行 print()！")
-         )),
-
-        ("6-5-5", "練習題", "階梯數列總和計算 (grnd_tot = 10)", 4, ("grnd_tot",),
-         lambda g: (
-             (True, "階梯數列雙重走訪累加總和 (10) 輸出正確！")
-             if (("grnd_tot" in g or "grnd_tot" in history_str) and
-                 ("10" in history_str or g.get("grnd_tot") == 10))
-             else (False, "請使用階梯雙重迴圈累加出現的所有數字至 grnd_tot！")
-         )),
-
-        ("6-5-5", "挑戰題", "倒階梯遞減走訪與奇數統計 (odd_count = 9)", 4, ("odd_count",),
-         lambda g: (
-             (True, "倒階梯遞減圖形排版與奇數次數統計 (9) 成功！")
-             if (("odd_count" in g or "odd_count" in history_str) and
-                 ("9" in history_str or g.get("odd_count") == 9))
-             else (False, "請排版倒階梯圖形並統計奇數出現總次數 (9 次)！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 6-5-6 雙重迴圈的雙變數枚舉（窮舉法初步） (共 12 分)
-        # ----------------------------------------------------------------------
-        ("6-5-6", "填空題", "和為 10 且 a < b 防重複枚舉 (range(a + 1, 10))", 4, (),
-         lambda g: (
-             (True, "防止重複枚舉之 b 起點 a + 1 填寫正確！")
-             if ("num_a+1" in history_clean or "num_a + 1" in history_str or "a+1" in history_clean or "a + 1" in history_str)
-             else (False, "請在 6-5-6 填空題填入內層起點 a + 1！")
-         )),
-
-        ("6-5-6", "練習題", "目標和數對配對枚舉 (mtch_cnt)", 4, ("mtch_cnt",),
-         lambda g: (
-             (True, "雙重迴圈枚舉數對求和命中目標統計正確！")
-             if (("mtch_cnt" in g or "mtch_cnt" in history_str) and
-                 ("range(i + 1" in history_str or "range(i+1" in history_clean) and
-                 ("== tg065" in history_str or "==tg065" in history_clean or g.get("mtch_cnt") in (4, 2)))
-             else (False, "請以雙重迴圈走訪 1 <= i < j <= 10，統計 i + j == tg065 的 mtch_cnt！")
-         )),
-
-        ("6-5-6", "挑戰題", "邊長 20 內畢氏三元組枚舉 (pyth_cnt = 6)", 4, ("pyth_cnt",),
-         lambda g: (
-             (True, "畢氏三元整數組枚舉統計 (6 組) 成功！")
-             if (("pyth_cnt" in g or "pyth_cnt" in history_str) and
-                 ("6" in history_str or g.get("pyth_cnt") == 6))
-             else (False, "請枚舉 a < b <= 20 找出滿足 a^2 + b^2 = c^2 的 6 組畢氏三元組！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 6-5-7 雙重迴圈的中斷控制：旗標變數連鎖跳出 (共 12 分)
-        # ----------------------------------------------------------------------
-        ("6-5-7", "填空題", "雙重中斷旗標連鎖跳出 (found = True; break; if found: break)", 4, (),
-         lambda g: (
-             (True, "布林旗標更新與外層連鎖 break 填寫精確！")
-             if (("found=True" in history_clean or "found = True" in history_str) and
-                 ("iffound:break" in history_clean.replace("\n", "") or "if found" in history_str))
-             else (False, "請在 6-5-7 填空題填入 found = True、break 以及外層 if found: break！")
-         )),
-
-        ("6-5-7", "練習題", "二維搜尋目標和與步數統計 (found 連鎖跳出)", 4, ("stps065", "found"),
-         lambda g: (
-             (True, "二維搜尋目標和連鎖中斷與步數統計正確！")
-             if (("stps065" in g or "stps065" in history_str) and
-                 ("found" in g or "found" in history_str) and
-                 ("break" in history_str))
-             else (False, "請搜尋 a + b == target_sum，記錄 stps065 並以旗標連鎖 break！")
-         )),
-
-        ("6-5-7", "挑戰題", "半質數拆解密碼鎖 (77 = 7 * 11 旗標連鎖中斷)", 4, ("ans_p", "ans_q"),
-         lambda g: (
-             (True, "半質數分解 (77 = 7 * 11) 雙重迴圈旗標鎖定成功！")
-             if (("ans_p" in g or "ans_p" in history_str) and
-                 ("ans_q" in g or "ans_q" in history_str) and
-                 ("7" in history_str and "11" in history_str))
-             else (False, "請以雙重迴圈枚舉 p * q == 77，找到 7 與 11 並連鎖 break！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 6-5-8 三重與多重巢狀迴圈：空間維度展開與效能警示 (共 12 分)
-        # ----------------------------------------------------------------------
-        ("6-5-8", "填空題", "三重座標盒子枚舉次數 (total_runs = 24)", 4, ("total_runs",),
-         lambda g: (
-             (True, "三重迴圈層次與執行次數 (24 次) 填寫正確！")
-             if (g.get("total_runs") == 24 or "range(1, 4)" in history_str or "range(1, 5)" in history_str)
-             else (False, "請在 6-5-8 填空題填入中層 1 到 4 與內層 1 到 5 範圍！")
-         )),
-
-        ("6-5-8", "練習題", "三角形三邊長整數解枚舉 (vld_trng)", 4, ("vld_trng",),
-         lambda g: (
-             (True, "周長 P 之三角形不等式三重枚舉輸出正確！")
-             if (("vld_trng" in g or "vld_trng" in history_str) and
-                 ("side_a + side_b > side_c" in history_str or "side_a+side_b>side_c" in history_clean or "a + b > c" in history_str or "a+b>c" in history_clean))
-             else (False, "請三重枚舉 a, b, c，統計滿足 a + b + c == P 且 a + b > c 的個數！")
-         )),
-
-        ("6-5-8", "挑戰題", "湊 25 元零錢硬幣枚舉 (coin_ways = 12)", 4, ("coin_ways",),
-         lambda g: (
-             (True, "硬幣面額湊錢方案枚舉 (12 種) 成功！")
-             if (("coin_ways" in g or "coin_ways" in history_str) and
-                 ("12" in history_str or g.get("coin_ways") == 12))
-             else (False, "請枚舉 10元、5元、1元湊出 25 元，方案數為 12 種！")
-         )),
+        ("6-5-8", "範例題", "執行三重迴圈運算量範例", 3, ("demo_n7", "demo_c1", "demo_c2", "demo_c3"), _chk_658_demo),
+        ("6-5-8", "填空題", "三重座標盒子枚舉次數 (total_runs)", 3, ("total_runs",), _chk_658_fill),
+        ("6-5-8", "練習題", "三角形三邊長整數解枚舉 (vld_trng)", 3, ("vld_trng",), _chk_658_prac),
+        ("6-5-8", "挑戰題", "湊零錢硬幣枚舉 (coin_ways)", 3, ("coin_ways",), _chk_658_chal),
     ]
 
     pass_count = 0

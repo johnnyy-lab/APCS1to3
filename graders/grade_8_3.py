@@ -335,8 +335,6 @@ def auto_grade_unit_8_3(env=None):
             if ok and ns.get("cllc_itms") == [100, 200]:
                 return (True, "使用 .append(100) 與 .append(200) 動態追加成功！")
             return (False, "請在 8-3-1 填空題空格填入方法名稱 append！")
-        if env.get("cllc_itms") == [100, 200]:
-            return (True, "使用 .append(100) 與 .append(200) 動態追加成功！")
         return (False, "請在 8-3-1 填空題空格填入方法名稱 append！")
 
     def _chk_832_fill(g):
@@ -350,8 +348,6 @@ def auto_grade_unit_8_3(env=None):
                     and ok2 and ns2.get("last_item") == 9 and ns2.get("nums") == [7, 8]):
                 return (True, "使用 .pop() 成功彈出並保存末端元素！")
             return (False, "請在 8-3-2 填空題空格填入方法名稱 pop！")
-        if env.get("last_item") == 30 and env.get("nums") == [10, 20]:
-            return (True, "使用 .pop() 成功彈出並保存末端元素！")
         return (False, "請在 8-3-2 填空題空格填入方法名稱 pop！")
 
     def _chk_833_fill(g):
@@ -364,8 +360,6 @@ def auto_grade_unit_8_3(env=None):
             if ok1 and ns1.get("ns083") == [10, 20, 30] and ok2 and ns2.get("ns083") == [1, 20, 3]:
                 return (True, "使用 .insert(1, 20) 插入指定位置成功！")
             return (False, "請在 8-3-3 填空題空格填入方法名稱 insert！")
-        if env.get("ns083") == [10, 20, 30]:
-            return (True, "使用 .insert(1, 20) 插入指定位置成功！")
         return (False, "請在 8-3-3 填空題空格填入方法名稱 insert！")
 
     def _chk_834_fill(g):
@@ -378,8 +372,6 @@ def auto_grade_unit_8_3(env=None):
             if ok1 and ns1.get("members") == ["Alice", "Charlie"] and ok2 and ns2.get("members") == ["X", "Y"]:
                 return (True, "使用 .remove('Bob') 精準移除元素成功！")
             return (False, "請在 8-3-4 填空題空格填入方法名稱 remove！")
-        if env.get("members") == ["Alice", "Charlie"]:
-            return (True, "使用 .remove('Bob') 精準移除元素成功！")
         return (False, "請在 8-3-4 填空題空格填入方法名稱 remove！")
 
     def _chk_835_fill(g):
@@ -392,8 +384,6 @@ def auto_grade_unit_8_3(env=None):
             if ok1 and ns1.get("letters") == ["C", "B", "A"] and ok2 and ns2.get("letters") == [4, 3, 2, 1]:
                 return (True, "呼叫 .reverse() 完成原地就地反轉！")
             return (False, "請在 8-3-5 填空題空格填入方法名稱 reverse！")
-        if env.get("letters") == ["C", "B", "A"]:
-            return (True, "呼叫 .reverse() 完成原地就地反轉！")
         return (False, "請在 8-3-5 填空題空格填入方法名稱 reverse！")
 
     # --- 練習題 ---

@@ -346,8 +346,6 @@ def auto_grade_unit_7_4(env=None):
             if ok1 and ns1.get("pwd_status") == "Password is strong" and ok2 and ns2.get("pwd_status") == "Password is too short":
                 return (True, "len(password) >= 8 長度判斷完全正確！")
             return (False, "請在 7-4-1 填空題空格填入函數名稱 len！")
-        if env.get("pwd_status") == "Password is strong":
-            return (True, "len(password) >= 8 長度判斷完全正確！")
         return (False, "請在 7-4-1 填空題空格填入函數名稱 len！")
 
     def _chk_742_fill(g):
@@ -362,8 +360,6 @@ def auto_grade_unit_7_4(env=None):
                     and ok2 and ns2.get("first") == "H" and ns2.get("last") == "W"):
                 return (True, "正向索引 0 與末位字元取出成功！")
             return (False, "請在 7-4-2 填空題填入索引 0 與末位索引（5 或 len(dna) - 1）！")
-        if env.get("first") == "C" and env.get("last") == "G":
-            return (True, "正向索引 0 與末位字元取出成功！")
         return (False, "請在 7-4-2 填空題填入索引 0 與末位索引！")
 
     def _chk_743_fill(g):
@@ -377,8 +373,6 @@ def auto_grade_unit_7_4(env=None):
                     and ok2 and ns2.get("msg") == "No exclamation mark"):
                 return (True, "負向索引 -1 鎖定末尾字元成功！")
             return (False, "請在 7-4-3 填空題中括號內填入負向索引 -1！")
-        if env.get("msg") == "Ends with exclamation mark":
-            return (True, "負向索引 -1 鎖定末尾字元成功！")
         return (False, "請在 7-4-3 填空題中括號內填入負向索引 -1！")
 
     def _chk_744_fill(g):
@@ -391,8 +385,6 @@ def auto_grade_unit_7_4(env=None):
             if ok1 and ns1.get("new_word") == "Pain" and ok2 and ns2.get("new_word") == "Pail":
                 return (True, "利用索引提取與加法拼接成功重構單字 Pain！")
             return (False, "請在 7-4-4 填空題空格分別填入 1, 2, 3 完成 Pain 拼接！")
-        if env.get("new_word") == "Pain":
-            return (True, "利用索引提取與加法拼接成功重構單字 Pain！")
         return (False, "請在 7-4-4 填空題空格分別填入 1, 2, 3 完成 Pain 拼接！")
 
     def _chk_745_fill(g):
@@ -405,8 +397,6 @@ def auto_grade_unit_7_4(env=None):
             if ok1 and ns1.get("count_a") == 3 and ok2 and ns2.get("count_a") == 2:
                 return (True, "直接字元走訪 for ch in banana 語法完全正確！")
             return (False, "請在 7-4-5 填空題空格填入 in！")
-        if env.get("count_a") == 3:
-            return (True, "直接字元走訪 for ch in banana 語法完全正確！")
         return (False, "請在 7-4-5 填空題空格填入 in！")
 
     # --- 練習題 ---
@@ -595,6 +585,7 @@ def auto_grade_unit_7_4(env=None):
             ("book\n", "FOUND DOUBLE: o"),
             ("abcdef\n", "ALL UNIQUE CONSECUTIVE"),
             ("abccdd\n", "FOUND DOUBLE: c"),
+            ("abcc\n", "FOUND DOUBLE: c"),
         ]
         for inp, exp in cases:
             ok, out, _ = _run_sandbox(c["tree"], inp)

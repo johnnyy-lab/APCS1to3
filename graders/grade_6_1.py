@@ -256,6 +256,25 @@ def auto_grade_unit_6_1(env=None):
             for n in ast.walk(tree)
         )
 
+    def _has_mod_in_loop(tree, divisor=None):
+        for loop in ast.walk(tree):
+            if isinstance(loop, (ast.For, ast.While)):
+                for n in ast.walk(loop):
+                    if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Mod):
+                        if divisor is None:
+                            return True
+                        if isinstance(n.right, ast.Constant) and n.right.value == divisor:
+                            return True
+        return False
+
+    def _has_call_in_loop(tree, name):
+        for loop in ast.walk(tree):
+            if isinstance(loop, (ast.For, ast.While)):
+                for n in ast.walk(loop):
+                    if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == name:
+                        return True
+        return False
+
     def _is_const_num(node, value=None):
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and isinstance(node.operand, ast.Constant):
             if type(node.operand.value) in (int, float):
@@ -616,25 +635,39 @@ def auto_grade_unit_6_1(env=None):
         c = _find_by_tag_or_fallback("攝氏轉華氏溫度對照表", lambda c: _has_node(c["tree"], ast.For) and {"c_start", "c_end"} <= c["top_names"])
         if c is None or not _has_node(c["tree"], ast.For):
             return (False, "請設定 c_start = 20, c_end = 25 並輸出攝氏轉華氏對照表！")
-        ok, out, _ = _run_sandbox(c["tree"])
-        if ok and all(str(int(c_v * 9 / 5 + 32)) in out for c_v in range(20, 26)):
-            return (True, "攝氏轉華氏溫度對照表計算正確！")
-        return (False, "請確認輸出 20～25°C 對應的 68～77°F！")
+        for cs, ce in ((20, 25), (0, 5)):
+            ok, out, _ = _run_with_overrides(c["tree"], {"c_start": cs, "c_end": ce})
+            if not ok or not all(str(int(c_v * 9 / 5 + 32)) in out for c_v in range(cs, ce + 1)):
+                return (False, f"當區間 [{cs}, {ce}] 時攝氏轉華氏對照表輸出不符！")
+        return (True, "攝氏轉華氏溫度對照表雙測資計算正確！")
 
     def _chk_615_chal(g):
         c = _find_by_tag_or_fallback("三位數跳步特訓", lambda c: _has_node(c["tree"], ast.For) and _has_range_call(c["tree"], arity=3) and "100" in c["clean"] and "180" in c["clean"])
-        if c is None or not _has_range_call(c["tree"], arity=3):
-            return (False, "請使用三參數 range(100, 180, 15) 印出數值及除以 10 的餘數！")
-        ok, out, _ = _run_sandbox(c["tree"])
+        if c is None or not (
+            _has_range_call(c["tree"], arity=3)
+            and _has_call_in_loop(c["tree"], "print")
+            and _has_mod_in_loop(c["tree"], 10)
+        ):
+            return (False, "請使用三參數 range(100, 180, 15) 並在迴圈內印出數值及 % 10 餘數！")
+        ok, out, _ = _run_with_overrides(c["tree"], {})
         if ok and all(str(v) in out for v in range(100, 180, 15)):
             return (True, "三位數跳步與餘數輸出正確！")
         return (False, "請確認印出 100, 115, 130, 145, 160, 175 及其餘數！")
 
     def _chk_616_chal(g):
         c = _find_by_tag_or_fallback("雙倍速倒數遞減", lambda c: _has_node(c["tree"], ast.For) and _has_range_call(c["tree"], arity=3, neg_step=True) and _has_str_lit(c["tree"], "Complete"))
-        if c is None or not _has_range_call(c["tree"], arity=3, neg_step=True):
-            return (False, "請使用負步進 -4 由 20 倒數遞減至正整數並輸出 Complete!！")
-        ok, out, _ = _run_sandbox(c["tree"])
+        if c is None or not (_has_range_call(c["tree"], arity=3, neg_step=True) and _has_call_in_loop(c["tree"], "print")):
+            return (False, "請使用負步進 -4 在迴圈內由 20 倒數遞減至正整數並輸出 Complete!！")
+        if "start_val" in c["top_names"]:
+            ok1, out1, _ = _run_with_overrides(c["tree"], {"start_val": 20})
+            ok2, out2, _ = _run_with_overrides(c["tree"], {"start_val": 12})
+            if (
+                ok1 and all(str(v) in out1 for v in (20, 16, 12, 8, 4)) and "Complete" in out1
+                and ok2 and all(str(v) in out2 for v in (12, 8, 4)) and "16" not in out2 and "Complete" in out2
+            ):
+                return (True, "雙倍速倒數遞減雙測資輸出正確！")
+            return (False, "請確認 start_val=20 輸出 20 16 12 8 4、start_val=12 輸出 12 8 4 與 Complete!！")
+        ok, out, _ = _run_with_overrides(c["tree"], {})
         if ok and all(str(v) in out for v in (20, 16, 12, 8, 4)) and "Complete" in out:
             return (True, "雙倍速倒數遞減輸出正確！")
         return (False, "請確認輸出 20 16 12 8 4 與 Complete!！")

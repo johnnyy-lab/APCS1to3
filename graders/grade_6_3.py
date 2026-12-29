@@ -256,6 +256,54 @@ def auto_grade_unit_6_3(env=None):
             for n in ast.walk(tree)
         )
 
+    def _has_accum_in_loop(tree, var_name):
+        for loop in ast.walk(tree):
+            if isinstance(loop, (ast.For, ast.While)):
+                for n in ast.walk(loop):
+                    if (
+                        isinstance(n, ast.AugAssign)
+                        and isinstance(n.op, ast.Add)
+                        and isinstance(n.target, ast.Name)
+                        and n.target.id == var_name
+                    ):
+                        return True
+                    if isinstance(n, ast.Assign) and any(
+                        isinstance(t, ast.Name) and t.id == var_name for t in n.targets
+                    ):
+                        if (
+                            isinstance(n.value, ast.BinOp)
+                            and isinstance(n.value.op, ast.Add)
+                            and any(
+                                isinstance(x, ast.Name) and x.id == var_name
+                                for x in ast.walk(n.value)
+                            )
+                        ):
+                            return True
+        return False
+
+    def _has_reverse_in_while(tree):
+        for loop in ast.walk(tree):
+            if isinstance(loop, ast.While):
+                has_mod = any(isinstance(n, ast.BinOp) and isinstance(n.op, ast.Mod) for n in ast.walk(loop))
+                has_fd = any(
+                    (isinstance(n, ast.BinOp) and isinstance(n.op, ast.FloorDiv))
+                    or (isinstance(n, ast.AugAssign) and isinstance(n.op, ast.FloorDiv))
+                    for n in ast.walk(loop)
+                )
+                if has_mod and has_fd:
+                    return True
+                for n in ast.walk(loop):
+                    if isinstance(n, ast.Slice) and n.step is not None:
+                        s = n.step
+                        if (isinstance(s, ast.Constant) and s.value == -1) or (
+                            isinstance(s, ast.UnaryOp)
+                            and isinstance(s.op, ast.USub)
+                            and isinstance(s.operand, ast.Constant)
+                            and s.operand.value == 1
+                        ):
+                            return True
+        return False
+
     def _is_const_num(node, value=None):
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and isinstance(node.operand, ast.Constant):
             if type(node.operand.value) in (int, float):
@@ -606,12 +654,20 @@ def auto_grade_unit_6_3(env=None):
 
     def _chk_635_chal(g):
         c = _find_by_tag_or_fallback("196 演算法雛形", lambda c: _has_node(c["tree"], ast.While) and "rounds" in c["top_names"])
-        if c is None or not _has_node(c["tree"], ast.While):
-            return (False, "請實作 78 迭代反轉相加直到產生回文數 4884！")
+        if c is None or not (
+            _has_node(c["tree"], ast.While)
+            and _has_accum_in_loop(c["tree"], "rounds")
+            and _has_reverse_in_while(c["tree"])
+        ):
+            return (False, "請以 while 迴圈實作反轉相加直到產生回文數，並在迴圈內累加 rounds！")
         ok, out, ns = _run_with_overrides(c["tree"], {})
-        if ok and ns.get("rounds") == 4 and "4884" in out:
-            return (True, "196 演算法雛形迭代回文正確 (4 輪, 4884)！")
-        return (False, "請確認 rounds == 4 且輸出最終回文數 4884！")
+        if not (ok and ns.get("rounds") == 4 and "4884" in out):
+            return (False, "請確認 rounds == 4 且輸出最終回文數 4884！")
+        if "start_n" in c["top_names"]:
+            ok2, out2, ns2 = _run_with_overrides(c["tree"], {"start_n": 56})
+            if not (ok2 and ns2.get("rounds") == 1 and "121" in out2):
+                return (False, "請依 start_n 動態計算（start_n=56 應得 1 輪與 121）！")
+        return (True, "196 演算法雛形迭代回文正確 (4 輪, 4884)！")
 
     def _chk_636_chal(g):
         c = _find_by_tag_or_fallback("十進位轉二進位數值構造", lambda c: _has_node(c["tree"], ast.While) and "bin_out" in c["top_names"])

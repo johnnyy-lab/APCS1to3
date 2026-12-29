@@ -327,7 +327,7 @@ def auto_grade_unit_7_6(env=None):
 
     # --- 填空題 ---
     def _chk_761_fill(g):
-        c = _latest_cell(cells, lambda c: {"comment", "verdict"} <= c["top_names"])
+        c = _latest_cell(cells, lambda c: "comment" in c["top_names"] and "verdict" in c["unparsed"])
         if c is not None:
             if not _has_node(c["tree"], ast.In):
                 return (False, "請在 7-6-1 填空題空格填入成員運算子 in！")
@@ -336,8 +336,6 @@ def auto_grade_unit_7_6(env=None):
             if ok1 and ns1.get("verdict") == "SPAM DETECTED" and ok2 and ns2.get("verdict") == "CLEAN":
                 return (True, "成員運算子 in 偵測敏感詞成功！")
             return (False, "請在 7-6-1 填空題空格填入成員運算子 in！")
-        if env.get("verdict") == "SPAM DETECTED":
-            return (True, "成員運算子 in 偵測敏感詞成功！")
         return (False, "請在 7-6-1 填空題空格填入成員運算子 in！")
 
     def _chk_762_fill(g):
@@ -350,8 +348,6 @@ def auto_grade_unit_7_6(env=None):
             if ok1 and ns1.get("s_count") == 4 and ok2 and ns2.get("s_count") == 5:
                 return (True, "使用 river.count('s') 成功統計出 4 次！")
             return (False, "請在 7-6-2 填空題空格填入方法名稱 count！")
-        if env.get("s_count") == 4:
-            return (True, "使用 river.count('s') 成功統計出 4 次！")
         return (False, "請在 7-6-2 填空題空格填入方法名稱 count！")
 
     def _chk_763_fill(g):
@@ -364,8 +360,6 @@ def auto_grade_unit_7_6(env=None):
             if ok1 and ns1.get("word_count") == 4 and ok2 and ns2.get("word_count") == 3:
                 return (True, "使用 motto.split() 完成單字切分與詞數統計！")
             return (False, "請在 7-6-3 填空題空格填入方法名稱 split！")
-        if env.get("word_count") == 4:
-            return (True, "使用 motto.split() 完成單字切分與詞數統計！")
         return (False, "請在 7-6-3 填空題空格填入方法名稱 split！")
 
     def _chk_764_fill(g):
@@ -381,8 +375,6 @@ def auto_grade_unit_7_6(env=None):
                     and ok3 and ns3.get("score_str") == "0"):
                 return (True, "使用 .find(':') 定位成功分離數值字串 98！")
             return (False, "請在 7-6-4 填空題空格填入方法名稱 find！")
-        if env.get("score_str") == "98":
-            return (True, "使用 .find(':') 定位成功分離數值字串 98！")
         return (False, "請在 7-6-4 填空題空格填入方法名稱 find！")
 
     def _chk_765_fill(g):
@@ -395,8 +387,6 @@ def auto_grade_unit_7_6(env=None):
             if ok1 and ns1.get("action") == "CONFIRMED" and ok2 and ns2.get("action") == "CANCELLED":
                 return (True, "使用 command.lower() 達成不分大小寫比對！")
             return (False, "請在 7-6-5 填空題空格填入方法名稱 lower！")
-        if env.get("action") == "CONFIRMED":
-            return (True, "使用 command.lower() 達成不分大小寫比對！")
         return (False, "請在 7-6-5 填空題空格填入方法名稱 lower！")
 
     # --- 練習題 ---

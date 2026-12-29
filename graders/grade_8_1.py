@@ -342,8 +342,6 @@ def auto_grade_unit_8_1(env=None):
             if ok and isinstance(ns.get("numbers"), list) and ns.get("numbers") == [10, 20, 30]:
                 return (True, "方括號串列宣告完全正確！")
             return (False, "請在 8-1-1 填空題空格填入方括號 [ ] 並包裹 10, 20, 30！")
-        if isinstance(env.get("numbers"), list) and env.get("numbers") == [10, 20, 30]:
-            return (True, "方括號串列宣告完全正確！")
         return (False, "請在 8-1-1 填空題空格填入方括號 [ ] 並包裹 10, 20, 30！")
 
     def _chk_812_fill(g):
@@ -356,8 +354,6 @@ def auto_grade_unit_8_1(env=None):
             if ok1 and ns1.get("chmp_mdl") == "Gold" and ok2 and ns2.get("chmp_mdl") == "WIN":
                 return (True, "成功透過索引取出 'Gold' 獎牌！")
             return (False, "請在 8-1-2 填空題中括號內填入 2 或 -1 取出 Gold！")
-        if env.get("chmp_mdl") == "Gold":
-            return (True, "成功透過索引取出 'Gold' 獎牌！")
         return (False, "請在 8-1-2 填空題中括號內填入 2 或 -1 取出 Gold！")
 
     def _chk_813_fill(g):
@@ -370,8 +366,6 @@ def auto_grade_unit_8_1(env=None):
             if ok1 and ns1.get("scores") == [80, 60, 95] and ok2 and ns2.get("scores") == [10, 60, 30]:
                 return (True, "成功透過 scores[1] = 60 完成就地修改！")
             return (False, "請在 8-1-3 填空題填入索引 1 與新數值 60！")
-        if env.get("scores") == [80, 60, 95]:
-            return (True, "成功透過 scores[1] = 60 完成就地修改！")
         return (False, "請在 8-1-3 填空題填入索引 1 與新數值 60！")
 
     def _chk_814_fill(g):
@@ -383,8 +377,6 @@ def auto_grade_unit_8_1(env=None):
             if ok and ns.get("slots") == [0] * 8:
                 return (True, "串列乘法 [0] * 8 建立 8 格串列完全正確！")
             return (False, "請在 8-1-4 填空題空格填入 * 8！")
-        if env.get("slots") == [0] * 8:
-            return (True, "串列乘法 [0] * 8 建立 8 格串列完全正確！")
         return (False, "請在 8-1-4 填空題空格填入 * 8！")
 
     def _chk_815_fill(g):

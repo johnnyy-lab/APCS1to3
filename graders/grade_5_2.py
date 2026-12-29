@@ -24,6 +24,7 @@
 
 import sys
 import os
+import ast
 import json
 import urllib.request
 import urllib.parse
@@ -38,10 +39,6 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
-# 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
-NOTEBOOK_FILE = "PythAPCS123_5-2_logical_operators_and_or_not.ipynb"
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,6 +72,14 @@ def _student_value(env, names):
             parts.append(f"{name}=缺")
     return ", ".join(parts)[:80]
 
+# ------------------------------------------------------------------------------
+# 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
+# ------------------------------------------------------------------------------
+LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
+# 版次 token。Apps Script 用它確認這次送出的是現行契約。
+GRADER_VERSION = "2026-12-28"
+NOTEBOOK_FILE = "PythAPCS123_5-2_logical_operators_and_or_not.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -99,7 +104,84 @@ def fetch_google_account_info(env=None):
     return google_email, google_name
 
 
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
+    raw = env.get("_ih") or env.get("In") or []
+    if not isinstance(raw, list):
+        return []
+
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
+
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
+
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
+        try:
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
+
+
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
+
+
+
 def auto_grade_unit_5_2(env=None):
+    import io
+    import copy
+
     env = _student_env(env)
     total_score = 0
     max_score = 100
@@ -135,157 +217,397 @@ def auto_grade_unit_5_2(env=None):
 
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+    cells = _parsed_cells(env)
 
-    input_history = env.get("_ih", env.get("In", []))
-    history_str = "\n".join(input_history) if isinstance(input_history, list) else ""
+    def _comment_lines(src):
+        return "\n".join(
+            ln.lstrip() for ln in src.splitlines() if ln.lstrip().startswith("#")
+        )
+
+    def _is_demo_cell(cell):
+        return cell["is_demo"] or "[2] Code 範例區" in _comment_lines(cell["src"])
+
+    def _is_tagged_other(cell, own_tag):
+        cm = _comment_lines(cell["src"])
+        return any(t != own_tag and t in cm for t in ALL_TAGS)
+
+    def _find_demo_cell(pred):
+        return _latest_cell(
+            cells,
+            lambda cell: _is_demo_cell(cell) and pred(cell),
+            include_demo=True,
+        )
+
+    def _find_work_cell(own_tag, fallback_pred=None):
+        c = _latest_cell(
+            cells,
+            lambda cell: not _is_demo_cell(cell) and own_tag in _comment_lines(cell["src"]),
+        )
+        if c is not None:
+            return c
+        if fallback_pred is None:
+            return None
+        return _latest_cell(
+            cells,
+            lambda cell: not _is_demo_cell(cell)
+            and not _is_tagged_other(cell, own_tag)
+            and fallback_pred(cell),
+        )
+
+    def _has_call(tree, name):
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Call):
+                if isinstance(n.func, ast.Name) and n.func.id == name:
+                    return True
+                if isinstance(n.func, ast.Attribute) and n.func.attr == name:
+                    return True
+        return False
+
+    def _assign_node_of(tree, target_name):
+        for stmt in reversed(tree.body):
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    if isinstance(t, ast.Name) and t.id == target_name:
+                        return stmt.value
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == target_name:
+                return stmt.value
+        return None
+
+    def _has_ast_type(node, types):
+        if node is None:
+            return False
+        return any(isinstance(n, types) for n in ast.walk(node))
+
+    def _rewrite_overrides(tree, overrides):
+        mod = copy.deepcopy(tree)
+        replaced = set()
+        new_body = []
+        for stmt in mod.body:
+            if isinstance(stmt, ast.Assert):
+                continue
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                tgt = stmt.targets[0]
+                if isinstance(tgt, ast.Name) and tgt.id in overrides and tgt.id not in replaced:
+                    nm = tgt.id
+                    replaced.add(nm)
+                    ns = ast.Assign(
+                        targets=[ast.Name(id=nm, ctx=ast.Store())],
+                        value=ast.parse(repr(overrides[nm]), mode="eval").body,
+                    )
+                    ast.copy_location(ns, stmt)
+                    new_body.append(ns)
+                    continue
+                if (
+                    isinstance(tgt, (ast.Tuple, ast.List))
+                    and isinstance(stmt.value, (ast.Tuple, ast.List))
+                    and len(tgt.elts) == len(stmt.value.elts)
+                ):
+                    new_elts = list(stmt.value.elts)
+                    changed = False
+                    for idx, elt in enumerate(tgt.elts):
+                        if isinstance(elt, ast.Name) and elt.id in overrides and elt.id not in replaced:
+                            replaced.add(elt.id)
+                            new_elts[idx] = ast.parse(repr(overrides[elt.id]), mode="eval").body
+                            changed = True
+                    if changed:
+                        new_val = (
+                            ast.Tuple(elts=new_elts, ctx=ast.Load())
+                            if isinstance(stmt.value, ast.Tuple)
+                            else ast.List(elts=new_elts, ctx=ast.Load())
+                        )
+                        ns = ast.Assign(targets=[tgt], value=new_val)
+                        ast.copy_location(ns, stmt)
+                        new_body.append(ns)
+                        continue
+            if (
+                isinstance(stmt, ast.AnnAssign)
+                and isinstance(stmt.target, ast.Name)
+                and stmt.target.id in overrides
+                and stmt.target.id not in replaced
+            ):
+                nm = stmt.target.id
+                replaced.add(nm)
+                ns = ast.Assign(
+                    targets=[ast.Name(id=nm, ctx=ast.Store())],
+                    value=ast.parse(repr(overrides[nm]), mode="eval").body,
+                )
+                ast.copy_location(ns, stmt)
+                new_body.append(ns)
+                continue
+            new_body.append(stmt)
+        mod.body = new_body
+        ast.fix_missing_locations(mod)
+        return mod, replaced
+
+    def _run_override_sandbox(tree, overrides=None, step_limit=50000):
+        if overrides:
+            mod, replaced = _rewrite_overrides(tree, overrides)
+            if replaced != set(overrides):
+                return False, {}, "", "缺少題目初始變數宣告，請保留原本的初始變數"
+        else:
+            mod = copy.deepcopy(tree)
+        buf = io.StringIO()
+        steps = [0]
+
+        def _tracer(frame, event, arg):
+            if event == "line":
+                steps[0] += 1
+                if steps[0] > step_limit:
+                    raise RuntimeError("程式執行步數超過上限（可能陷入無窮迴圈）")
+            return _tracer
+
+        old_stdout = sys.stdout
+        old_trace = sys.gettrace()
+        ns = {"__name__": "__main__"}
+        sys.stdout = buf
+        try:
+            code_obj = compile(mod, "<student>", "exec")
+            sys.settrace(_tracer)
+            exec(code_obj, ns)
+            return True, ns, buf.getvalue(), ""
+        except RecursionError:
+            return False, {}, buf.getvalue(), "超出遞迴深度上限"
+        except Exception as exc:
+            return False, {}, buf.getvalue(), f"{type(exc).__name__}: {exc}"
+        finally:
+            sys.settrace(old_trace)
+            sys.stdout = old_stdout
+
+    def _run_io_sandbox(tree, stdin_lines, step_limit=50000):
+        lines_list = list(stdin_lines)
+        it = iter(lines_list)
+        buf = io.StringIO()
+
+        def _fake_input(prompt=""):
+            try:
+                return next(it)
+            except StopIteration:
+                raise EOFError("輸入行數不足")
+
+        steps = [0]
+
+        def _tracer(frame, event, arg):
+            if event == "line":
+                steps[0] += 1
+                if steps[0] > step_limit:
+                    raise RuntimeError("程式執行步數超過上限（可能陷入無窮迴圈）")
+            return _tracer
+
+        old_stdout = sys.stdout
+        old_stdin = sys.stdin
+        old_trace = sys.gettrace()
+        ns = {"__name__": "__main__", "input": _fake_input}
+        sys.stdout = buf
+        sys.stdin = io.StringIO("\n".join(lines_list) + "\n")
+        try:
+            code_obj = compile(copy.deepcopy(tree), "<student>", "exec")
+            sys.settrace(_tracer)
+            exec(code_obj, ns)
+            return True, ns, buf.getvalue(), ""
+        except RecursionError:
+            return False, {}, buf.getvalue(), "超出遞迴深度上限"
+        except Exception as exc:
+            return False, {}, buf.getvalue(), f"{type(exc).__name__}: {exc}"
+        finally:
+            sys.settrace(old_trace)
+            sys.stdout = old_stdout
+            sys.stdin = old_stdin
+
+    def _nonempty_lines(out):
+        return [ln.strip() for ln in out.splitlines() if ln.strip()]
+
+    def _check_io_cases(tree, cases, label=""):
+        for inp, exp_lines in cases:
+            ok, _ns, out, err = _run_io_sandbox(tree, inp)
+            if not ok:
+                return False, f"執行錯誤：{err}"
+            got = _nonempty_lines(out)
+            if got != exp_lines:
+                return False, f"{label}輸入 {inp} 時預期輸出 {exp_lines!r}，實際為 {got!r}"
+        return True, "全部測資通過！"
+
+    ALL_TAGS = [
+        "實驗室安全門禁系統規定",
+        "遊戲角色雙重屬性覺醒判定",
+        "二維平面第一象限內部點檢驗",
+        "氣象局颱風天警戒通報標準",
+        "棋盤遊戲出界警報檢測",
+        "幸運摸彩中獎資格判定",
+        "數位防盜電子鎖警報偵測",
+        "排除星期天維修日預約系統",
+        "非零數值防呆檢驗",
+        "電商平台黑卡 VIP 免運費促銷資格判定",
+        "兼職錄取資格複合檢驗",
+        "閏年判斷的經典純邏輯一行式",
+        "雙感應器防盜走廊",
+        "奇偶互斥判定",
+        "APCS c461 前哨戰",
+    ]
+
+    def _chk_demo(vars_req, label):
+        c = _find_demo_cell(lambda x: set(vars_req) <= x["top_names"])
+        if c is None:
+            return False, f"請執行 {label} 範例儲存格"
+        ok, _ns, _o, err = _run_override_sandbox(c["tree"])
+        if not ok:
+            return False, f"範例執行錯誤：{err}"
+        return True, f"{label} 範例執行成功！"
+
+    def _chk_521_fill(g):
+        c = _find_work_cell(ALL_TAGS[0], lambda x: {"temp052", "bdg_lvl", "sf_entr"} <= x["top_names"])
+        if c is None:
+            return False, "請完成 5-2-1 填空題（填入 <、and、>=）"
+        for ov, exp in [(None, True), ({"temp052": 36.6, "bdg_lvl": 3}, True), ({"temp052": 37.5, "bdg_lvl": 3}, False), ({"temp052": 36.6, "bdg_lvl": 2}, True), ({"temp052": 36.6, "bdg_lvl": 1}, False)]:
+            ok, ns, _o, err = _run_override_sandbox(c["tree"], ov)
+            if not ok or ns.get("sf_entr") is not exp:
+                return False, f"當 {ov or '預設值'} 時預期 sf_entr={exp}"
+        return True, "實驗室雙重門禁檢驗正確！"
+
+    def _chk_521_prac(g):
+        c = _find_work_cell(ALL_TAGS[1], lambda x: _has_call(x["tree"], "split") and "50" in x["unparsed"] and "200" in x["unparsed"])
+        if c is None:
+            return False, "請完成 5-2-1 練習題（level >= 50 and mana >= 200）"
+        return _check_io_cases(c["tree"], [(["55 240"], ["True"]), (["50 200"], ["True"]), (["52 180"], ["False"]), (["49 250"], ["False"]), (["100 1000"], ["True"]), (["9 900"], ["False"])])
+
+    def _chk_521_chal(g):
+        c = _find_work_cell(ALL_TAGS[2], lambda x: _has_call(x["tree"], "split") and "and" in x["unparsed"])
+        if c is None:
+            return False, "請完成 5-2-1 挑戰題（第一象限內部點 pt_x > 0 and pt_y > 0）"
+        return _check_io_cases(c["tree"], [(["3 4"], ["True"]), (["0 5"], ["False"]), (["5 0"], ["False"]), (["-1 3"], ["False"])])
+
+    def _chk_522_fill(g):
+        c = _find_work_cell(ALL_TAGS[3], lambda x: {"wind_scale", "rainfall", "alrt_trgg"} <= x["top_names"])
+        if c is None:
+            return False, "請完成 5-2-2 填空題（填入 >=、or、>=）"
+        for ov, exp in [(None, True), ({"wind_scale": 8, "rainfall": 420}, True), ({"wind_scale": 10, "rainfall": 100}, True), ({"wind_scale": 9, "rainfall": 350}, True), ({"wind_scale": 9, "rainfall": 349}, False)]:
+            ok, ns, _o, err = _run_override_sandbox(c["tree"], ov)
+            if not ok or ns.get("alrt_trgg") is not exp:
+                return False, f"當 {ov or '預設值'} 時預期 alrt_trgg={exp}"
+        return True, "防颱警戒聯集判定正確！"
+
+    def _chk_522_prac(g):
+        c = _find_work_cell(ALL_TAGS[4], lambda x: _has_call(x["tree"], "input") and "8" in x["unparsed"] and "or" in x["unparsed"])
+        if c is None:
+            return False, "請完成 5-2-2 練習題（col < 0 or col >= 8）"
+        return _check_io_cases(c["tree"], [(["-1"], ["True"]), (["0"], ["False"]), (["7"], ["False"]), (["8"], ["True"]), (["10"], ["True"])])
+
+    def _chk_522_chal(g):
+        c = _find_work_cell(ALL_TAGS[5], lambda x: _has_call(x["tree"], "input") and "77" in x["unparsed"] and "11" in x["unparsed"])
+        if c is None:
+            return False, "請完成 5-2-2 挑戰題（number == 77 or number % 11 == 0）"
+        return _check_io_cases(c["tree"], [(["77"], ["True"]), (["22"], ["True"]), (["0"], ["True"]), (["78"], ["False"])])
+
+    def _chk_523_fill(g):
+        c = _find_work_cell(ALL_TAGS[6], lambda x: {"admn_athr", "shld_alrm"} <= x["top_names"])
+        if c is None:
+            return False, "請完成 5-2-3 填空題（填入 not）"
+        for ov, exp in [(None, True), ({"admn_athr": False}, True), ({"admn_athr": True}, False)]:
+            ok, ns, _o, err = _run_override_sandbox(c["tree"], ov)
+            if not ok or ns.get("shld_alrm") is not exp:
+                return False, f"當 {ov or '預設值'} 時預期 shld_alrm={exp}"
+        return True, "電子鎖否定反相正確！"
+
+    def _chk_523_prac(g):
+        c = _find_work_cell(ALL_TAGS[7], lambda x: _has_call(x["tree"], "input") and "7" in x["unparsed"])
+        if c is None:
+            return False, "請完成 5-2-3 練習題（not (day == 7) 或 day != 7）"
+        return _check_io_cases(c["tree"], [(["3"], ["True"]), (["7"], ["False"]), (["1"], ["True"])])
+
+    def _chk_523_chal(g):
+        c = _find_work_cell(ALL_TAGS[8], lambda x: _has_call(x["tree"], "input") and "0" in x["unparsed"])
+        if c is None:
+            return False, "請完成 5-2-3 挑戰題（not (denominator == 0) 或 != 0）"
+        return _check_io_cases(c["tree"], [(["5"], ["True"]), (["-3"], ["True"]), (["0"], ["False"])])
+
+    def _chk_524_fill(g):
+        c = _find_work_cell(ALL_TAGS[9], lambda x: {"cart", "is_member", "has_fr_pss", "fr_shpp"} <= x["top_names"])
+        if c is None:
+            return False, "請完成 5-2-4 填空題（填入 and 與 or）"
+        for ov, exp in [
+            (None, True),
+            ({"cart": 1200, "is_member": True, "has_fr_pss": False}, True),
+            ({"cart": 1000, "is_member": True, "has_fr_pss": False}, True),
+            ({"cart": 999, "is_member": True, "has_fr_pss": False}, False),
+            ({"cart": 500, "is_member": False, "has_fr_pss": True}, True),
+            ({"cart": 1200, "is_member": False, "has_fr_pss": False}, False),
+        ]:
+            ok, ns, _o, err = _run_override_sandbox(c["tree"], ov)
+            if not ok or ns.get("fr_shpp") is not exp:
+                return False, f"當 {ov or '預設值'} 時預期 fr_shpp={exp}"
+        return True, "複合免運資格判定正確！"
+
+    def _chk_524_prac(g):
+        c = _find_work_cell(ALL_TAGS[10], lambda x: _has_call(x["tree"], "split") and "18" in x["unparsed"])
+        if c is None:
+            return False, "請完成 5-2-4 練習題（兩行讀入，判斷錄取複合資格）"
+        return _check_io_cases(c["tree"], [
+            (["20 1", "0"], ["True"]),
+            (["18 1", "0"], ["True"]),
+            (["17 1", "0"], ["False"]),
+            (["16 0", "0"], ["False"]),
+            (["16 0", "1"], ["True"]),
+            (["20 0", "0"], ["False"]),
+        ])
+
+    def _chk_524_chal(g):
+        c = _find_work_cell(ALL_TAGS[11], lambda x: _has_call(x["tree"], "input") and "400" in x["unparsed"])
+        if c is None:
+            return False, "請完成 5-2-4 挑戰題（閏年判斷邏輯）"
+        return _check_io_cases(c["tree"], [(["2000"], ["True"]), (["1900"], ["False"]), (["2024"], ["True"]), (["2023"], ["False"])])
+
+    def _chk_525_fill(g):
+        c = _find_work_cell(ALL_TAGS[12], lambda x: {"sensor_a", "sensor_b", "xor_actv"} <= x["top_names"])
+        if c is None:
+            return False, "請完成 5-2-5 填空題（填入 not、or、not 完成 XOR）"
+        for ov, exp in [
+            (None, True),
+            ({"sensor_a": True, "sensor_b": False}, True),
+            ({"sensor_a": False, "sensor_b": True}, True),
+            ({"sensor_a": True, "sensor_b": True}, False),
+            ({"sensor_a": False, "sensor_b": False}, False),
+        ]:
+            ok, ns, _o, err = _run_override_sandbox(c["tree"], ov)
+            if not ok or ns.get("xor_actv") is not exp:
+                return False, f"當 {ov or '預設值'} 時預期 xor_actv={exp}"
+        return True, "雙感應器 XOR 互斥判定正確！"
+
+    def _chk_525_prac(g):
+        c = _find_work_cell(ALL_TAGS[13], lambda x: _has_call(x["tree"], "split") and "%" in x["unparsed"])
+        if c is None:
+            return False, "請完成 5-2-5 練習題（恰好一奇一偶 XOR 判定）"
+        return _check_io_cases(c["tree"], [(["3 8"], ["True"]), (["4 7"], ["True"]), (["4 8"], ["False"]), (["3 5"], ["False"])])
+
+    def _chk_525_chal(g):
+        c = _find_work_cell(ALL_TAGS[14], lambda x: _has_call(x["tree"], "split") and _has_call(x["tree"], "bool"))
+        if c is None:
+            return False, "請完成 5-2-5 挑戰題（bool 轉型後進行 XOR 判定）"
+        return _check_io_cases(c["tree"], [(["5 0"], ["True"]), (["0 -3"], ["True"]), (["2 9"], ["False"]), (["0 0"], ["False"])])
 
     test_cases = [
-        # ----------------------------------------------------------------------
-        # 5-2-1 邏輯交集運算子：and（且） (共 20 分)
-        # ----------------------------------------------------------------------
-        ("5-2-1", "填空題", "實驗室安全門禁雙重檢驗 (sf_entr)", 6, ("sf_entr",),
-         lambda g: (
-             (True, "雙重安全門禁檢驗正確：sf_entr=True！")
-             if (g.get("sf_entr") is True) and
-                (("temp052 < 37.5" in history_str or "37.5" in history_str) and
-                 ("bdg_lvl >= 2" in history_str or "bdg_lvl>=2" in history_str or "and" in history_str))
-             else (False, "請在 5-2-1 填空題空格依序填入 < 37.5、and 與 >= 2 完成雙重檢驗！")
-         )),
+        ("5-2-1", "範例題", "範例：and 邏輯運算子真值表", 5, ("demo_rslt", "demo_schok"), lambda g: _chk_demo(("demo_rslt", "demo_schok"), "5-2-1")),
+        ("5-2-1", "填空題", "實驗室安全門禁雙重檢驗", 5, ("sf_entr",), _chk_521_fill),
+        ("5-2-1", "練習題", "遊戲角色等級與能量雙重覺醒", 5, ("level", "mana"), _chk_521_prac),
+        ("5-2-1", "挑戰題", "二維平面第一象限內部點檢驗", 5, ("pt_x", "pt_y"), _chk_521_chal),
 
-        ("5-2-1", "練習題", "遊戲角色等級與能量雙重覺醒 (level, mana)", 8, ("level", "mana"),
-         lambda g: (
-             (True, "角色雙重覺醒條件（level >= 50 and mana >= 200）檢驗正確！")
-             if (("level >= 50" in history_str.replace(" ", "") or "level>=50" in history_str.replace(" ", "")) and
-                 ("mana >= 200" in history_str.replace(" ", "") or "mana>=200" in history_str.replace(" ", "")) and
-                 "and" in history_str) or
-                ("level" in g and "mana" in g and "and" in history_str)
-             else (False, "請讀入 level 與 mana，並使用 and 判斷 level >= 50 and mana >= 200！")
-         )),
+        ("5-2-2", "範例題", "範例：or 邏輯運算子真值表", 5, ("demo_r052", "demo_cgd"), lambda g: _chk_demo(("demo_r052", "demo_cgd"), "5-2-2")),
+        ("5-2-2", "填空題", "氣象防颱警戒通報標準", 5, ("alrt_trgg",), _chk_522_fill),
+        ("5-2-2", "練習題", "棋盤出界警報檢測", 5, ("col",), _chk_522_prac),
+        ("5-2-2", "挑戰題", "幸運摸彩中獎資格判定", 5, ("number",), _chk_522_chal),
 
-        ("5-2-1", "挑戰題", "二維平面第一象限內部點檢驗 (pt_x > 0 and pt_y > 0)", 6, ("pt_x", "pt_y"),
-         lambda g: (
-             (True, "第一象限內部點交集邏輯判定成功！")
-             if (("pt_x > 0" in history_str or "pt_x>0" in history_str) and
-                 ("pt_y > 0" in history_str or "pt_y>0" in history_str) and
-                 "and" in history_str) or
-                ("pt_x" in g and "pt_y" in g and "and" in history_str)
-             else (False, "請單行讀入 pt_x 與 pt_y，並使用 and 判斷 pt_x > 0 and pt_y > 0 是否成立！")
-         )),
+        ("5-2-3", "範例題", "範例：not 邏輯否定運算子", 5, ("demo_opn", "demo_wday"), lambda g: _chk_demo(("demo_opn", "demo_wday"), "5-2-3")),
+        ("5-2-3", "填空題", "防盜電子鎖警報開關", 5, ("shld_alrm",), _chk_523_fill),
+        ("5-2-3", "練習題", "排除星期天維修日預約檢驗", 5, ("day",), _chk_523_prac),
+        ("5-2-3", "挑戰題", "分母非零防呆檢驗", 5, ("denominator",), _chk_523_chal),
 
-        # ----------------------------------------------------------------------
-        # 5-2-2 邏輯聯集運算子：or（或） (共 20 分)
-        # ----------------------------------------------------------------------
-        ("5-2-2", "填空題", "氣象防颱警戒通報標準 (alrt_trgg)", 6, ("alrt_trgg",),
-         lambda g: (
-             (True, "防颱警戒指標判定正確：alrt_trgg=True！")
-             if (g.get("alrt_trgg") is True) and
-                (("wind_scale >= 10" in history_str or "10" in history_str) and
-                 ("rainfall >= 350" in history_str or "350" in history_str) and
-                 "or" in history_str)
-             else (False, "請在 5-2-2 填空題填入 >= 10、or 與 >= 350 完成警戒發布檢驗！")
-         )),
+        ("5-2-4", "範例題", "範例：邏輯運算優先級", 5, ("demo_eat", "demo_ea052"), lambda g: _chk_demo(("demo_eat", "demo_ea052"), "5-2-4")),
+        ("5-2-4", "填空題", "電商 VIP 免運資格判定", 5, ("fr_shpp",), _chk_524_fill),
+        ("5-2-4", "練習題", "兼職錄取資格複合檢驗", 5, ("age", "has_coding"), _chk_524_prac),
+        ("5-2-4", "挑戰題", "閏年判斷純邏輯一行式", 5, ("year",), _chk_524_chal),
 
-        ("5-2-2", "練習題", "棋盤出界警報檢測 (col < 0 or col >= 8)", 8, ("col",),
-         lambda g: (
-             (True, "棋盤邊界出界（col < 0 or col >= 8）聯集判斷正確！")
-             if (("col < 0" in history_str or "col<0" in history_str) and
-                 ("col >= 8" in history_str or "col>=8" in history_str) and
-                 "or" in history_str) or
-                ("col" in g and "or" in history_str)
-             else (False, "請讀入 col，並使用 or 運算子判斷 col < 0 or col >= 8 是否出界！")
-         )),
-
-        ("5-2-2", "挑戰題", "幸運摸彩中獎資格判定 (number == 77 or number % 11 == 0)", 6, ("number",),
-         lambda g: (
-             (True, "發票特別號與對子號摸彩中獎邏輯判定成功！")
-             if (("77" in history_str and "11" in history_str and "or" in history_str) or
-                 ("number" in g and "or" in history_str))
-             else (False, "請讀入 number，並使用 or 判斷 number == 77 or number % 11 == 0！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 5-2-3 邏輯否定運算子：not（非） (共 20 分)
-        # ----------------------------------------------------------------------
-        ("5-2-3", "填空題", "防盜電子鎖警報開關 (shld_alrm)", 6, ("shld_alrm",),
-         lambda g: (
-             (True, "邏輯反相否定填寫正確：shld_alrm=True！")
-             if (g.get("shld_alrm") is True) and
-                ("not" in history_str)
-             else (False, "請在 5-2-3 填空題空格填入 not 運算子反轉授權狀態！")
-         )),
-
-        ("5-2-3", "練習題", "排除星期天維修日預約檢驗 (not (day == 7))", 8, ("day",),
-         lambda g: (
-             (True, "排除維修日開放預約邏輯判斷正確！")
-             if (("not" in history_str and "7" in history_str) or "day != 7" in history_str) or
-                ("day" in g and ("not" in history_str or "!=" in history_str))
-             else (False, "請讀入 day，並使用 not (day == 7) 或 day != 7 判斷是否開放預約！")
-         )),
-
-        ("5-2-3", "挑戰題", "分母非零防呆檢驗 (not (denominator == 0))", 6, ("denominator",),
-         lambda g: (
-             (True, "分母非零安全防呆判定成功！")
-             if (("not" in history_str and "0" in history_str and "==" in history_str) or
-                 "denominator != 0" in history_str) or
-                ("denominator" in g)
-             else (False, "請讀入 denominator，並使用 not (denominator == 0) 判斷分母非零！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 5-2-4 複合邏輯與優先級鐵律：not > and > or (共 20 分)
-        # ----------------------------------------------------------------------
-        ("5-2-4", "填空題", "電商 VIP 免運資格判定 (fr_shpp)", 6, ("fr_shpp",),
-         lambda g: (
-             (True, "複合條件免運資格判定正確：fr_shpp=True！")
-             if (g.get("fr_shpp") is True) and
-                ("and" in history_str and "or" in history_str)
-             else (False, "請在 5-2-4 填空題填入 and 與 or 完成複合免運資格判定！")
-         )),
-
-        ("5-2-4", "練習題", "兼職錄取資格複合檢驗 (age, has_coding, has_recommendation)", 8, ("age", "has_coding", "has_recommendation"),
-         lambda g: (
-             (True, "兼職實習生複合資格檢驗邏輯正確！")
-             if (("and" in history_str and "or" in history_str and ("18" in history_str or "age" in history_str)) or
-                 (all(k in g for k in ["age", "has_coding", "has_recommendation"]) or "age" in g))
-             else (False, "請依題意組合 (age >= 18 and has_coding == 1) or has_recommendation == 1 判斷！")
-         )),
-
-        ("5-2-4", "挑戰題", "閏年判斷純邏輯一行式 (year % 4 == 0 and year % 100 != 0 or year % 400 == 0)", 6, ("year",),
-         lambda g: (
-             (True, "西元閏年經典複合邏輯判定成功！")
-             if (("4" in history_str and "100" in history_str and "400" in history_str and "and" in history_str and "or" in history_str) or
-                 ("year" in g and "and" in history_str and "or" in history_str))
-             else (False, "請讀入 year，並使用 (year % 4 == 0 and year % 100 != 0) or (year % 400 == 0) 判斷！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 5-2-5 邏輯代數實戰：互斥或 XOR (共 20 分)
-        # ----------------------------------------------------------------------
-        ("5-2-5", "填空題", "雙感應器 XOR 互斥檢驗 (xor_actv)", 6, ("xor_actv",),
-         lambda g: (
-             (True, "經典手刻 XOR 邏輯填寫正確：xor_actv=True！")
-             if (g.get("xor_actv") is True) and
-                ("not" in history_str and "or" in history_str)
-             else (False, "請依序填入 not、or 與 not 完成經典 XOR 互斥或公式！")
-         )),
-
-        ("5-2-5", "練習題", "數值奇偶互斥判定 (恰好一奇一偶)", 8, ("num1", "num2"),
-         lambda g: (
-             (True, "兩數恰好一奇一偶 XOR 互斥檢驗正確！")
-             if (("is_num1_odd" in history_str or "is_a_odd" in history_str or "num1 % 2" in history_str or "num1%2" in history_str or "a % 2" in history_str) and
-                 ("or" in history_str or "!=" in history_str or "^" in history_str)) or
-                ("num1" in g and "num2" in g and ("or" in history_str or "!=" in history_str or "^" in history_str))
-             else (False, "請讀入 num1 與 num2，並使用 XOR 邏輯判斷兩數是否恰好一奇一偶！")
-         )),
-
-        ("5-2-5", "挑戰題", "APCS c461 前哨戰——XOR 單元驗證", 6, ("in1", "in2"),
-         lambda g: (
-             (True, "布林轉型與 XOR 互斥或單元驗證成功！")
-             if (("bool" in history_str or "in1" in history_str or "b1" in history_str) and
-                 ("or" in history_str or "!=" in history_str or "^" in history_str)) or
-                ("in1" in g and "in2" in g)
-             else (False, "請單行讀入 in1 與 in2，轉型布林後以 XOR 邏輯輸出判斷結果！")
-         )),
+        ("5-2-5", "範例題", "範例：互斥或 XOR 純邏輯實作", 5, ("demo_xfrml", "demo_svld"), lambda g: _chk_demo(("demo_xfrml", "demo_svld"), "5-2-5")),
+        ("5-2-5", "填空題", "雙感應器 XOR 互斥檢驗", 5, ("xor_actv",), _chk_525_fill),
+        ("5-2-5", "練習題", "數值奇偶互斥判定", 5, ("num1", "num2"), _chk_525_prac),
+        ("5-2-5", "挑戰題", "APCS c461 前哨戰 XOR", 5, ("in1", "in2"), _chk_525_chal),
     ]
 
     pass_count = 0
@@ -325,13 +647,13 @@ def auto_grade_unit_5_2(env=None):
         })
 
     if total_score >= 90:
-        badge = '🏆 傳奇大師（金牌徽章 🥇）—— 徹底精通 and/or/not 複合邏輯與 XOR 互斥或，思維嚴密滴水不漏！'
+        badge = "🏆 傳奇大師（金牌徽章 🥇）—— 徹底精通 and／or／not 邏輯運算與優先級，考場零 WA！"
     elif total_score >= 80:
-        badge = '🥈 卓越冒險者（銀牌徽章 🥈）—— 表現極佳，交集聯集否定與運算優先級掌握純熟！'
+        badge = "🥈 卓越冒險者（銀牌徽章 🥈）—— 表現極佳，布林邏輯觀念清晰扎實！"
     elif total_score >= 60:
-        badge = '🥉 扎根學徒（銅牌徽章 🥉）—— 基礎已建立，請針對紅叉題目稍作微調！'
+        badge = "🥉 扎根學徒（銅牌徽章 🥉）—— 基礎已建立，請針對紅叉題目稍作微調！"
     else:
-        badge = '🌱 潛力新星 —— 請確認上方各題目是否都已按下播放鍵 ▶ 執行作答喔！'
+        badge = "🌱 潛力新星 —— 請確認上方各題目是否都已按下播放鍵 ▶ 執行作答喔！"
 
     print("=" * 72)
     print(" 📊 《PythAPCS123》單元 5-2：邏輯運算子（and, or, not） —— 自動評分報告")
@@ -351,8 +673,8 @@ def auto_grade_unit_5_2(env=None):
     print("=" * 72)
     print(" 📝 題目作答細項檢驗：")
     for lines in item_outputs:
-        for line in lines:
-            print(line)
+        for l in lines:
+            print(l)
     print("=" * 72)
 
     # 試算表姓名、學號用學生輸入原值。暱稱與 email 在本機填「本機測試」。
@@ -374,7 +696,6 @@ def auto_grade_unit_5_2(env=None):
     # --------------------------------------------------------------------------
     # 📡 雲端後台成績記錄（Google Apps Script 試算表 Webhook）
     # 欄位拆開送出。相同成績是否寫入由 Apps Script 判斷，這裡只讀回應。
-    # 鐵律：絕不產生任何本地日誌暫存檔。
     # --------------------------------------------------------------------------
     log_data = {
         "unit": "5-2",
@@ -435,7 +756,6 @@ def auto_grade_unit_5_2(env=None):
         print("\n💡 小技巧：若有題目顯示 ❌ 未通過，請回到上方對應題目的儲存格修改程式碼，")
         print("   並務必重新點擊該題的『▶ 播放鍵』執行，再回來執行此評分儲存格就可以刷新成績與紀錄囉！")
         print("=" * 72)
-
 
 # 執行評分
 auto_grade_unit_5_2()

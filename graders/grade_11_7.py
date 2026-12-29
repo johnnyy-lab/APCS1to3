@@ -24,6 +24,7 @@
 
 import sys
 import os
+import ast
 import json
 import urllib.request
 import urllib.parse
@@ -38,10 +39,6 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
-# 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
-NOTEBOOK_FILE = "PythAPCS123_11-7_tree_recursion_and_number_theory.ipynb"
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,6 +72,14 @@ def _student_value(env, names):
             parts.append(f"{name}=缺")
     return ", ".join(parts)[:80]
 
+# ------------------------------------------------------------------------------
+# 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
+# ------------------------------------------------------------------------------
+LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
+# 版次 token。Apps Script 用它確認這次送出的是現行契約。
+GRADER_VERSION = "2026-12-28"
+NOTEBOOK_FILE = "PythAPCS123_11-7_tree_recursion_and_number_theory.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -98,33 +103,87 @@ def fetch_google_account_info(env=None):
     google_name = str(env.get("google_name") or os.environ.get("GOOGLE_NAME") or "").strip() or None
     return google_email, google_name
 
-def get_submission_env():
-    """取得學員全域與執行歷史。Cell B 隔離載入時優先讀 __STUDENT_ENV__。"""
-    snapshot = globals().get("__STUDENT_ENV__")
-    if isinstance(snapshot, dict):
-        history_cells = snapshot.get("_ih", snapshot.get("In", []))
-        if not isinstance(history_cells, list):
-            history_cells = []
-        return snapshot, history_cells
-    try:
-        import IPython
-        ipython_inst = IPython.get_ipython()
-        if ipython_inst is not None:
-            user_ns = ipython_inst.user_ns
-            history_cells = getattr(ipython_inst, 'user_ns', {}).get('_ih', [])
-            return user_ns, history_cells
-    except Exception:
-        pass
-    
-    # 備用機制：若不在 IPython 環境，從呼叫棧主模組獲取
-    try:
-        import __main__
-        return __main__.__dict__, []
-    except Exception:
-        return {}, []
+
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
+    raw = env.get("_ih") or env.get("In") or []
+    if not isinstance(raw, list):
+        return []
+
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
+
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
+
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
+        try:
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
+
+
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
+
 
 
 def auto_grade_unit_11_7(env=None):
+    import io
+    import copy
+    import re
+    import inspect
+
     env = _student_env(env)
     total_score = 0
     max_score = 100
@@ -160,187 +219,682 @@ def auto_grade_unit_11_7(env=None):
 
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+    cells = _parsed_cells(env)
 
-    env, history = get_submission_env()
-    history_str = "\n".join(history)
-    history_clean = history_str.replace(" ", "").replace("\t", "")
+    def _comment_lines(src):
+        return "\n".join(
+            ln.lstrip() for ln in src.splitlines() if ln.lstrip().startswith("#")
+        )
+
+    def _is_demo_cell(cell):
+        cm = _comment_lines(cell["src"])
+        return cell["is_demo"] or "# 範例 11." in cm or "[2] Code 範例區" in cm
+
+    def _is_tagged_other(cell, own_tag):
+        cm = _comment_lines(cell["src"])
+        return any(t != own_tag and t in cm for t in ALL_TAGS)
+
+    def _find_demo_cell(pred):
+        return _latest_cell(
+            cells,
+            lambda cell: _is_demo_cell(cell) and pred(cell),
+            include_demo=True,
+        )
+
+    def _find_work_cell(own_tag, fallback_pred=None):
+        c = _latest_cell(
+            cells,
+            lambda cell: not _is_demo_cell(cell) and own_tag in _comment_lines(cell["src"]),
+        )
+        if c is not None:
+            return c
+        if fallback_pred is None:
+            return None
+        return _latest_cell(
+            cells,
+            lambda cell: not _is_demo_cell(cell)
+            and not _is_tagged_other(cell, own_tag)
+            and fallback_pred(cell),
+        )
+
+    def _func_def_node(tree, fname):
+        for n in ast.walk(tree):
+            if isinstance(n, ast.FunctionDef) and n.name == fname:
+                return n
+        return None
+
+    def _has_call(node, name):
+        if node is None:
+            return False
+        for n in ast.walk(node):
+            if isinstance(n, ast.Call):
+                if isinstance(n.func, ast.Name) and n.func.id == name:
+                    return True
+                if isinstance(n.func, ast.Attribute) and n.func.attr == name:
+                    return True
+        return False
+
+    def _is_static_false(node):
+        return isinstance(node, ast.Constant) and not bool(node.value)
+
+    def _is_static_true(node):
+        return isinstance(node, ast.Constant) and bool(node.value)
+
+    def _prune_dead_stmts(stmts):
+        out = []
+        for s in stmts:
+            if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(s, ast.If):
+                if _is_static_false(s.test):
+                    out.extend(_prune_dead_stmts(s.orelse))
+                    continue
+                if _is_static_true(s.test):
+                    out.extend(_prune_dead_stmts(s.body))
+                    continue
+                ns = copy.copy(s)
+                ns.body = _prune_dead_stmts(s.body)
+                ns.orelse = _prune_dead_stmts(s.orelse)
+                out.append(ns)
+                continue
+            if isinstance(s, ast.While):
+                if _is_static_false(s.test):
+                    out.extend(_prune_dead_stmts(s.orelse))
+                    continue
+                ns = copy.copy(s)
+                ns.body = _prune_dead_stmts(s.body)
+                ns.orelse = _prune_dead_stmts(s.orelse)
+                out.append(ns)
+                continue
+            if isinstance(s, (ast.For, ast.AsyncFor)):
+                ns = copy.copy(s)
+                ns.body = _prune_dead_stmts(s.body)
+                ns.orelse = _prune_dead_stmts(s.orelse)
+                out.append(ns)
+                continue
+            if isinstance(s, (ast.With, ast.AsyncWith)):
+                ns = copy.copy(s)
+                ns.body = _prune_dead_stmts(s.body)
+                out.append(ns)
+                continue
+            if isinstance(s, ast.Try):
+                ns = copy.copy(s)
+                ns.body = _prune_dead_stmts(s.body)
+                ns.orelse = _prune_dead_stmts(s.orelse)
+                ns.finalbody = _prune_dead_stmts(s.finalbody)
+                ns.handlers = []
+                for h in s.handlers:
+                    nh = copy.copy(h)
+                    nh.body = _prune_dead_stmts(h.body)
+                    ns.handlers.append(nh)
+                out.append(ns)
+                continue
+            out.append(s)
+        return out
+
+    def _prune_dead_tree(tree):
+        return ast.Module(body=_prune_dead_stmts(tree.body), type_ignores=[])
+
+    def _is_recursive(tree, fname):
+        fnode = _func_def_node(tree, fname)
+        if fnode is None:
+            return False
+        live_body = _prune_dead_stmts(fnode.body)
+        for stmt in live_body:
+            if _has_call(stmt, fname):
+                return True
+        return False
+
+    def _run_cell_sandbox_traced(tree, pre_ns=None, step_limit=80000):
+        buf = io.StringIO()
+        steps = [0]
+        call_counts = {}
+        seen_exc_types = set()
+
+        def _tracer(frame, event, arg):
+            if event == "line":
+                steps[0] += 1
+                if steps[0] > step_limit:
+                    raise RuntimeError("程式執行步數超過上限（可能陷入無窮迴圈）")
+            elif event == "call" and frame.f_code.co_filename == "<student>":
+                nm = frame.f_code.co_name
+                call_counts[nm] = call_counts.get(nm, 0) + 1
+            elif event == "exception" and arg:
+                seen_exc_types.add(arg[0])
+            return _tracer
+
+        old_stdout = sys.stdout
+        old_stdin = sys.stdin
+        old_trace = sys.gettrace()
+        ns = {"__name__": "__main__"}
+        if pre_ns:
+            ns.update(copy.deepcopy(pre_ns))
+        sys.stdout = buf
+        sys.stdin = io.StringIO("")
+        try:
+            code_obj = compile(copy.deepcopy(tree), "<student>", "exec")
+            sys.settrace(_tracer)
+            exec(code_obj, ns)
+            return True, ns, buf.getvalue(), "", steps[0], call_counts, seen_exc_types
+        except RecursionError:
+            seen_exc_types.add(RecursionError)
+            return False, {}, buf.getvalue(), "超出遞迴深度上限", steps[0], call_counts, seen_exc_types
+        except Exception as exc:
+            return False, {}, buf.getvalue(), f"{type(exc).__name__}: {exc}", steps[0], call_counts, seen_exc_types
+        finally:
+            sys.settrace(old_trace)
+            sys.stdout = old_stdout
+            sys.stdin = old_stdin
+
+    def _call_fn_traced(fn, *args, step_limit=80000, **kwargs):
+        buf = io.StringIO()
+        steps = [0]
+        call_counts = {}
+
+        def _tracer(frame, event, arg):
+            if event == "line":
+                steps[0] += 1
+                if steps[0] > step_limit:
+                    raise RuntimeError("函數執行步數超過上限（可能陷入無窮迴圈）")
+            elif event == "call" and frame.f_code.co_filename == "<student>":
+                nm = frame.f_code.co_name
+                call_counts[nm] = call_counts.get(nm, 0) + 1
+            return _tracer
+
+        old_stdout = sys.stdout
+        old_trace = sys.gettrace()
+        sys.stdout = buf
+        try:
+            sys.settrace(_tracer)
+            ret = fn(*args, **kwargs)
+            return True, ret, buf.getvalue(), "", call_counts
+        except RecursionError:
+            return False, None, buf.getvalue(), "超出遞迴深度上限", call_counts
+        except Exception as exc:
+            return False, None, buf.getvalue(), f"{type(exc).__name__}: {exc}", call_counts
+        finally:
+            sys.settrace(old_trace)
+            sys.stdout = old_stdout
+
+    def _has_ast_type(node, types):
+        if node is None:
+            return False
+        return any(isinstance(n, types) for n in ast.walk(node))
+
+    def _nonempty_lines(out):
+        return [ln.strip() for ln in out.splitlines() if ln.strip()]
+
+    def _run_cell_sandbox(tree, pre_ns=None, step_limit=80000):
+        buf = io.StringIO()
+        steps = [0]
+
+        def _tracer(frame, event, arg):
+            if event == "line":
+                steps[0] += 1
+                if steps[0] > step_limit:
+                    raise RuntimeError("程式執行步數超過上限（可能陷入無窮迴圈）")
+            return _tracer
+
+        old_stdout = sys.stdout
+        old_stdin = sys.stdin
+        old_trace = sys.gettrace()
+        ns = {"__name__": "__main__"}
+        if pre_ns:
+            ns.update(copy.deepcopy(pre_ns))
+        sys.stdout = buf
+        sys.stdin = io.StringIO("")
+        try:
+            code_obj = compile(copy.deepcopy(tree), "<student>", "exec")
+            sys.settrace(_tracer)
+            exec(code_obj, ns)
+            return True, ns, buf.getvalue(), ""
+        except RecursionError:
+            return False, {}, buf.getvalue(), "超出遞迴深度上限"
+        except Exception as exc:
+            return False, {}, buf.getvalue(), f"{type(exc).__name__}: {exc}"
+        finally:
+            sys.settrace(old_trace)
+            sys.stdout = old_stdout
+            sys.stdin = old_stdin
+
+    def _call_fn(fn, *args, step_limit=80000, **kwargs):
+        buf = io.StringIO()
+        steps = [0]
+
+        def _tracer(frame, event, arg):
+            if event == "line":
+                steps[0] += 1
+                if steps[0] > step_limit:
+                    raise RuntimeError("函數執行步數超過上限（可能陷入無窮迴圈）")
+            return _tracer
+
+        old_stdout = sys.stdout
+        old_trace = sys.gettrace()
+        sys.stdout = buf
+        try:
+            sys.settrace(_tracer)
+            ret = fn(*args, **kwargs)
+            return True, ret, buf.getvalue(), ""
+        except RecursionError:
+            return False, None, buf.getvalue(), "超出遞迴深度上限"
+        except Exception as exc:
+            return False, None, buf.getvalue(), f"{type(exc).__name__}: {exc}"
+        finally:
+            sys.settrace(old_trace)
+            sys.stdout = old_stdout
+
+    ALL_TAGS = (
+        "# [3] Code 填空題 11.7.1",
+        "# [4] Code 練習題 11.7.1",
+        "# [5] Code 挑戰題 11.7.1",
+        "# [3] Code 填空題 11.7.2",
+        "# [4] Code 練習題 11.7.2",
+        "# [5] Code 挑戰題 11.7.2",
+        "# [3] Code 填空題 11.7.3",
+        "# [4] Code 練習題 11.7.3",
+        "# [5] Code 挑戰題 11.7.3",
+        "# [3] Code 填空題 11.7.4",
+        "# [4] Code 練習題 11.7.4",
+        "# [5] Code 挑戰題 11.7.4",
+        "# [3] Code 填空題 11.7.5",
+        "# [4] Code 練習題 11.7.5",
+        "# [5] Code 挑戰題 11.7.5",
+        "# [3] Code 填空題 11.7.6",
+        "# [4] Code 練習題 11.7.6",
+        "# [5] Code 挑戰題 11.7.6",
+    )
+
+    def _chk_1171_demo():
+        c = _find_demo_cell(lambda x: "tree_explore" in x["top_names"])
+        if c is None:
+            return False, "請執行 11-7-1 範例格"
+        ok, _ns, out, err = _run_cell_sandbox(c["tree"])
+        if ok and "根節點-左-左" in out and "探索圓滿結束" in out:
+            return True, "11-7-1 範例已執行通過！"
+        return False, f"範例執行結果不符預期（{err}）"
+
+    def _chk_1171_fill():
+        c = _find_work_cell("# [3] Code 填空題 11.7.1", lambda x: "count_leaves" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-7-1 填空題作答（count_leaves）"
+        if not _is_recursive(c["tree"], "count_leaves"):
+            return False, "count_leaves 必須遞迴呼叫自己"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("count_leaves")) or ns.get("lvs_cnt") != 8:
+            return False, f"請補齊 1 與 depth - 1（{err or ns.get('lvs_cnt')}）"
+        for d, exp in ((0, 1), (1, 2), (4, 16)):
+            ok2, ret, _o, _e, cc2 = _call_fn_traced(ns["count_leaves"], d)
+            if not ok2 or ret != exp or (d == 4 and cc2.get("count_leaves", 0) < 10):
+                return False, f"count_leaves({d}) 應遞迴回傳 {exp}"
+        return True, "11-7-1 填空通過！"
+
+    def _chk_1171_prac():
+        c = _find_work_cell("# [4] Code 練習題 11.7.1", lambda x: "branch_shapes" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-7-1 練習題作答（branch_shapes）"
+        if not _is_recursive(c["tree"], "branch_shapes"):
+            return False, "branch_shapes 必須遞迴呼叫自己"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("branch_shapes")):
+            return False, f"執行錯誤：{err}"
+        for n, exp in ((0, "#"), (1, "[#|#]"), (2, "[[#|#]|[#|#]]")):
+            ok2, _r, o2, _e, cc2 = _call_fn_traced(ns["branch_shapes"], n)
+            if not ok2 or o2.strip() != exp or (n == 2 and cc2.get("branch_shapes", 0) < 5):
+                return False, f"branch_shapes({n}) 應遞迴輸出 {exp!r}"
+        return True, "11-7-1 練習通過！"
+
+    def _chk_1171_chal():
+        c = _find_work_cell("# [5] Code 挑戰題 11.7.1", lambda x: "tree_coins" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-7-1 挑戰題作答（tree_coins）"
+        if not _is_recursive(c["tree"], "tree_coins"):
+            return False, "tree_coins 必須遞迴呼叫自己"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("tree_coins")):
+            return False, f"執行錯誤：{err}"
+        for lv, exp in ((1, 5), (2, 12), (3, 27), (4, 58)):
+            ok2, ret, _o, _e, cc2 = _call_fn_traced(ns["tree_coins"], lv)
+            if not ok2 or ret != exp or (lv == 3 and cc2.get("tree_coins", 0) < 5):
+                return False, f"tree_coins({lv}) 應遞迴回傳 {exp}"
+        return True, "11-7-1 挑戰通過！"
+
+    def _chk_1172_demo():
+        c = _find_demo_cell(lambda x: "demo_fib" in x["top_names"])
+        if c is None:
+            return False, "請執行 11-7-2 範例格"
+        ok, _ns, out, err = _run_cell_sandbox(c["tree"])
+        if ok and "F(7) = 13" in out:
+            return True, "11-7-2 範例已執行通過！"
+        return False, f"範例執行結果不符預期（{err}）"
+
+    def _chk_1172_fill():
+        c = _find_work_cell("# [3] Code 填空題 11.7.2", lambda x: "get_fib" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-7-2 填空題作答（get_fib）"
+        if not _is_recursive(c["tree"], "get_fib"):
+            return False, "get_fib 必須遞迴呼叫自己"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("get_fib")):
+            return False, f"執行錯誤：{err}"
+        for n, exp in ((0, 0), (1, 1), (6, 8), (8, 21)):
+            ok2, ret, _o, _e, cc2 = _call_fn_traced(ns["get_fib"], n)
+            if not ok2 or ret != exp or (n == 6 and cc2.get("get_fib", 0) < 10):
+                return False, f"get_fib({n}) 應遞迴回傳 {exp}"
+        return True, "11-7-2 填空通過！"
+
+    def _chk_1172_prac():
+        c = _find_work_cell("# [4] Code 練習題 11.7.2", lambda x: "trib" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-7-2 練習題作答（trib）"
+        if not _is_recursive(c["tree"], "trib"):
+            return False, "trib 必須遞迴呼叫自己"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("trib")):
+            return False, f"執行錯誤：{err}"
+        for n, exp in ((0, 0), (1, 1), (2, 1), (3, 2), (4, 4), (5, 7), (6, 13)):
+            ok2, ret, _o, _e, cc2 = _call_fn_traced(ns["trib"], n)
+            if not ok2 or ret != exp or (n == 5 and cc2.get("trib", 0) < 7):
+                return False, f"trib({n}) 應遞迴回傳 {exp}"
+        return True, "11-7-2 練習通過！"
+
+    def _chk_1172_chal():
+        c = _find_work_cell("# [5] Code 挑戰題 11.7.2", lambda x: "count_stair_ways" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-7-2 挑戰題作答（count_stair_ways）"
+        if not _is_recursive(c["tree"], "count_stair_ways"):
+            return False, "count_stair_ways 必須遞迴呼叫自己"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("count_stair_ways")):
+            return False, f"執行錯誤：{err}"
+        for n, exp in ((1, 1), (2, 2), (3, 3), (4, 5), (5, 8), (6, 13)):
+            ok2, ret, _o, _e, cc2 = _call_fn_traced(ns["count_stair_ways"], n)
+            if not ok2 or ret != exp or (n == 5 and cc2.get("count_stair_ways", 0) < 7):
+                return False, f"count_stair_ways({n}) 應遞迴回傳 {exp}"
+        return True, "11-7-2 挑戰通過！"
+
+    def _chk_1173_demo():
+        c = _find_demo_cell(lambda x: "demo_slow_fib" in x["top_names"] and "demo_fast_loop_fib" in x["top_names"])
+        if c is None:
+            return False, "請執行 11-7-3 範例格"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"], step_limit=300000)
+        if ok and ns.get("demo_ans50") == 12586269025:
+            return True, "11-7-3 範例已執行通過！"
+        return False, f"範例執行結果不符預期（{err}）"
+
+    def _chk_1173_fill():
+        c = _find_work_cell("# [3] Code 填空題 11.7.3", lambda x: "memo_fib" in x["top_names"] and "memo" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-7-3 填空題作答（memo_fib / memo）"
+        if not _is_recursive(c["tree"], "memo_fib"):
+            return False, "memo_fib 必須遞迴呼叫自己"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"], step_limit=200000)
+        if not ok or not callable(ns.get("memo_fib")) or not isinstance(ns.get("memo"), dict):
+            return False, f"執行錯誤：{err}"
+        if ns.get("memo_ans") != 6765 or ns.get("cll_cnt_mm", 9999) > 60:
+            return False, f"memo_fib(20) 應得 6765 且呼叫次數 <= 60（目前：{ns.get('cll_cnt_mm')}）"
+        ok2, r2, _o2, _e2 = _call_fn(ns["memo_fib"], 30)
+        if not (ok2 and r2 == 832040 and 30 in ns["memo"]):
+            return False, "memo_fib(30) 應回傳 832040 並寫入 memo[30]"
+        ok3, r3, _o3, _e3, cc3 = _call_fn_traced(ns["memo_fib"], 35)
+        cnt3 = cc3.get("memo_fib", 0)
+        if ok3 and r3 == 9227465 and 35 in ns["memo"] and 2 <= cnt3 <= 75:
+            return True, "11-7-3 填空通過！"
+        return False, f"memo_fib(35) 應真實記憶化遞迴回傳 9227465（目前呼叫次數：{cnt3}）"
+
+    def _chk_1173_prac():
+        c = _find_work_cell("# [4] Code 練習題 11.7.3", lambda x: "count_target_calls" in x["top_names"] and "target_hit" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-7-3 練習題作答（count_target_calls / target_hit）"
+        if not _is_recursive(c["tree"], "count_target_calls"):
+            return False, "count_target_calls 必須遞迴呼叫自己"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("count_target_calls")):
+            return False, f"執行錯誤：{err}"
+        ns["target_hit"] = 0
+        _call_fn(ns["count_target_calls"], 5, 2)
+        if ns.get("target_hit") != 3:
+            return False, "計算 F(5) 時 F(2) 應被呼叫 3 次"
+        ns["target_hit"] = 0
+        _ok2, _r2, _o2, _e2, cc2 = _call_fn_traced(ns["count_target_calls"], 6, 2)
+        if ns.get("target_hit") == 5 and cc2.get("count_target_calls", 0) >= 15:
+            return True, "11-7-3 練習通過！"
+        return False, "計算 F(6) 時 F(2) 應被遞迴呼叫 5 次"
+
+    def _chk_1173_chal():
+        c = _find_work_cell("# [5] Code 挑戰題 11.7.3", lambda x: "slow_fib" in x["top_names"] and "memo_fib" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-7-3 挑戰題作答（slow_fib / memo_fib）"
+        if not _is_recursive(c["tree"], "slow_fib") or not _is_recursive(c["tree"], "memo_fib"):
+            return False, "slow_fib 與 memo_fib 皆必須為遞迴函數"
+        ok, ns, out, err = _run_cell_sandbox(c["tree"], step_limit=3000000)
+        if not ok or not callable(ns.get("slow_fib")) or not callable(ns.get("memo_fib")):
+            return False, f"執行錯誤：{err}"
+        ok1, r1, _o1, _e1, cc1 = _call_fn_traced(ns["slow_fib"], 10)
+        ok2, r2, _o2, _e2 = _call_fn(ns["memo_fib"], 25)
+        ok3, r3, _o3, _e3, cc3 = _call_fn_traced(ns["memo_fib"], 40)
+        if ok1 and ok2 and ok3 and r1 == 55 and cc1.get("slow_fib", 0) >= 50 and r2 == 75025 and "75025" in out and r3 == 102334155 and 10 <= cc3.get("memo_fib", 0) <= 100:
+            return True, "11-7-3 挑戰通過！"
+        return False, "請確認 slow_fib 為樸素遞迴、memo_fib 為記憶化遞迴（n=40 呼叫 <=100 次）並印出對比報表"
+
+    def _chk_1174_demo():
+        c = _find_demo_cell(lambda x: "demo_gcd" in x["top_names"] and "demo_lcm" in x["top_names"])
+        if c is None:
+            return False, "請執行 11-7-4 範例格"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if ok and ns.get("demo_agcd") == 6 and ns.get("demo_alcm") == 36:
+            return True, "11-7-4 範例已執行通過！"
+        return False, f"範例執行結果不符預期（{err}）"
+
+    def _chk_1174_fill():
+        c = _find_work_cell("# [3] Code 填空題 11.7.4", lambda x: "fast_gcd" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-7-4 填空題作答（fast_gcd）"
+        if not _is_recursive(c["tree"], "fast_gcd"):
+            return False, "fast_gcd 必須遞迴呼叫自己"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("fast_gcd")):
+            return False, f"執行錯誤：{err}"
+        for args, exp in (((54, 24), 6), ((17, 13), 1), ((48, 18), 6), ((0, 9), 9)):
+            ok2, ret, _o, _e, cc2 = _call_fn_traced(ns["fast_gcd"], *args)
+            if not ok2 or ret != exp or (args == (54, 24) and cc2.get("fast_gcd", 0) < 3):
+                return False, f"fast_gcd{args} 應遞迴回傳 {exp}"
+        return True, "11-7-4 填空通過！"
+
+    def _chk_1174_prac():
+        c = _find_work_cell("# [4] Code 練習題 11.7.4", lambda x: "simplify_fraction" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-7-4 練習題作答（simplify_fraction）"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("simplify_fraction")):
+            return False, f"執行錯誤：{err}"
+        for args, exp in (((18, 24), "3/4"), ((35, 7), "5"), ((12, 18), "2/3"), ((7, 13), "7/13"), ((10, 10), "1")):
+            ok2, ret, _o, _e = _call_fn(ns["simplify_fraction"], *args)
+            if not ok2 or ret != exp:
+                return False, f"simplify_fraction{args} 應回傳字串 {exp!r}"
+        return True, "11-7-4 練習通過！"
+
+    def _chk_1174_chal():
+        c = _find_work_cell("# [5] Code 挑戰題 11.7.4", lambda x: "gcd_three" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-7-4 挑戰題作答（gcd_three）"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("gcd_three")):
+            return False, f"執行錯誤：{err}"
+        for args, exp in (((24, 36, 60), 12), ((15, 25, 35), 5), ((7, 11, 13), 1), ((48, 18, 30), 6)):
+            ok2, ret, _o, _e = _call_fn(ns["gcd_three"], *args)
+            if not ok2 or ret != exp:
+                return False, f"gcd_three{args} 應回傳 {exp}"
+        return True, "11-7-4 挑戰通過！"
+
+    def _chk_1175_demo():
+        c = _find_demo_cell(lambda x: "demo_fast_power" in x["top_names"])
+        if c is None:
+            return False, "請執行 11-7-5 範例格"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if ok and ns.get("demo_apow") == 65536 and ns.get("demo_aodd") == 1594323:
+            return True, "11-7-5 範例已執行通過！"
+        return False, f"範例執行結果不符預期（{err}）"
+
+    def _chk_1175_fill():
+        c = _find_work_cell("# [3] Code 填空題 11.7.5", lambda x: "rec_pow" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-7-5 填空題作答（rec_pow）"
+        if not _is_recursive(c["tree"], "rec_pow"):
+            return False, "rec_pow 必須遞迴呼叫自己"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("rec_pow")):
+            return False, f"執行錯誤：{err}"
+        for args, exp in (((5, 4), 625), ((2, 10), 1024), ((3, 0), 1), ((2, 20), 1048576)):
+            ok2, ret, _o, _e, cc2 = _call_fn_traced(ns["rec_pow"], *args)
+            if not ok2 or ret != exp or (args == (2, 20) and cc2.get("rec_pow", 0) < 5):
+                return False, f"rec_pow{args} 應遞迴回傳 {exp}"
+        return True, "11-7-5 填空通過！"
+
+    def _chk_1175_prac():
+        c = _find_work_cell("# [4] Code 練習題 11.7.5", lambda x: "modular_pow" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-7-5 練習題作答（modular_pow）"
+        if not _is_recursive(c["tree"], "modular_pow"):
+            return False, "modular_pow 必須遞迴呼叫自己"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("modular_pow")):
+            return False, f"執行錯誤：{err}"
+        big_exp = 10 ** 9
+        big_mod = 1000000007
+        for args, exp in (((2, 10, 1000), 24), ((3, 7, 100), 87), ((2, 0, 1000), 1), ((2, big_exp, big_mod), pow(2, big_exp, big_mod))):
+            ok2, ret, _o, err2, cc2 = _call_fn_traced(ns["modular_pow"], *args)
+            if not ok2 or ret != exp or (args[1] == big_exp and cc2.get("modular_pow", 0) < 25):
+                return False, f"modular_pow{args} 失敗（需 O(log b) 遞迴快速冪）：{err2 or ret}"
+        return True, "11-7-5 練習通過！"
+
+    def _chk_1175_chal():
+        c = _find_work_cell("# [5] Code 挑戰題 11.7.5", lambda x: _has_ast_type(x["tree"], (ast.For, ast.While)) and "100" in x["unparsed"] and "2" in x["unparsed"])
+        if c is None:
+            return False, "尚未找到 11-7-5 挑戰題作答（需對比迴圈累乘與遞迴快速冪計算 2^100）"
+        live = _prune_dead_tree(c["tree"])
+        has_live_loop = _has_ast_type(live, (ast.For, ast.While)) or any(
+            isinstance(n, ast.FunctionDef)
+            and not _is_recursive(c["tree"], n.name)
+            and _has_ast_type(ast.Module(body=_prune_dead_stmts(n.body), type_ignores=[]), (ast.For, ast.While))
+            for n in ast.walk(c["tree"])
+        )
+        if not has_live_loop:
+            return False, "請包含實際的傳統迴圈累乘"
+        rec_names = {n.name for n in ast.walk(c["tree"]) if isinstance(n, ast.FunctionDef) and _is_recursive(c["tree"], n.name)}
+        if not rec_names:
+            return False, "請包含遞迴版快速冪函數進行對比"
+        ok, _ns, out, err, steps, cell_cc, _exc = _run_cell_sandbox_traced(c["tree"])
+        if not ok:
+            return False, f"執行錯誤：{err}"
+        if steps < 100 or not any(cell_cc.get(nm, 0) >= 6 for nm in rec_names):
+            return False, "請確實執行 100 次迴圈累乘並呼叫遞迴快速冪函數（不可放空迴圈或死碼）"
+        if "1267650600228229401496703205376" in out or ("100" in out and re.search(r"\b(?:[6-9]|1[0-5])\b", out)):
+            return True, "11-7-5 挑戰通過！"
+        return False, "請印出 2^100 的計算結果或兩者乘法次數對比"
+
+    def _chk_1176_demo():
+        c = _find_demo_cell(lambda x: "demo_factorial_loop" in x["top_names"] and "demo_factorial_rec" in x["top_names"])
+        if c is None:
+            return False, "請執行 11-7-6 範例格"
+        ok, _ns, out, err = _run_cell_sandbox(c["tree"])
+        if ok and "720" in out:
+            return True, "11-7-6 範例已執行通過！"
+        return False, f"範例執行結果不符預期（{err}）"
+
+    def _chk_1176_fill():
+        c = _find_work_cell("# [3] Code 填空題 11.7.6", lambda x: "square_sum_loop" in x["top_names"] and "square_sum_rec" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-7-6 填空題作答（square_sum_loop / square_sum_rec）"
+        lnode = _func_def_node(c["tree"], "square_sum_loop")
+        live_loop = ast.Module(body=_prune_dead_stmts(lnode.body), type_ignores=[]) if lnode is not None else None
+        if live_loop is None or not _has_ast_type(live_loop, (ast.For, ast.While)):
+            return False, "square_sum_loop 必須使用迴圈實作"
+        if not _is_recursive(c["tree"], "square_sum_rec"):
+            return False, "square_sum_rec 必須遞迴呼叫自己"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok:
+            return False, f"執行錯誤：{err}"
+        for n, exp in ((3, 14), (5, 55), (0, 0)):
+            ok1, r1, _o1, _e1 = _call_fn(ns["square_sum_loop"], n)
+            ok2, r2, _o2, _e2, cc2 = _call_fn_traced(ns["square_sum_rec"], n)
+            if not (ok1 and ok2 and r1 == exp and r2 == exp and (n != 5 or cc2.get("square_sum_rec", 0) >= 5)):
+                return False, f"n={n} 時兩者皆應回傳 {exp} 且 square_sum_rec 為真實遞迴"
+        return True, "11-7-6 填空通過！"
+
+    def _chk_1176_prac():
+        c = _find_work_cell("# [4] Code 練習題 11.7.6", lambda x: "count_steps_loop" in x["top_names"] and "count_steps_rec" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-7-6 練習題作答（count_steps_loop / count_steps_rec）"
+        lnode = _func_def_node(c["tree"], "count_steps_loop")
+        live_loop = ast.Module(body=_prune_dead_stmts(lnode.body), type_ignores=[]) if lnode is not None else None
+        if live_loop is None or not _has_ast_type(live_loop, (ast.For, ast.While)):
+            return False, "count_steps_loop 必須使用迴圈實作"
+        if not _is_recursive(c["tree"], "count_steps_rec"):
+            return False, "count_steps_rec 必須遞迴呼叫自己"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok:
+            return False, f"執行錯誤：{err}"
+        for n, exp in ((16, 4), (100, 6), (1, 0), (2, 1)):
+            ok1, r1, _o1, _e1 = _call_fn(ns["count_steps_loop"], n)
+            ok2, r2, _o2, _e2, cc2 = _call_fn_traced(ns["count_steps_rec"], n)
+            if not (ok1 and ok2 and r1 == exp and r2 == exp and (n != 100 or cc2.get("count_steps_rec", 0) >= 6)):
+                return False, f"n={n} 時兩者折半次數皆應為 {exp} 且 count_steps_rec 為真實遞迴"
+        return True, "11-7-6 練習通過！"
+
+    def _chk_1176_chal():
+        c = _find_work_cell("# [5] Code 挑戰題 11.7.6", lambda x: "algorithm_advisor" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-7-6 挑戰題作答（algorithm_advisor）"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("algorithm_advisor")):
+            return False, f"執行錯誤：{err}"
+        for args, kw in (
+            (("linear", 2000), "迴圈"),
+            (("linear", 100), "迴圈"),
+            (("tree", 10), "遞迴"),
+            (("divide_and_conquer", 100000), "遞迴"),
+        ):
+            ok2, ret, _o, _e = _call_fn(ns["algorithm_advisor"], *args)
+            if not ok2 or kw not in str(ret):
+                return False, f"algorithm_advisor{args} 回傳建議應包含「{kw}」"
+        return True, "11-7-6 挑戰通過！"
 
     test_cases = [
-        # ----------------------------------------------------------------------
-        # 11-7-1 雙分支遞迴：一分二的展開樹 (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("11-7-1", "填空題", "二元樹葉節點計數 count_leaves(depth)", 5, ("count_leaves",),
-         lambda g: (
-             (True, "count_leaves 雙分支填空正確！")
-             if (callable(g.get("count_leaves")) and g.get("count_leaves")(3) == 8) or
-                ("2 * count_leaves" in history_str or "count_leaves(depth - 1) + count_leaves" in history_str)
-             else (False, "請完成 count_leaves：depth == 0 回傳 1，否則分支呼叫兩側子樹！")
-         )),
-
-        ("11-7-1", "練習題", "雙分支印出符號樹 branch_shapes(n)", 6, ("branch_shapes",),
-         lambda g: (
-             (True, "branch_shapes 符號樹實作正確！")
-             if (callable(g.get("branch_shapes"))) or
-                ("branch_shapes" in history_str)
-             else (False, "請定義 branch_shapes 展開雙分支結構並印出分支型態！")
-         )),
-
-        ("11-7-1", "挑戰題", "雙分支金幣累加樹 tree_coins(level)", 6, ("tree_coins",),
-         lambda g: (
-             (True, "tree_coins 金幣累加樹正確！")
-             if (callable(g.get("tree_coins")) and g.get("tree_coins")(3) == 7) or
-                ("tree_coins" in history_str and "2 *" in history_str)
-             else (False, "請實作 tree_coins：level == 1 回傳 1，其餘回傳 1 + 2 * tree_coins(level - 1)！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 11-7-2 經典費氏數列與爬樓梯 (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("11-7-2", "填空題", "經典費氏數列 get_fib(n) 雙遞迴呼叫", 5, ("fib_val", "get_fib"),
-         lambda g: (
-             (True, "get_fib 費氏數列填空正確！")
-             if (callable(g.get("get_fib")) and g.get("get_fib")(6) == 8) or
-                (g.get("fib_val") == 8) or
-                ("get_fib(n - 1) + get_fib(n - 2)" in history_str)
-             else (False, "請在 get_fib 填入 get_fib(n - 1) + get_fib(n - 2)！")
-         )),
-
-        ("11-7-2", "練習題", "三分支變形數列 trib(n)", 6, ("trib",),
-         lambda g: (
-             (True, "trib 三分支變形數列實作正確！")
-             if (callable(g.get("trib")) and g.get("trib")(4) == 7) or
-                ("trib" in history_str and "trib(n - 1) + trib(n - 2) + trib(n - 3)" in history_str)
-             else (False, "請定義 trib 遞迴加總前三項 trib(n-1) + trib(n-2) + trib(n-3)！")
-         )),
-
-        ("11-7-2", "挑戰題", "爬樓梯問題遞迴解 count_stair_ways(n)", 6, ("count_stair_ways",),
-         lambda g: (
-             (True, "count_stair_ways 爬樓梯遞迴正確！")
-             if (callable(g.get("count_stair_ways")) and g.get("count_stair_ways")(4) == 5) or
-                ("count_stair_ways" in history_str)
-             else (False, "請定義 count_stair_ways：n == 1 回傳 1，n == 2 回傳 2，其餘兩項相加！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 11-7-3 重疊子問題與記憶化查表 Memoization (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("11-7-3", "填空題", "記憶化查表消除重複計算 memo_fib(n, memo)", 5, ("memo_fib",),
-         lambda g: (
-             (True, "memo_fib 記憶化填空正確！")
-             if (callable(g.get("memo_fib"))) or
-                ("if n in memo:" in history_str or "memo[n] = " in history_str)
-             else (False, "請在 memo_fib 檢查若 n in memo 則直接回傳，否則算完存入 memo！")
-         )),
-
-        ("11-7-3", "練習題", "統計特定數值被重複計算次數 count_target_calls", 6, ("count_target_calls",),
-         lambda g: (
-             (True, "count_target_calls 重複呼叫統計正確！")
-             if (callable(g.get("count_target_calls"))) or
-                ("count_target_calls" in history_str and "target" in history_str)
-             else (False, "請定義 count_target_calls 統計指定值在遞迴樹中出現的次數！")
-         )),
-
-        ("11-7-3", "挑戰題", "極限對抗：樸素費氏 vs 記憶化查表效能評比", 6, (),
-         lambda g: (
-             (True, "記憶化極限對抗實驗完成！")
-             if ("memo" in history_str and "fib" in history_str) or
-                ("time" in history_str or "call_count" in history_str)
-             else (False, "請比較 slow_fib 與 memo_fib 計算大數時的呼叫次數與速度差異！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 11-7-4 歐幾里得輾轉相除法 GCD (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("11-7-4", "填空題", "輾轉相除法求最大公因數 fast_gcd(a, b)", 5, ("fast_gcd",),
-         lambda g: (
-             (True, "fast_gcd 輾轉相除填空正確！")
-             if (callable(g.get("fast_gcd")) and g.get("fast_gcd")(48, 18) == 6) or
-                ("fast_gcd(b, a % b)" in history_str)
-             else (False, "請在 fast_gcd 填入 fast_gcd(b, a % b) 遞迴求公因數！")
-         )),
-
-        ("11-7-4", "練習題", "分數約分化簡器 simplify_fraction(num, den)", 6, ("simplify_fraction",),
-         lambda g: (
-             (True, "simplify_fraction 分數約分實作正確！")
-             if (callable(g.get("simplify_fraction")) and g.get("simplify_fraction")(12, 18) == (2, 3)) or
-                ("simplify_fraction" in history_str and "// g" in history_str)
-             else (False, "請使用 gcd 求出最大公因數 g 並回傳 (num // g, den // g)！")
-         )),
-
-        ("11-7-4", "挑戰題", "三個整數的最大公因數 gcd_three(a, b, c)", 6, ("gcd_three",),
-         lambda g: (
-             (True, "gcd_three 三數最大公因數正確！")
-             if (callable(g.get("gcd_three")) and g.get("gcd_three")(24, 36, 60) == 12) or
-                ("gcd_three" in history_str and "fast_gcd" in history_str)
-             else (False, "請運用結合律實作 gcd_three(a, b, c) = gcd(gcd(a, b), c)！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 11-7-5 快速冪運算遞迴版 (Fast Power) (共 16 分: 5 + 6 + 5)
-        # ----------------------------------------------------------------------
-        ("11-7-5", "填空題", "遞迴快速冪折半平方 rec_pow(base, exp)", 5, ("rec_pow",),
-         lambda g: (
-             (True, "rec_pow 快速冪填空正確！")
-             if (callable(g.get("rec_pow")) and g.get("rec_pow")(2, 10) == 1024) or
-                ("rec_pow(base, exp // 2)" in history_str and "half * half" in history_str)
-             else (False, "請在 rec_pow 計算 half = rec_pow(base, exp // 2) 並依奇偶平方！")
-         )),
-
-        ("11-7-5", "練習題", "取模快速冪運算 modular_pow(base, exp, mod)", 6, ("modular_pow",),
-         lambda g: (
-             (True, "modular_pow 取模快速冪正確！")
-             if (callable(g.get("modular_pow")) and g.get("modular_pow")(2, 10, 1000) == 24) or
-                ("modular_pow" in history_str and "% mod" in history_str)
-             else (False, "請定義 modular_pow 在每次乘法後皆 % mod，防止大數溢位！")
-         )),
-
-        ("11-7-5", "挑戰題", "快速冪與樸素累乘運算次數與耗時對比", 5, (),
-         lambda g: (
-             (True, "快速冪對比實驗挑戰成功！")
-             if ("rec_pow" in history_str or "power" in history_str) and ("//" in history_str or "time" in history_str)
-             else (False, "請對比 2^100 在迴圈 100 次乘法 vs 快速冪 7 次乘法之巨大落差！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 11-7-6 遞迴與迴圈選型思維 (共 16 分: 5 + 6 + 5)
-        # ----------------------------------------------------------------------
-        ("11-7-6", "填空題", "平方和選型對比 square_sum_loop 與 square_sum_rec", 5, ("square_sum_loop", "square_sum_rec"),
-         lambda g: (
-             (True, "平方和雙模式選型填空正確！")
-             if (callable(g.get("square_sum_loop")) and callable(g.get("square_sum_rec"))) or
-                ("square_sum_loop" in history_str and "square_sum_rec" in history_str)
-             else (False, "請分別完成迴圈版與遞迴版平方和函數實作！")
-         )),
-
-        ("11-7-6", "練習題", "二分折半步數計算器 count_steps_loop 與 count_steps_rec", 6, ("count_steps_loop", "count_steps_rec"),
-         lambda g: (
-             (True, "折半查詢步數計算實作正確！")
-             if (callable(g.get("count_steps_loop")) or callable(g.get("count_steps_rec"))) or
-                ("count_steps" in history_str and "// 2" in history_str)
-             else (False, "請實作折半次數計算器，計算長度 N 降至 1 的次數！")
-         )),
-
-        ("11-7-6", "挑戰題", "演算法選型診斷器 algorithm_advisor", 5, ("algorithm_advisor",),
-         lambda g: (
-             (True, "algorithm_advisor 選型診斷器正確！")
-             if (callable(g.get("algorithm_advisor"))) or
-                ("algorithm_advisor" in history_str and "RECURSION" in history_str or "LOOP" in history_str)
-             else (False, "請定義 algorithm_advisor 依問題類型與資料規模給出適當演算法建議！")
-         ))
+        ("11-7-1", "範例題", "雙分支展開樹 tree_explore", 5, _chk_1171_demo, "請執行 11-7-1 範例格", ("tree_explore",)),
+        ("11-7-1", "填空題", "二元樹葉節點 count_leaves", 5, _chk_1171_fill, "填入 1 與 depth - 1", ("lvs_cnt",)),
+        ("11-7-1", "練習題", "對稱符號樹 branch_shapes", 5, _chk_1171_prac, "遞迴印出 [[#|#]|[#|#]]", ("branch_shapes",)),
+        ("11-7-1", "挑戰題", "金幣累加樹 tree_coins", 5, _chk_1171_chal, "level==1 回傳 5 否則 level+2*子樹", ("tree_coins",)),
+        ("11-7-2", "範例題", "樸素費氏數列 demo_fib", 4, _chk_1172_demo, "請執行 11-7-2 範例格", ("demo_fib",)),
+        ("11-7-2", "填空題", "經典費氏數列 get_fib", 4, _chk_1172_fill, "填入 0、1 與 n - 2", ("fib_val",)),
+        ("11-7-2", "練習題", "三分支變形數列 trib", 4, _chk_1172_prac, "回傳前三項總和", ("trib",)),
+        ("11-7-2", "挑戰題", "爬樓梯遞迴 count_stair_ways", 4, _chk_1172_chal, "n==1 回傳 1, n==2 回傳 2", ("count_stair_ways",)),
+        ("11-7-3", "範例題", "呼叫次數爆炸對照範例", 4, _chk_1173_demo, "請執行 11-7-3 範例格", ("demo_ans50",)),
+        ("11-7-3", "填空題", "記憶化查表 memo_fib", 4, _chk_1173_fill, "填入 n 與 fib_val", ("cll_cnt_mm",)),
+        ("11-7-3", "練習題", "重複呼叫統計 count_target_calls", 4, _chk_1173_prac, "統計計算 F(n) 時 F(target) 次數", ("target_hit",)),
+        ("11-7-3", "挑戰題", "樸素 vs 記憶化效能對比", 4, _chk_1173_chal, "對比 slow_fib 與 memo_fib(25)", ("memo_fib",)),
+        ("11-7-4", "範例題", "歐幾里得輾轉相除 demo_gcd", 4, _chk_1174_demo, "請執行 11-7-4 範例格", ("demo_agcd",)),
+        ("11-7-4", "填空題", "一行流 fast_gcd", 4, _chk_1174_fill, "填入 0 與 b", ("fast_gcd",)),
+        ("11-7-4", "練習題", "分數約分化簡 simplify_fraction", 4, _chk_1174_prac, "回傳最簡分數或整數字串", ("simplify_fraction",)),
+        ("11-7-4", "挑戰題", "三數最大公因數 gcd_three", 4, _chk_1174_chal, "gcd(gcd(a, b), c)", ("gcd_three",)),
+        ("11-7-5", "範例題", "遞迴快速冪 demo_fast_power", 4, _chk_1175_demo, "請執行 11-7-5 範例格", ("demo_apow",)),
+        ("11-7-5", "填空題", "快速冪折半平方 rec_pow", 4, _chk_1175_fill, "填入 1、2 與 half", ("pow_val",)),
+        ("11-7-5", "練習題", "取模快速冪 modular_pow", 4, _chk_1175_prac, "O(log b) 每次取模防溢位", ("modular_pow",)),
+        ("11-7-5", "挑戰題", "快速冪 vs 累乘對比 2^100", 4, _chk_1175_chal, "比較兩者乘法次數與結果", ()),
+        ("11-7-6", "範例題", "階乘雙思維對照範例", 4, _chk_1176_demo, "請執行 11-7-6 範例格", ("demo_tval",)),
+        ("11-7-6", "填空題", "平方和 square_sum_loop / rec", 4, _chk_1176_fill, "填入 i 與 n - 1", ("square_sum_rec",)),
+        ("11-7-6", "練習題", "折半步數 count_steps_loop / rec", 4, _chk_1176_prac, "迴圈與遞迴實作折半計數", ("count_steps_rec",)),
+        ("11-7-6", "挑戰題", "演算法選型診斷 algorithm_advisor", 4, _chk_1176_chal, "依類型與規模給建議", ("algorithm_advisor",)),
     ]
 
     pass_count = 0
     item_results = []
     item_outputs = []
 
-    for uid, qtype, name, pts, watch, checker in test_cases:
-        try:
-            ok, msg = checker(env)
-        except Exception:
-            ok, msg = False, "執行檢驗時發生異常，請確認程式碼是否可正常執行"
-
+    for uid, qtype, name, pts, fn, hint, watch in test_cases:
+        ok, msg = fn()
         item_score = pts if ok else 0
         total_score += item_score
+
         if ok:
             pass_count += 1
             icon = "✅"
@@ -366,13 +920,13 @@ def auto_grade_unit_11_7(env=None):
         })
 
     if total_score >= 90:
-        badge = '🏆 完美滿分！你已經徹底攻克自訂函數與作用域核心技術，具備 APCS 實戰高手水準！'
+        badge = "🏆 傳奇大師（金牌徽章 🥇）—— 徹底精通樹狀遞迴、記憶化與數論分治演算法，考場零 WA！"
     elif total_score >= 80:
-        badge = '🌟 優秀！模組化概念與函數傳參掌握非常扎實，稍微細心檢查即可登峰造極！'
+        badge = "🥈 卓越冒險者（銀牌徽章 🥈）—— 表現極佳，分治與記憶化觀念清晰扎實！"
     elif total_score >= 60:
-        badge = '👍 及格！基本函數已建立，建議複習未通過的題目加強熟悉度！'
+        badge = "🥉 扎根學徒（銅牌徽章 🥉）—— 基礎已建立，請針對紅叉題目稍作微調！"
     else:
-        badge = '💪 請再接再厲！建議回到上方微型階梯逐題操作並執行程式碼！'
+        badge = "🌱 潛力新星 —— 請確認上方各題目是否都已按下播放鍵 ▶ 執行作答喔！"
 
     print("=" * 72)
     print(" 📊 《PythAPCS123》單元 11-7：樹狀分支遞迴與數論演算法 —— 自動評分報告")
@@ -392,8 +946,8 @@ def auto_grade_unit_11_7(env=None):
     print("=" * 72)
     print(" 📝 題目作答細項檢驗：")
     for lines in item_outputs:
-        for line in lines:
-            print(line)
+        for l in lines:
+            print(l)
     print("=" * 72)
 
     # 試算表姓名、學號用學生輸入原值。暱稱與 email 在本機填「本機測試」。
@@ -415,7 +969,6 @@ def auto_grade_unit_11_7(env=None):
     # --------------------------------------------------------------------------
     # 📡 雲端後台成績記錄（Google Apps Script 試算表 Webhook）
     # 欄位拆開送出。相同成績是否寫入由 Apps Script 判斷，這裡只讀回應。
-    # 鐵律：絕不產生任何本地日誌暫存檔。
     # --------------------------------------------------------------------------
     log_data = {
         "unit": "11-7",
@@ -476,7 +1029,6 @@ def auto_grade_unit_11_7(env=None):
         print("\n💡 小技巧：若有題目顯示 ❌ 未通過，請回到上方對應題目的儲存格修改程式碼，")
         print("   並務必重新點擊該題的『▶ 播放鍵』執行，再回來執行此評分儲存格就可以刷新成績與紀錄囉！")
         print("=" * 72)
-
 
 # 執行評分
 auto_grade_unit_11_7()

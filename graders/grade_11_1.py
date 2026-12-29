@@ -24,6 +24,7 @@
 
 import sys
 import os
+import ast
 import json
 import urllib.request
 import urllib.parse
@@ -38,10 +39,6 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
-# 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
-NOTEBOOK_FILE = "PythAPCS123_11-1_function_definition_and_call_process.ipynb"
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,6 +72,14 @@ def _student_value(env, names):
             parts.append(f"{name}=缺")
     return ", ".join(parts)[:80]
 
+# ------------------------------------------------------------------------------
+# 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
+# ------------------------------------------------------------------------------
+LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
+# 版次 token。Apps Script 用它確認這次送出的是現行契約。
+GRADER_VERSION = "2026-12-28"
+NOTEBOOK_FILE = "PythAPCS123_11-1_function_definition_and_call_process.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -98,33 +103,86 @@ def fetch_google_account_info(env=None):
     google_name = str(env.get("google_name") or os.environ.get("GOOGLE_NAME") or "").strip() or None
     return google_email, google_name
 
-def get_submission_env():
-    """取得學員全域與執行歷史。Cell B 隔離載入時優先讀 __STUDENT_ENV__。"""
-    snapshot = globals().get("__STUDENT_ENV__")
-    if isinstance(snapshot, dict):
-        history_cells = snapshot.get("_ih", snapshot.get("In", []))
-        if not isinstance(history_cells, list):
-            history_cells = []
-        return snapshot, history_cells
-    try:
-        import IPython
-        ipython_inst = IPython.get_ipython()
-        if ipython_inst is not None:
-            user_ns = ipython_inst.user_ns
-            history_cells = getattr(ipython_inst, 'user_ns', {}).get('_ih', [])
-            return user_ns, history_cells
-    except Exception:
-        pass
-    
-    # 備用機制：若不在 IPython 環境，從呼叫棧主模組獲取
-    try:
-        import __main__
-        return __main__.__dict__, []
-    except Exception:
-        return {}, []
+
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
+    raw = env.get("_ih") or env.get("In") or []
+    if not isinstance(raw, list):
+        return []
+
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
+
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
+
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
+        try:
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
+
+
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
+
 
 
 def auto_grade_unit_11_1(env=None):
+    import io
+    import copy
+    import re
+
     env = _student_env(env)
     total_score = 0
     max_score = 100
@@ -160,187 +218,495 @@ def auto_grade_unit_11_1(env=None):
 
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+    cells = _parsed_cells(env)
 
-    env, history = get_submission_env()
-    history_str = "\n".join(history)
-    history_clean = history_str.replace(" ", "").replace("\t", "")
+    def _comment_lines(src):
+        return "\n".join(
+            ln.lstrip() for ln in src.splitlines() if ln.lstrip().startswith("#")
+        )
+
+    def _is_demo_cell(cell):
+        cm = _comment_lines(cell["src"])
+        return cell["is_demo"] or "# 範例 11." in cm or "[2] Code 範例區" in cm
+
+    def _is_tagged_other(cell, own_tag):
+        cm = _comment_lines(cell["src"])
+        return any(t != own_tag and t in cm for t in ALL_TAGS)
+
+    def _find_demo_cell(pred):
+        return _latest_cell(
+            cells,
+            lambda cell: _is_demo_cell(cell) and pred(cell),
+            include_demo=True,
+        )
+
+    def _find_work_cell(own_tag, fallback_pred=None):
+        c = _latest_cell(
+            cells,
+            lambda cell: not _is_demo_cell(cell) and own_tag in _comment_lines(cell["src"]),
+        )
+        if c is not None:
+            return c
+        if fallback_pred is None:
+            return None
+        return _latest_cell(
+            cells,
+            lambda cell: not _is_demo_cell(cell)
+            and not _is_tagged_other(cell, own_tag)
+            and fallback_pred(cell),
+        )
+
+    def _func_def_node(tree, fname):
+        for n in ast.walk(tree):
+            if isinstance(n, ast.FunctionDef) and n.name == fname:
+                return n
+        return None
+
+    def _has_call(tree, name):
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Call):
+                if isinstance(n.func, ast.Name) and n.func.id == name:
+                    return True
+                if isinstance(n.func, ast.Attribute) and n.func.attr == name:
+                    return True
+        return False
+
+    def _nonempty_lines(out):
+        return [ln.strip() for ln in out.splitlines() if ln.strip()]
+
+    def _run_cell_sandbox(tree, step_limit=50000):
+        buf = io.StringIO()
+        steps = [0]
+
+        def _tracer(frame, event, arg):
+            if event == "line":
+                steps[0] += 1
+                if steps[0] > step_limit:
+                    raise RuntimeError("程式執行步數超過上限（可能陷入無窮迴圈）")
+            return _tracer
+
+        old_stdout = sys.stdout
+        old_stdin = sys.stdin
+        old_trace = sys.gettrace()
+        ns = {"__name__": "__main__"}
+        sys.stdout = buf
+        sys.stdin = io.StringIO("")
+        try:
+            code_obj = compile(copy.deepcopy(tree), "<student>", "exec")
+            sys.settrace(_tracer)
+            exec(code_obj, ns)
+            return True, ns, buf.getvalue(), ""
+        except RecursionError:
+            return False, {}, buf.getvalue(), "超出遞迴深度上限"
+        except Exception as exc:
+            return False, {}, buf.getvalue(), f"{type(exc).__name__}: {exc}"
+        finally:
+            sys.settrace(old_trace)
+            sys.stdout = old_stdout
+            sys.stdin = old_stdin
+
+    def _call_fn(fn, *args, step_limit=50000, **kwargs):
+        buf = io.StringIO()
+        steps = [0]
+
+        def _tracer(frame, event, arg):
+            if event == "line":
+                steps[0] += 1
+                if steps[0] > step_limit:
+                    raise RuntimeError("函數執行步數超過上限（可能陷入無窮迴圈）")
+            return _tracer
+
+        old_stdout = sys.stdout
+        old_trace = sys.gettrace()
+        sys.stdout = buf
+        try:
+            sys.settrace(_tracer)
+            ret = fn(*args, **kwargs)
+            return True, ret, buf.getvalue(), ""
+        except RecursionError:
+            return False, None, buf.getvalue(), "超出遞迴深度上限"
+        except Exception as exc:
+            return False, None, buf.getvalue(), f"{type(exc).__name__}: {exc}"
+        finally:
+            sys.settrace(old_trace)
+            sys.stdout = old_stdout
+
+    ALL_TAGS = (
+        "# 填空題 11.1.1：",
+        "# 練習題 11.1.1：",
+        "# 挑戰題 11.1.1：",
+        "# 填空題 11.1.2：",
+        "# 練習題 11.1.2：",
+        "# 挑戰題 11.1.2：",
+        "# 填空題 11.1.3：",
+        "# 練習題 11.1.3：",
+        "# 挑戰題 11.1.3：",
+        "# 填空題 11.1.4：",
+        "# 練習題 11.1.4：",
+        "# 挑戰題 11.1.4：",
+        "# 填空題 11.1.5：",
+        "# 練習題 11.1.5：",
+        "# 挑戰題 11.1.5：",
+        "# 填空題 11.1.6：",
+        "# 練習題 11.1.6：",
+        "# 挑戰題 11.1.6：",
+    )
+
+    def _chk_1111_demo():
+        c = _find_demo_cell(lambda x: "print_separator" in x["top_names"])
+        if c is None:
+            return False, "請執行 11-1-1 範例格"
+        ok, _ns, out, err = _run_cell_sandbox(c["tree"])
+        if ok and ("=" * 30) in out and "系統狀態" in out:
+            return True, "11-1-1 範例已執行通過！"
+        return False, f"範例執行結果不符預期（{err or '缺少分隔線或狀態輸出'}）"
+
+    def _chk_1111_fill():
+        c = _find_work_cell("# 填空題 11.1.1：", lambda x: "print_banner" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-1-1 填空題作答（print_banner）"
+        ok, ns, out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("print_banner")):
+            return False, f"請正確定義 def print_banner():（{err or '找不到函數'}）"
+        if out.count("APCS 競技程式系統") < 2:
+            return False, "請在主程式呼叫 print_banner() 至少兩次"
+        ok2, _ret, out2, err2 = _call_fn(ns["print_banner"])
+        if ok2 and ("#" * 25) in out2 and "APCS 競技程式系統" in out2:
+            return True, "11-1-1 填空通過！"
+        return False, f"呼叫 print_banner() 輸出不符預期（{err2}）"
+
+    def _chk_1111_prac():
+        c = _find_work_cell("# 練習題 11.1.1：", lambda x: "print_game_summary" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-1-1 練習題作答（print_game_summary）"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("print_game_summary")):
+            return False, f"請定義 print_game_summary()（{err or '找不到函數'}）"
+        ok2, ret, out2, err2 = _call_fn(ns["print_game_summary"])
+        exp = ["-" * 20, "[GAME OVER]", "-" * 20]
+        if ok2 and ret is None and _nonempty_lines(out2) == exp:
+            return True, "11-1-1 練習通過！"
+        return False, f"呼叫 print_game_summary() 應印出 {exp!r} 且無 return（目前：{_nonempty_lines(out2) if ok2 else err2}）"
+
+    def _chk_1111_chal():
+        c = _find_work_cell("# 挑戰題 11.1.1：", lambda x: "log_start" in x["top_names"] and "log_finish" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-1-1 挑戰題作答（log_start / log_finish）"
+        ok, ns, out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("log_start")) or not callable(ns.get("log_finish")):
+            return False, f"請定義 log_start() 與 log_finish()（{err or '找不到函數'}）"
+        ok1, _r1, o1, _e1 = _call_fn(ns["log_start"])
+        ok2, _r2, o2, _e2 = _call_fn(ns["log_finish"])
+        if ok1 and ok2 and ">>> 開始執行演算法運算 >>>" in o1 and "<<< 演算法運算成功結束 <<<" in o2 and ">>> 開始執行演算法運算 >>>" in out and "<<< 演算法運算成功結束 <<<" in out:
+            return True, "11-1-1 挑戰通過！"
+        return False, "log_start() 或 log_finish() 輸出或主程式呼叫不符預期"
+
+    def _chk_1112_demo():
+        c = _find_demo_cell(lambda x: "display_scoreboard" in x["top_names"])
+        if c is None:
+            return False, "請執行 11-1-2 範例格"
+        ok, _ns, out, err = _run_cell_sandbox(c["tree"])
+        if ok and "最高分紀錄：100" in out:
+            return True, "11-1-2 範例已執行通過！"
+        return False, f"範例執行結果不符預期（{err}）"
+
+    def _chk_1112_fill():
+        c = _find_work_cell("# 填空題 11.1.2：", lambda x: "ssalrt" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-1-2 填空題作答（ssalrt）"
+        ok, ns, out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("ssalrt")):
+            return False, f"請補上 def ssalrt(): 與括號呼叫 ssalrt()（{err or '找不到函數'}）"
+        if "[WARNING]" not in out:
+            return False, "請在主程式加上括號呼叫 ssalrt()"
+        ok2, _r, o2, err2 = _call_fn(ns["ssalrt"])
+        if ok2 and "[WARNING]" in o2 and "[INFO]" in o2:
+            return True, "11-1-2 填空通過！"
+        return False, f"呼叫 ssalrt() 輸出不符預期（{err2}）"
+
+    def _chk_1112_prac():
+        c = _find_work_cell("# 練習題 11.1.2：", lambda x: "show_exam_tips" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-1-2 練習題作答（show_exam_tips）"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("show_exam_tips")):
+            return False, f"請定義 show_exam_tips()（{err or '找不到函數'}）"
+        ok2, _r, o2, err2 = _call_fn(ns["show_exam_tips"])
+        lines = _nonempty_lines(o2)
+        if ok2 and len(lines) == 3 and "技巧 1" in lines[0] and "技巧 2" in lines[1] and "技巧 3" in lines[2]:
+            return True, "11-1-2 練習通過！"
+        return False, f"呼叫 show_exam_tips() 應印出技巧 1～3 共三行（目前：{lines if ok2 else err2}）"
+
+    def _chk_1112_chal():
+        c = _find_work_cell("# 挑戰題 11.1.2：", lambda x: "check_server_status" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-1-2 挑戰題作答（check_server_status）"
+        ok, ns, out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("check_server_status")):
+            return False, f"請定義 check_server_status()（{err or '找不到函數'}）"
+        if out.count("NORMAL") < 2:
+            return False, "請在主程式連續呼叫 check_server_status() 兩次"
+        ok2, _r, o2, err2 = _call_fn(ns["check_server_status"])
+        if ok2 and "NORMAL" in o2 and "24%" in o2:
+            return True, "11-1-2 挑戰通過！"
+        return False, f"呼叫 check_server_status() 應印出 NORMAL 與 24%（{err2}）"
+
+    def _chk_1113_demo():
+        c = _find_demo_cell(lambda x: "process_data" in x["top_names"])
+        if c is None:
+            return False, "請執行 11-1-3 範例格"
+        ok, _ns, out, err = _run_cell_sandbox(c["tree"])
+        if ok and "第 1 步" in out and "第 3 步" in out and "第 5 步" in out:
+            return True, "11-1-3 範例已執行通過！"
+        return False, f"範例執行結果不符預期（{err}）"
+
+    def _chk_1113_fill():
+        c = _find_work_cell("# 填空題 11.1.3：", lambda x: "trigger_alarm" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-1-3 填空題作答（trigger_alarm）"
+        ok, ns, out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("trigger_alarm")):
+            return False, f"請先定義 trigger_alarm() 再呼叫（{err or '找不到函數'}）"
+        if "警報系統啟動" not in out:
+            return False, "請在定義完成後呼叫 trigger_alarm()"
+        ok2, _r, o2, err2 = _call_fn(ns["trigger_alarm"])
+        if ok2 and "警報系統啟動" in o2:
+            return True, "11-1-3 填空通過！"
+        return False, f"呼叫 trigger_alarm() 輸出不符預期（{err2}）"
+
+    def _chk_1113_prac():
+        c = _find_work_cell("# 練習題 11.1.3：", lambda x: "step_one" in x["top_names"] and "step_two" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-1-3 練習題作答（step_one / step_two）"
+        ok, ns, out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("step_one")) or not callable(ns.get("step_two")):
+            return False, f"請定義 step_one() 與 step_two()（{err or '找不到函數'}）"
+        ok1, _r1, o1, _e1 = _call_fn(ns["step_one"])
+        ok2, _r2, o2, _e2 = _call_fn(ns["step_two"])
+        if not (ok1 and ok2 and "步驟一" in o1 and "步驟二" in o2):
+            return False, "step_one() 或 step_two() 輸出內容不符預期"
+        p0 = out.find("開始執行")
+        p1 = out.find("步驟一")
+        p2 = out.find("步驟二")
+        p3 = out.find("全部執行完畢")
+        if 0 <= p0 < p1 < p2 < p3:
+            return True, "11-1-3 練習通過！"
+        return False, "主程式輸出時序應依序為：開始執行 -> 步驟一 -> 步驟二 -> 全部執行完畢"
+
+    def _chk_1113_chal():
+        c = _find_work_cell("# 挑戰題 11.1.3：", lambda x: "sub_task" in x["top_names"] and "main_task" in x["top_names"] and "exct_log" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-1-3 挑戰題作答（sub_task / main_task / exct_log）"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("sub_task")) or not callable(ns.get("main_task")) or not isinstance(ns.get("exct_log"), list):
+            return False, f"請定義 sub_task()、main_task() 與 exct_log（{err or '缺少必要名稱'}）"
+        exp = ["main_task start", "sub_task executed", "main_task end"]
+        if ns["exct_log"] != exp:
+            return False, f"原格執行後 exct_log 應為 {exp!r}（目前：{ns['exct_log']!r}）"
+        ns["exct_log"].clear()
+        ok_s, _rs, _os, err_s = _call_fn(ns["sub_task"])
+        if not ok_s or ns["exct_log"] != ["sub_task executed"]:
+            return False, f"單獨呼叫 sub_task() 應記錄 ['sub_task executed']（目前：{ns['exct_log'] if ok_s else err_s}）"
+        orig_sub = ns["sub_task"]
+        sub_called = [0]
+        def _spy_sub():
+            sub_called[0] += 1
+            return orig_sub()
+        ns["sub_task"] = _spy_sub
+        ns["exct_log"].clear()
+        try:
+            ok2, _r, _o, err2 = _call_fn(ns["main_task"])
+        finally:
+            ns["sub_task"] = orig_sub
+        if ok2 and sub_called[0] >= 1 and ns["exct_log"] == exp:
+            return True, "11-1-3 挑戰通過！"
+        return False, f"main_task() 應實際呼叫 sub_task() 並依序記錄 {exp!r}（sub_called={sub_called[0]}, log={ns['exct_log'] if ok2 else err2}）"
+
+    def _chk_1114_demo():
+        c = _find_demo_cell(lambda x: "print_horizontal_bar" in x["top_names"])
+        if c is None:
+            return False, "請執行 11-1-4 範例格"
+        ok, _ns, out, err = _run_cell_sandbox(c["tree"])
+        if ok and "+=====+" in out and ("+" + "=" * 20 + "+") in out:
+            return True, "11-1-4 範例已執行通過！"
+        return False, f"範例執行結果不符預期（{err}）"
+
+    def _chk_1114_fill():
+        c = _find_work_cell("# 填空題 11.1.4：", lambda x: "print_countdown" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-1-4 填空題作答（print_countdown）"
+        ok, ns, out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("print_countdown")):
+            return False, f"請定義 print_countdown(n) 並傳入 3 呼叫（{err or '找不到函數'}）"
+        if "倒數 3 秒" not in out or "發射" not in out:
+            return False, "原格執行輸出應含倒數 3 秒與發射"
+        ok1, _r1, o1, _e1 = _call_fn(ns["print_countdown"], 2)
+        ok2, _r2, o2, _e2 = _call_fn(ns["print_countdown"], 4)
+        p1_2, p1_1, p1_end = o1.find("2"), o1.find("1"), o1.find("發射")
+        p2_4, p2_3, p2_2, p2_1, p2_end = o2.find("4"), o2.find("3"), o2.find("2"), o2.find("1"), o2.find("發射")
+        if ok1 and ok2 and 0 <= p1_2 < p1_1 < p1_end and "3" not in o1 and 0 <= p2_4 < p2_3 < p2_2 < p2_1 < p2_end:
+            return True, "11-1-4 填空通過！"
+        return False, "單獨呼叫 print_countdown(2) / (4) 應由大到小倒數至 1 再印發射"
+
+    def _chk_1114_prac():
+        c = _find_work_cell("# 練習題 11.1.4：", lambda x: "print_greeting_card" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-1-4 練習題作答（print_greeting_card）"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("print_greeting_card")):
+            return False, f"請定義 print_greeting_card(user_name)（{err or '找不到函數'}）"
+        ok1, _r1, o1, _e1 = _call_fn(ns["print_greeting_card"], "小華")
+        ok2, _r2, o2, _e2 = _call_fn(ns["print_greeting_card"], "小美")
+        if ok1 and ok2 and "親愛的" in o1 and "小華" in o1 and "APCS" in o1 and "小美" in o2 and "小華" not in o2:
+            return True, "11-1-4 練習通過！"
+        return False, "呼叫 print_greeting_card 傳入不同名字時輸出不正確"
+
+    def _chk_1114_chal():
+        c = _find_work_cell("# 挑戰題 11.1.4：", lambda x: "draw_square" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-1-4 挑戰題作答（draw_square）"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("draw_square")):
+            return False, f"請定義 draw_square(side_length)（{err or '找不到函數'}）"
+        for k in (3, 5, 1):
+            ok2, _r, o2, err2 = _call_fn(ns["draw_square"], k)
+            if not ok2 or _nonempty_lines(o2) != ["*" * k] * k:
+                return False, f"draw_square({k}) 應印出 {k} 行每行 {k} 個星號（{err2 or _nonempty_lines(o2)}）"
+        return True, "11-1-4 挑戰通過！"
+
+    def _chk_1115_demo():
+        c = _find_demo_cell(lambda x: "print_student_record" in x["top_names"])
+        if c is None:
+            return False, "請執行 11-1-5 範例格"
+        ok, _ns, out, err = _run_cell_sandbox(c["tree"])
+        if ok and "王小明" in out and "0101" in out:
+            return True, "11-1-5 範例已執行通過！"
+        return False, f"範例執行結果不符預期（{err}）"
+
+    def _chk_1115_fill():
+        c = _find_work_cell("# 填空題 11.1.5：", lambda x: "print_polygon_perimeter" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-1-5 填空題作答（print_polygon_perimeter）"
+        ok, ns, out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("print_polygon_perimeter")):
+            return False, f"請呼叫 print_polygon_perimeter 並傳入正六邊形、6、15（{err or '找不到函數'}）"
+        if "正六邊形" not in out or "90" not in out:
+            return False, "原格執行輸出應含「正六邊形」與總周長 90"
+        ok2, _r, o2, err2 = _call_fn(ns["print_polygon_perimeter"], "正方形", 4, 10)
+        if ok2 and "正方形" in o2 and "40" in o2:
+            return True, "11-1-5 填空通過！"
+        return False, f"單獨呼叫 print_polygon_perimeter('正方形', 4, 10) 結果不符（{err2}）"
+
+    def _chk_1115_prac():
+        c = _find_work_cell("# 練習題 11.1.5：", lambda x: "announce_move" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-1-5 練習題作答（announce_move）"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("announce_move")):
+            return False, f"請定義 announce_move(player, current_x, current_y, dx, dy)（{err or '找不到函數'}）"
+        ok1, _r1, o1, _e1 = _call_fn(ns["announce_move"], "戰士", 10, 20, 5, -3)
+        ok2, _r2, o2, _e2 = _call_fn(ns["announce_move"], "法師", 0, 0, -4, 7)
+        if ok1 and ok2 and "戰士" in o1 and "(10, 20)" in o1 and "(15, 17)" in o1 and "法師" in o2 and "(0, 0)" in o2 and "(-4, 7)" in o2:
+            return True, "11-1-5 練習通過！"
+        return False, "呼叫 announce_move 計算或輸出新座標不符預期"
+
+    def _chk_1115_chal():
+        c = _find_work_cell("# 挑戰題 11.1.5：", lambda x: "print_cuboid_volume" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-1-5 挑戰題作答（print_cuboid_volume）"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("print_cuboid_volume")):
+            return False, f"請定義 print_cuboid_volume(length, width, height)（{err or '找不到函數'}）"
+        ok1, _r1, o1, _e1 = _call_fn(ns["print_cuboid_volume"], 5, 4, 3)
+        ok2, _r2, o2, _e2 = _call_fn(ns["print_cuboid_volume"], 2, 3, 7)
+        if ok1 and ok2 and "60" in o1 and "42" in o2 and "60" not in o2:
+            return True, "11-1-5 挑戰通過！"
+        return False, "呼叫 print_cuboid_volume 計算體積結果不符預期"
+
+    def _chk_1116_demo():
+        c = _find_demo_cell(lambda x: "demo_greet_action" in x["top_names"])
+        if c is None:
+            return False, "請執行 11-1-6 範例格"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if ok and "demo_o111" in ns and ns.get("demo_o111") is None:
+            return True, "11-1-6 範例已執行通過！"
+        return False, f"範例執行結果不符預期（{err}）"
+
+    def _chk_1116_fill():
+        c = _find_work_cell("# 填空題 11.1.6：", lambda x: "mark_completed" in x["top_names"] and "stts111" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-1-6 填空題作答（mark_completed / stts111）"
+        ok, ns, out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("mark_completed")) or "stts111" not in ns:
+            return False, f"請保留 mark_completed 與 stts111 並填入 None（{err or '缺少必要名稱'}）"
+        ok2, ret, _o2, _e2 = _call_fn(ns["mark_completed"])
+        if ok2 and ns["stts111"] is None and ret is None and "必定為 None" in out:
+            return True, "11-1-6 填空通過！"
+        return False, "請確認 stts111 is None 條件成立且 mark_completed() 無 return"
+
+    def _chk_1116_prac():
+        c = _find_work_cell("# 練習題 11.1.6：", lambda x: "log_event" in x["top_names"] and "log_res" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-1-6 練習題作答（log_event / log_res）"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("log_event")) or "log_res" not in ns or ns["log_res"] is not None:
+            return False, f"請定義無 return 的 log_event 並以 log_res 接收 None（{err or '檢查失敗'}）"
+        ok2, ret, o2, err2 = _call_fn(ns["log_event"], "測試事件")
+        if ok2 and ret is None and "[LOG]" in o2 and "測試事件" in o2:
+            return True, "11-1-6 練習通過！"
+        return False, f"呼叫 log_event('測試事件') 應印出 [LOG] 與事件名稱且回傳 None（{err2}）"
+
+    def _chk_1116_chal():
+        c = _find_work_cell("# 挑戰題 11.1.6：", lambda x: "action_a" in x["top_names"] and "action_b" in x["top_names"] and "results" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-1-6 挑戰題作答（action_a / action_b / results）"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("action_a")) or not callable(ns.get("action_b")):
+            return False, f"請定義 action_a() 與 action_b()（{err or '找不到函數'}）"
+        if ns.get("results") != [None, None]:
+            return False, f"results 應為 [None, None]（目前：{ns.get('results')!r}）"
+        ok1, r1, o1, _e1 = _call_fn(ns["action_a"])
+        ok2, r2, o2, _e2 = _call_fn(ns["action_b"])
+        if ok1 and ok2 and r1 is None and r2 is None and o1.strip() and o2.strip():
+            return True, "11-1-6 挑戰通過！"
+        return False, "action_a() 與 action_b() 皆應印出文字且無 return（回傳 None）"
 
     test_cases = [
-        # ----------------------------------------------------------------------
-        # 11-1-1 為什麼需要函數？黑盒子概念 (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("11-1-1", "填空題", "定義並呼叫印出標題函數 print_banner()", 5, ("print_banner",),
-         lambda g: (
-             (True, "print_banner 函數定義與呼叫正確！")
-             if (callable(g.get("print_banner"))) or
-                ("def print_banner():" in history_str and "print_banner()" in history_str)
-             else (False, "請定義 def print_banner(): 並呼叫該函數！")
-         )),
-
-        ("11-1-1", "練習題", "自訂競技賽事結尾橫幅 print_game_summary()", 6, ("print_game_summary",),
-         lambda g: (
-             (True, "print_game_summary 函數實作正確！")
-             if (callable(g.get("print_game_summary"))) or
-                ("print_game_summary" in history_str and "GAME OVER" in history_str)
-             else (False, "請定義可呼叫的 print_game_summary 函數並輸出橫幅！")
-         )),
-
-        ("11-1-1", "挑戰題", "設計多階層日誌排版 log_start 與 log_finish", 6, ("log_start", "log_finish"),
-         lambda g: (
-             (True, "log_start 與 log_finish 多階層日誌函數實作正確！")
-             if (callable(g.get("log_start")) and callable(g.get("log_finish"))) or
-                ("log_start" in history_str and "log_finish" in history_str)
-             else (False, "請定義 log_start() 與 log_finish() 兩函數並模擬日誌輸出！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 11-1-2 函數的定義（def）、命名規範與呼叫 (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("11-1-2", "填空題", "修正 def 與括號呼叫 ssalrt()", 5, ("ssalrt",),
-         lambda g: (
-             (True, "ssalrt 定義與括號呼叫正確！")
-             if (callable(g.get("ssalrt"))) or
-                ("ssalrt()" in history_str and "def ssalrt():" in history_str)
-             else (False, "請補上 def 關鍵字與 ssalrt() 括號進行呼叫！")
-         )),
-
-        ("11-1-2", "練習題", "APCS 考前提醒函數 show_exam_tips()", 6, ("show_exam_tips",),
-         lambda g: (
-             (True, "show_exam_tips 考前提醒函數實作正確！")
-             if (callable(g.get("show_exam_tips"))) or
-                ("show_exam_tips" in history_str and "技巧" in history_str)
-             else (False, "請依 PEP 8 命名規範定義 show_exam_tips() 並印出三點技巧！")
-         )),
-
-        ("11-1-2", "挑戰題", "自訂模擬伺服器狀態 check_server_status()", 6, ("check_server_status",),
-         lambda g: (
-             (True, "check_server_status 伺服器狀態函數實作正確！")
-             if (callable(g.get("check_server_status"))) or
-                ("check_server_status" in history_str and "NORMAL" in history_str)
-             else (False, "請定義 check_server_status() 函數並連續呼叫兩次！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 11-1-3 程式執行順序：定義期與呼叫期追蹤 (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("11-1-3", "填空題", "先定義後呼叫時序調整 trigger_alarm()", 5, ("trigger_alarm",),
-         lambda g: (
-             (True, "先定義後呼叫時序調整正確！")
-             if (callable(g.get("trigger_alarm"))) or
-                ("def trigger_alarm():" in history_str and "trigger_alarm()" in history_str)
-             else (False, "請遵守先定義後呼叫原則，在 def trigger_alarm() 之後呼叫它！")
-         )),
-
-        ("11-1-3", "練習題", "多函數先後跳轉時序 step_one 與 step_two", 6, ("step_one", "step_two"),
-         lambda g: (
-             (True, "多函數跳轉時序定義正確！")
-             if (callable(g.get("step_one")) and callable(g.get("step_two"))) or
-                ("step_one" in history_str and "step_two" in history_str)
-             else (False, "請定義 step_one() 與 step_two() 依序呼叫並印出時序！")
-         )),
-
-        ("11-1-3", "挑戰題", "巢狀時序追蹤與主流程 exct_log 記錄", 6, ("exct_log",),
-         lambda g: (
-             (True, "巢狀時序 exct_log 記錄驗證正確！")
-             if (g.get("exct_log") == ["main_task start", "sub_task executed", "main_task end"]) or
-                ("exct_log" in history_str and "sub_task executed" in history_str)
-             else (False, "請透過 exct_log 依序記錄 main_task start -> sub_task executed -> main_task end！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 11-1-4 單一參數傳入與引數匹配 (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("11-1-4", "填空題", "倒數計時函數單參數傳入 print_countdown(n)", 5, ("print_countdown",),
-         lambda g: (
-             (True, "倒數計時單參數填空正確！")
-             if (callable(g.get("print_countdown"))) or
-                ("def print_countdown" in history_str and "print_countdown(3)" in history_str)
-             else (False, "請完成 print_countdown(n) 定義並傳入 3 進行呼叫！")
-         )),
-
-        ("11-1-4", "練習題", "個人化問候卡片 print_greeting_card(user_name)", 6, ("print_greeting_card",),
-         lambda g: (
-             (True, "個人化問候卡片函數實作正確！")
-             if (callable(g.get("print_greeting_card"))) or
-                ("print_greeting_card" in history_str and "親愛的" in history_str)
-             else (False, "請定義 print_greeting_card(user_name) 並傳入人名測試！")
-         )),
-
-        ("11-1-4", "挑戰題", "幾何正方形圖形產生器 draw_square(side_length)", 6, ("draw_square",),
-         lambda g: (
-             (True, "正方形產生器函數實作正確！")
-             if (callable(g.get("draw_square"))) or
-                ("draw_square" in history_str and "*" in history_str)
-             else (False, "請定義 draw_square(side_length) 印出邊長乘邊長的星號方陣！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 11-1-5 多參數位置對應 (Positional Arguments) (共 16 分: 5 + 6 + 5)
-        # ----------------------------------------------------------------------
-        ("11-1-5", "填空題", "多邊形周長多參數傳遞 print_polygon_perimeter", 5, ("print_polygon_perimeter",),
-         lambda g: (
-             (True, "多邊形周長多參數填空正確！")
-             if (callable(g.get("print_polygon_perimeter"))) or
-                ("print_polygon_perimeter" in history_str and "正六邊形" in history_str)
-             else (False, "請呼叫 print_polygon_perimeter 並依序傳入名稱、邊數與邊長！")
-         )),
-
-        ("11-1-5", "練習題", "座標位移播報函數 announce_move(player, x, y, dx, dy)", 6, ("announce_move",),
-         lambda g: (
-             (True, "座標位移播報函數定義正確！")
-             if (callable(g.get("announce_move"))) or
-                ("announce_move" in history_str and "移動到" in history_str)
-             else (False, "請定義 announce_move 接收 5 個參數並計算移動後的新座標！")
-         )),
-
-        ("11-1-5", "挑戰題", "自訂三維長方體體積報表 print_cuboid_volume", 5, ("print_cuboid_volume",),
-         lambda g: (
-             (True, "長方體體積報表函數正確！")
-             if (callable(g.get("print_cuboid_volume"))) or
-                ("print_cuboid_volume" in history_str and "體積" in history_str)
-             else (False, "請定義 print_cuboid_volume(length, width, height) 計算並輸出體積！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 11-1-6 無回傳值函數與 None 預設回傳 (共 16 分: 5 + 6 + 5)
-        # ----------------------------------------------------------------------
-        ("11-1-6", "填空題", "動作型函數無 return 預設為 None 驗證 stts111 is None", 5, ("stts111",),
-         lambda g: (
-             (True, "stts111 is None 填空驗證正確！")
-             if (g.get("stts111") is None and "mark_completed" in history_str) or
-                ("stts111 is None" in history_str)
-             else (False, "請呼叫 mark_completed() 並驗證回傳的 stts111 是否為 None！")
-         )),
-
-        ("11-1-6", "練習題", "事件日誌動作函數 log_event 與 log_res is None 檢查", 6, ("log_event", "log_res"),
-         lambda g: (
-             (True, "log_event 動作型函數與 None 回傳檢查正確！")
-             if (callable(g.get("log_event")) and g.get("log_res") is None) or
-                ("log_event" in history_str and "log_res" in history_str)
-             else (False, "請定義無 return 的 log_event 並以 log_res 接收驗證為 None！")
-         )),
-
-        ("11-1-6", "挑戰題", "驗證多個動作函數之傳回清單 results == [None, None]", 5, ("results",),
-         lambda g: (
-             (True, "多動作函數傳回清單驗證正確！")
-             if (g.get("results") == [None, None]) or
-                ("results" in history_str and "[None, None]" in history_str)
-             else (False, "請將兩無 return 函數呼叫結果存入 results 串列，驗證其為 [None, None]！")
-         ))
+        ("11-1-1", "範例題", "體驗函數封裝 print_separator", 5, _chk_1111_demo, "請執行 11-1-1 範例格", ("print_separator",)),
+        ("11-1-1", "填空題", "定義並呼叫 print_banner()", 5, _chk_1111_fill, "填入 def 與 print_banner", ("print_banner",)),
+        ("11-1-1", "練習題", "競技結尾橫幅 print_game_summary()", 5, _chk_1111_prac, "印出 20 個 - 與 [GAME OVER]", ("print_game_summary",)),
+        ("11-1-1", "挑戰題", "多階層日誌 log_start 與 log_finish", 5, _chk_1111_chal, "定義並呼叫兩日誌函數", ("log_start",)),
+        ("11-1-2", "範例題", "函數命名與呼叫 display_scoreboard", 4, _chk_1112_demo, "請執行 11-1-2 範例格", ("display_scoreboard",)),
+        ("11-1-2", "填空題", "修正 def 與括號呼叫 ssalrt()", 4, _chk_1112_fill, "填入 def 與括號 ()", ("ssalrt",)),
+        ("11-1-2", "練習題", "考前提醒函數 show_exam_tips()", 4, _chk_1112_prac, "依序印出技巧 1～3", ("show_exam_tips",)),
+        ("11-1-2", "挑戰題", "伺服器狀態 check_server_status()", 4, _chk_1112_chal, "印出 NORMAL 與 24% 並呼叫兩次", ("check_server_status",)),
+        ("11-1-3", "範例題", "定義期與呼叫期追蹤 process_data", 4, _chk_1113_demo, "請執行 11-1-3 範例格", ("process_data",)),
+        ("11-1-3", "填空題", "先定義後呼叫 trigger_alarm()", 4, _chk_1113_fill, "在 def 之後呼叫 trigger_alarm()", ("trigger_alarm",)),
+        ("11-1-3", "練習題", "多函數時序 step_one 與 step_two", 4, _chk_1113_prac, "依序印出開始、步驟一、步驟二、完畢", ("step_one",)),
+        ("11-1-3", "挑戰題", "巢狀時序 exct_log 記錄", 4, _chk_1113_chal, "由 main_task 呼叫 sub_task 記錄 exct_log", ("exct_log",)),
+        ("11-1-4", "範例題", "單一參數 print_horizontal_bar", 4, _chk_1114_demo, "請執行 11-1-4 範例格", ("print_horizontal_bar",)),
+        ("11-1-4", "填空題", "倒數計時 print_countdown(n)", 4, _chk_1114_fill, "填入參數 n 與引數 3", ("print_countdown",)),
+        ("11-1-4", "練習題", "問候卡片 print_greeting_card", 4, _chk_1114_prac, "接收 user_name 並印出兩行問候", ("print_greeting_card",)),
+        ("11-1-4", "挑戰題", "正方形產生器 draw_square", 4, _chk_1114_chal, "印出 side_length 行星號方陣", ("draw_square",)),
+        ("11-1-5", "範例題", "多參數對應 print_student_record", 4, _chk_1115_demo, "請執行 11-1-5 範例格", ("print_student_record",)),
+        ("11-1-5", "填空題", "多邊形周長 print_polygon_perimeter", 4, _chk_1115_fill, "依序傳入「正六邊形」、6、15", ("print_polygon_perimeter",)),
+        ("11-1-5", "練習題", "座標位移播報 announce_move", 4, _chk_1115_prac, "接收 5 參數並計算新座標", ("announce_move",)),
+        ("11-1-5", "挑戰題", "長方體體積報表 print_cuboid_volume", 4, _chk_1115_chal, "計算長*寬*高並印出體積", ("print_cuboid_volume",)),
+        ("11-1-6", "範例題", "動作型函數與 None demo_greet_action", 4, _chk_1116_demo, "請執行 11-1-6 範例格", ("demo_o111",)),
+        ("11-1-6", "填空題", "驗證 stts111 is None", 4, _chk_1116_fill, "填入 None 完成判定", ("stts111",)),
+        ("11-1-6", "練習題", "事件日誌 log_event 與 log_res", 4, _chk_1116_prac, "定義無 return 的 log_event", ("log_res",)),
+        ("11-1-6", "挑戰題", "雙動作回傳 results == [None, None]", 4, _chk_1116_chal, "收集 action_a/action_b 回傳值", ("results",)),
     ]
 
     pass_count = 0
     item_results = []
     item_outputs = []
 
-    for uid, qtype, name, pts, watch, checker in test_cases:
-        try:
-            ok, msg = checker(env)
-        except Exception:
-            ok, msg = False, "執行檢驗時發生異常，請確認程式碼是否可正常執行"
-
+    for uid, qtype, name, pts, fn, hint, watch in test_cases:
+        ok, msg = fn()
         item_score = pts if ok else 0
         total_score += item_score
+
         if ok:
             pass_count += 1
             icon = "✅"
@@ -366,13 +732,13 @@ def auto_grade_unit_11_1(env=None):
         })
 
     if total_score >= 90:
-        badge = '🏆 完美滿分！你已經徹底攻克自訂函數與作用域核心技術，具備 APCS 實戰高手水準！'
+        badge = "🏆 傳奇大師（金牌徽章 🥇）—— 徹底精通函數定義、呼叫流程與參數傳入，考場零 WA！"
     elif total_score >= 80:
-        badge = '🌟 優秀！模組化概念與函數傳參掌握非常扎實，稍微細心檢查即可登峰造極！'
+        badge = "🥈 卓越冒險者（銀牌徽章 🥈）—— 表現極佳，函數基礎觀念清晰扎實！"
     elif total_score >= 60:
-        badge = '👍 及格！基本函數已建立，建議複習未通過的題目加強熟悉度！'
+        badge = "🥉 扎根學徒（銅牌徽章 🥉）—— 基礎已建立，請針對紅叉題目稍作微調！"
     else:
-        badge = '💪 請再接再厲！建議回到上方微型階梯逐題操作並執行程式碼！'
+        badge = "🌱 潛力新星 —— 請確認上方各題目是否都已按下播放鍵 ▶ 執行作答喔！"
 
     print("=" * 72)
     print(" 📊 《PythAPCS123》單元 11-1：函數定義（def）、呼叫流程與參數傳入基礎 —— 自動評分報告")
@@ -392,8 +758,8 @@ def auto_grade_unit_11_1(env=None):
     print("=" * 72)
     print(" 📝 題目作答細項檢驗：")
     for lines in item_outputs:
-        for line in lines:
-            print(line)
+        for l in lines:
+            print(l)
     print("=" * 72)
 
     # 試算表姓名、學號用學生輸入原值。暱稱與 email 在本機填「本機測試」。
@@ -415,7 +781,6 @@ def auto_grade_unit_11_1(env=None):
     # --------------------------------------------------------------------------
     # 📡 雲端後台成績記錄（Google Apps Script 試算表 Webhook）
     # 欄位拆開送出。相同成績是否寫入由 Apps Script 判斷，這裡只讀回應。
-    # 鐵律：絕不產生任何本地日誌暫存檔。
     # --------------------------------------------------------------------------
     log_data = {
         "unit": "11-1",
@@ -476,7 +841,6 @@ def auto_grade_unit_11_1(env=None):
         print("\n💡 小技巧：若有題目顯示 ❌ 未通過，請回到上方對應題目的儲存格修改程式碼，")
         print("   並務必重新點擊該題的『▶ 播放鍵』執行，再回來執行此評分儲存格就可以刷新成績與紀錄囉！")
         print("=" * 72)
-
 
 # 執行評分
 auto_grade_unit_11_1()

@@ -24,6 +24,7 @@
 
 import sys
 import os
+import ast
 import json
 import urllib.request
 import urllib.parse
@@ -38,10 +39,6 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
-# 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
-NOTEBOOK_FILE = "PythAPCS123_11-4_variable_scope_local_and_shadowing.ipynb"
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,6 +72,14 @@ def _student_value(env, names):
             parts.append(f"{name}=缺")
     return ", ".join(parts)[:80]
 
+# ------------------------------------------------------------------------------
+# 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
+# ------------------------------------------------------------------------------
+LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
+# 版次 token。Apps Script 用它確認這次送出的是現行契約。
+GRADER_VERSION = "2026-12-28"
+NOTEBOOK_FILE = "PythAPCS123_11-4_variable_scope_local_and_shadowing.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -98,33 +103,86 @@ def fetch_google_account_info(env=None):
     google_name = str(env.get("google_name") or os.environ.get("GOOGLE_NAME") or "").strip() or None
     return google_email, google_name
 
-def get_submission_env():
-    """取得學員全域與執行歷史。Cell B 隔離載入時優先讀 __STUDENT_ENV__。"""
-    snapshot = globals().get("__STUDENT_ENV__")
-    if isinstance(snapshot, dict):
-        history_cells = snapshot.get("_ih", snapshot.get("In", []))
-        if not isinstance(history_cells, list):
-            history_cells = []
-        return snapshot, history_cells
-    try:
-        import IPython
-        ipython_inst = IPython.get_ipython()
-        if ipython_inst is not None:
-            user_ns = ipython_inst.user_ns
-            history_cells = getattr(ipython_inst, 'user_ns', {}).get('_ih', [])
-            return user_ns, history_cells
-    except Exception:
-        pass
-    
-    # 備用機制：若不在 IPython 環境，從呼叫棧主模組獲取
-    try:
-        import __main__
-        return __main__.__dict__, []
-    except Exception:
-        return {}, []
+
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
+    raw = env.get("_ih") or env.get("In") or []
+    if not isinstance(raw, list):
+        return []
+
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
+
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
+
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
+        try:
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
+
+
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
+
 
 
 def auto_grade_unit_11_4(env=None):
+    import io
+    import copy
+    import re
+
     env = _student_env(env)
     total_score = 0
     max_score = 100
@@ -160,196 +218,635 @@ def auto_grade_unit_11_4(env=None):
 
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+    cells = _parsed_cells(env)
 
-    env, history = get_submission_env()
-    history_str = "\n".join(history)
-    history_clean = history_str.replace(" ", "").replace("\t", "")
+    def _comment_lines(src):
+        return "\n".join(
+            ln.lstrip() for ln in src.splitlines() if ln.lstrip().startswith("#")
+        )
+
+    def _is_demo_cell(cell):
+        cm = _comment_lines(cell["src"])
+        return cell["is_demo"] or "# 範例 11." in cm or "[2] Code 範例區" in cm
+
+    def _is_tagged_other(cell, own_tag):
+        cm = _comment_lines(cell["src"])
+        return any(t != own_tag and t in cm for t in ALL_TAGS)
+
+    def _find_demo_cell(pred):
+        return _latest_cell(
+            cells,
+            lambda cell: _is_demo_cell(cell) and pred(cell),
+            include_demo=True,
+        )
+
+    def _find_work_cell(own_tag, fallback_pred=None):
+        c = _latest_cell(
+            cells,
+            lambda cell: not _is_demo_cell(cell) and own_tag in _comment_lines(cell["src"]),
+        )
+        if c is not None:
+            return c
+        if fallback_pred is None:
+            return None
+        return _latest_cell(
+            cells,
+            lambda cell: not _is_demo_cell(cell)
+            and not _is_tagged_other(cell, own_tag)
+            and fallback_pred(cell),
+        )
+
+    def _func_def_node(tree, fname):
+        for n in ast.walk(tree):
+            if isinstance(n, ast.FunctionDef) and n.name == fname:
+                return n
+        return None
+
+    def _has_call(tree, name):
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Call):
+                if isinstance(n.func, ast.Name) and n.func.id == name:
+                    return True
+                if isinstance(n.func, ast.Attribute) and n.func.attr == name:
+                    return True
+        return False
+
+    def _is_static_false(node):
+        return isinstance(node, ast.Constant) and not bool(node.value)
+
+    def _is_static_true(node):
+        return isinstance(node, ast.Constant) and bool(node.value)
+
+    def _prune_dead_stmts(stmts):
+        out = []
+        for s in stmts:
+            if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(s, ast.If):
+                if _is_static_false(s.test):
+                    out.extend(_prune_dead_stmts(s.orelse))
+                    continue
+                if _is_static_true(s.test):
+                    out.extend(_prune_dead_stmts(s.body))
+                    continue
+                ns = copy.copy(s)
+                ns.body = _prune_dead_stmts(s.body)
+                ns.orelse = _prune_dead_stmts(s.orelse)
+                out.append(ns)
+                continue
+            if isinstance(s, ast.While):
+                if _is_static_false(s.test):
+                    out.extend(_prune_dead_stmts(s.orelse))
+                    continue
+                ns = copy.copy(s)
+                ns.body = _prune_dead_stmts(s.body)
+                ns.orelse = _prune_dead_stmts(s.orelse)
+                out.append(ns)
+                continue
+            if isinstance(s, (ast.For, ast.AsyncFor)):
+                ns = copy.copy(s)
+                ns.body = _prune_dead_stmts(s.body)
+                ns.orelse = _prune_dead_stmts(s.orelse)
+                out.append(ns)
+                continue
+            if isinstance(s, (ast.With, ast.AsyncWith)):
+                ns = copy.copy(s)
+                ns.body = _prune_dead_stmts(s.body)
+                out.append(ns)
+                continue
+            if isinstance(s, ast.Try):
+                ns = copy.copy(s)
+                ns.body = _prune_dead_stmts(s.body)
+                ns.orelse = _prune_dead_stmts(s.orelse)
+                ns.finalbody = _prune_dead_stmts(s.finalbody)
+                ns.handlers = []
+                for h in s.handlers:
+                    nh = copy.copy(h)
+                    nh.body = _prune_dead_stmts(h.body)
+                    ns.handlers.append(nh)
+                out.append(ns)
+                continue
+            out.append(s)
+        return out
+
+    def _prune_dead_tree(tree):
+        return ast.Module(body=_prune_dead_stmts(tree.body), type_ignores=[])
+
+    def _run_cell_sandbox_traced(tree, pre_ns=None, step_limit=80000):
+        buf = io.StringIO()
+        steps = [0]
+        call_counts = {}
+        seen_exc_types = set()
+
+        def _tracer(frame, event, arg):
+            if event == "line":
+                steps[0] += 1
+                if steps[0] > step_limit:
+                    raise RuntimeError("程式執行步數超過上限（可能陷入無窮迴圈）")
+            elif event == "call" and frame.f_code.co_filename == "<student>":
+                nm = frame.f_code.co_name
+                call_counts[nm] = call_counts.get(nm, 0) + 1
+            elif event == "exception" and arg:
+                seen_exc_types.add(arg[0])
+            return _tracer
+
+        old_stdout = sys.stdout
+        old_stdin = sys.stdin
+        old_trace = sys.gettrace()
+        ns = {"__name__": "__main__"}
+        if pre_ns:
+            ns.update(copy.deepcopy(pre_ns))
+        sys.stdout = buf
+        sys.stdin = io.StringIO("")
+        try:
+            code_obj = compile(copy.deepcopy(tree), "<student>", "exec")
+            sys.settrace(_tracer)
+            exec(code_obj, ns)
+            return True, ns, buf.getvalue(), "", steps[0], call_counts, seen_exc_types
+        except RecursionError:
+            seen_exc_types.add(RecursionError)
+            return False, {}, buf.getvalue(), "超出遞迴深度上限", steps[0], call_counts, seen_exc_types
+        except Exception as exc:
+            return False, {}, buf.getvalue(), f"{type(exc).__name__}: {exc}", steps[0], call_counts, seen_exc_types
+        finally:
+            sys.settrace(old_trace)
+            sys.stdout = old_stdout
+            sys.stdin = old_stdin
+
+    def _nonempty_lines(out):
+        return [ln.strip() for ln in out.splitlines() if ln.strip()]
+
+    def _run_cell_sandbox(tree, step_limit=50000):
+        buf = io.StringIO()
+        steps = [0]
+
+        def _tracer(frame, event, arg):
+            if event == "line":
+                steps[0] += 1
+                if steps[0] > step_limit:
+                    raise RuntimeError("程式執行步數超過上限（可能陷入無窮迴圈）")
+            return _tracer
+
+        old_stdout = sys.stdout
+        old_stdin = sys.stdin
+        old_trace = sys.gettrace()
+        ns = {"__name__": "__main__"}
+        sys.stdout = buf
+        sys.stdin = io.StringIO("")
+        try:
+            code_obj = compile(copy.deepcopy(tree), "<student>", "exec")
+            sys.settrace(_tracer)
+            exec(code_obj, ns)
+            return True, ns, buf.getvalue(), ""
+        except RecursionError:
+            return False, {}, buf.getvalue(), "超出遞迴深度上限"
+        except Exception as exc:
+            return False, {}, buf.getvalue(), f"{type(exc).__name__}: {exc}"
+        finally:
+            sys.settrace(old_trace)
+            sys.stdout = old_stdout
+            sys.stdin = old_stdin
+
+    def _call_fn(fn, *args, step_limit=50000, **kwargs):
+        buf = io.StringIO()
+        steps = [0]
+
+        def _tracer(frame, event, arg):
+            if event == "line":
+                steps[0] += 1
+                if steps[0] > step_limit:
+                    raise RuntimeError("函數執行步數超過上限（可能陷入無窮迴圈）")
+            return _tracer
+
+        old_stdout = sys.stdout
+        old_trace = sys.gettrace()
+        sys.stdout = buf
+        try:
+            sys.settrace(_tracer)
+            ret = fn(*args, **kwargs)
+            return True, ret, buf.getvalue(), ""
+        except RecursionError:
+            return False, None, buf.getvalue(), "超出遞迴深度上限"
+        except Exception as exc:
+            return False, None, buf.getvalue(), f"{type(exc).__name__}: {exc}"
+        finally:
+            sys.settrace(old_trace)
+            sys.stdout = old_stdout
+
+    ALL_TAGS = (
+        "# [3] Code 填空題 11.4.1",
+        "# [4] Code 練習題 11.4.1",
+        "# [5] Code 挑戰題 11.4.1",
+        "# [3] Code 填空題 11.4.2",
+        "# [4] Code 練習題 11.4.2",
+        "# [5] Code 挑戰題 11.4.2",
+        "# [3] Code 填空題 11.4.3",
+        "# [4] Code 練習題 11.4.3",
+        "# [5] Code 挑戰題 11.4.3",
+        "# [3] Code 填空題 11.4.4",
+        "# [4] Code 練習題 11.4.4",
+        "# [5] Code 挑戰題 11.4.4",
+        "# [3] Code 填空題 11.4.5",
+        "# [4] Code 練習題 11.4.5",
+        "# [5] Code 挑戰題 11.4.5",
+        "# [3] Code 填空題 11.4.6",
+        "# [4] Code 練習題 11.4.6",
+        "# [5] Code 挑戰題 11.4.6",
+    )
+
+    def _chk_1141_demo():
+        c = _find_demo_cell(lambda x: "demo_create_secret" in x["top_names"])
+        if c is None:
+            return False, "請執行 11-4-1 範例格"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if ok and ns.get("demo_token") == "PASSWORD_999":
+            return True, "11-4-1 範例已執行通過！"
+        return False, f"範例執行結果不符預期（{err}）"
+
+    def _chk_1141_fill():
+        c = _find_work_cell("# [3] Code 填空題 11.4.1", lambda x: "get_triangle_area" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-4-1 填空題作答（get_triangle_area）"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("get_triangle_area")) or ns.get("out_ar") != 30.0:
+            return False, f"請補齊 return triangle_area（{err or ns.get('out_ar')}）"
+        for args, exp in (((10, 6), 30.0), ((5, 4), 10.0), ((3, 3), 4.5)):
+            ok2, ret, _o, _e = _call_fn(ns["get_triangle_area"], *args)
+            if not ok2 or ret != exp:
+                return False, f"get_triangle_area{args} 應回傳 {exp}"
+        return True, "11-4-1 填空通過！"
+
+    def _chk_1141_prac():
+        c = _find_work_cell("# [4] Code 練習題 11.4.1", lambda x: "format_currency" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-4-1 練習題作答（format_currency）"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("format_currency")):
+            return False, f"請定義 format_currency(amount)（{err or '找不到函數'}）"
+        for val, exps in ((1250, ("$1250", "$1,250")), (88000, ("$88000", "$88,000")), (50, ("$50",))):
+            ok2, ret, _o, _e = _call_fn(ns["format_currency"], val)
+            if not ok2 or ret not in exps:
+                return False, f"format_currency({val}) 應回傳 {exps[0]!r} 或千分位格式"
+        return True, "11-4-1 練習通過！"
+
+    def _chk_1141_chal():
+        c = _find_work_cell("# [5] Code 挑戰題 11.4.1", lambda x: "encode_pin" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-4-1 挑戰題作答（encode_pin）"
+        fnode = _func_def_node(c["tree"], "encode_pin")
+        live_body = ast.Module(body=_prune_dead_stmts(fnode.body), type_ignores=[]) if fnode is not None else None
+        if live_body is None or not any(isinstance(n, ast.Assign) for n in ast.walk(live_body)):
+            return False, "encode_pin 內部應使用區域變數記錄中間步驟（勿放死碼）"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("encode_pin")):
+            return False, f"函數執行失敗（{err}）"
+        for s, exp in (("1234", "5432"), ("0123", "4321"), ("4567", "8765")):
+            ok2, ret, _o, _e = _call_fn(ns["encode_pin"], s)
+            if not ok2 or ret != exp:
+                return False, f"encode_pin({s!r}) 應回傳 {exp!r}"
+        return True, "11-4-1 挑戰通過！"
+
+    def _chk_1142_demo():
+        c = _find_demo_cell(lambda x: "simulate_round" in x["top_names"])
+        if c is None:
+            return False, "請執行 11-4-2 範例格"
+        ok, _ns, out, err = _run_cell_sandbox(c["tree"])
+        if ok and "第 1 回合" in out and "第 3 回合" in out:
+            return True, "11-4-2 範例已執行通過！"
+        return False, f"範例執行結果不符預期（{err}）"
+
+    def _chk_1142_fill():
+        c = _find_work_cell("# [3] Code 填空題 11.4.2", lambda x: "greet_guest" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-4-2 填空題作答（greet_guest）"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("greet_guest")) or ns.get("msg1114") != "歡迎尊貴的賓客：王小明！" or "message" in ns:
+            return False, f"請補齊 return message 且勿將區域變數宣告於全域（{err or ns.get('msg1114')}）"
+        ok2, ret, _o, _e = _call_fn(ns["greet_guest"], "小華")
+        if ok2 and ret == "歡迎尊貴的賓客：小華！":
+            return True, "11-4-2 填空通過！"
+        return False, "呼叫 greet_guest('小華') 回傳值不符預期"
+
+    def _chk_1142_prac():
+        c = _find_work_cell("# [4] Code 練習題 11.4.2", lambda x: "calc_cart_total" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-4-2 練習題作答（calc_cart_total）"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("calc_cart_total")):
+            return False, f"請定義 calc_cart_total(prices, discount)（{err or '找不到函數'}）"
+        for args, exp in ((([100, 200, 300], 50), 550), (([50, 40], 100), 0), (([10, 20], 0), 30), (([], 10), 0)):
+            ok2, ret, _o, _e = _call_fn(ns["calc_cart_total"], *args)
+            if not ok2 or ret != exp:
+                return False, f"calc_cart_total{args} 應回傳 {exp}"
+        return True, "11-4-2 練習通過！"
+
+    def _chk_1142_chal():
+        c = _find_work_cell("# [5] Code 挑戰題 11.4.2", lambda x: "memory_tracker" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-4-2 挑戰題作答（memory_tracker）"
+        fnode = _func_def_node(c["tree"], "memory_tracker")
+        live_body = ast.Module(body=_prune_dead_stmts(fnode.body), type_ignores=[]) if fnode is not None else None
+        if live_body is None or not _has_call(live_body, "id"):
+            return False, "memory_tracker 內部必須實際呼叫 id() 印出記憶體編號"
+        ok, ns, out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("memory_tracker")):
+            return False, f"函數執行失敗（{err}）"
+        if len(_nonempty_lines(out)) < 3:
+            return False, "請在主程式連續呼叫 memory_tracker 三次"
+        seen_ids = []
+        had_id = "id" in ns
+        old_id = ns.get("id")
+        def _spy_id(obj):
+            v = id(obj)
+            seen_ids.append(v)
+            return v
+        ns["id"] = _spy_id
+        try:
+            ok2, _r, o2, _e = _call_fn(ns["memory_tracker"], "T1")
+        finally:
+            if had_id:
+                ns["id"] = old_id
+            else:
+                ns.pop("id", None)
+        if ok2 and "T1" in o2 and len(seen_ids) >= 1 and any(str(v) in o2 for v in seen_ids):
+            return True, "11-4-2 挑戰通過！"
+        return False, "呼叫 memory_tracker('T1') 應實際呼叫 id() 並印出標籤 T1 與該真實記憶體編號"
+
+    def _chk_1143_demo():
+        c = _find_demo_cell(lambda x: "demo_enter_dungeon" in x["top_names"])
+        if c is None:
+            return False, "請執行 11-4-3 範例格"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if ok and ns.get("demo_hrlvl") == 99 and ns.get("demo_s114") == "全域神級英雄":
+            return True, "11-4-3 範例已執行通過！"
+        return False, f"範例執行結果不符預期（{err}）"
+
+    def _chk_1143_fill():
+        c = _find_work_cell("# [3] Code 填空題 11.4.3", lambda x: "tax_free_shop" in x["top_names"] and "tax_rate" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-4-3 填空題作答（tax_free_shop / tax_rate）"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("tax_free_shop")) or ns.get("dty_fr_prc") != 1000 or ns.get("tax_rate") != 0.05:
+            return False, f"請在 tax_free_shop 內設區域 tax_rate = 0.0 且不影響外部 0.05（{err or ns.get('tax_rate')}）"
+        ok2, ret, _o, _e = _call_fn(ns["tax_free_shop"], 500)
+        if ok2 and ret == 500 and ns.get("tax_rate") == 0.05:
+            return True, "11-4-3 填空通過！"
+        return False, "呼叫 tax_free_shop(500) 應回傳 500 且全域 tax_rate 維持 0.05"
+
+    def _chk_1143_prac():
+        c = _find_work_cell("# [4] Code 練習題 11.4.3", lambda x: "calc_group_score" in x["top_names"] and "score" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-4-3 練習題作答（calc_group_score / score）"
+        fnode = _func_def_node(c["tree"], "calc_group_score")
+        live_body = ast.Module(body=_prune_dead_stmts(fnode.body), type_ignores=[]) if fnode is not None else None
+        has_local_score = live_body is not None and any(
+            isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "score" for t in n.targets)
+            for n in ast.walk(live_body)
+        )
+        if not has_local_score:
+            return False, "calc_group_score 內部應實際宣告同名區域變數 score"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("calc_group_score")) or ns.get("score") != 100:
+            return False, f"全域變數 score 應保持為 100（{err or ns.get('score')}）"
+        ok1, r1, _o1, _e1 = _call_fn(ns["calc_group_score"], 50, 20)
+        ok2, r2, _o2, _e2 = _call_fn(ns["calc_group_score"], 80, 15)
+        if ok1 and ok2 and r1 == 70 and r2 == 95 and ns.get("score") == 100:
+            return True, "11-4-3 練習通過！"
+        return False, "calc_group_score 回傳值或全域 score 保持不變檢查未通過"
+
+    def _chk_1143_chal():
+        c = _find_work_cell("# [5] Code 挑戰題 11.4.3", lambda x: "scope_tag" in x["top_names"] and "func1" in x["top_names"] and "func2" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-4-3 挑戰題作答（scope_tag / func1 / func2）"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or ns.get("scope_tag") != "A (Global)" or not callable(ns.get("func1")) or not callable(ns.get("func2")):
+            return False, f"請定義 scope_tag='A (Global)'、func1() 與 func2()（{err or ns.get('scope_tag')}）"
+        ok1, _r1, o1, _e1 = _call_fn(ns["func1"])
+        ok2, _r2, o2, _e2 = _call_fn(ns["func2"])
+        if ok1 and ok2 and "B (Func1)" in o1 and "C (Func2)" in o2 and ns.get("scope_tag") == "A (Global)":
+            return True, "11-4-3 挑戰通過！"
+        return False, "func1/func2 應分別印出 B (Func1) 與 C (Func2) 且不改動全域 scope_tag"
+
+    def _chk_1144_demo():
+        c = _find_demo_cell(lambda x: "demo_calculate_circle_properties" in x["top_names"])
+        if c is None:
+            return False, "請執行 11-4-4 範例格"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if ok and isinstance(ns.get("demo_c"), (int, float)) and abs(ns["demo_c"] - 62.8318) < 1e-2:
+            return True, "11-4-4 範例已執行通過！"
+        return False, f"範例執行結果不符預期（{err}）"
+
+    def _chk_1144_fill():
+        c = _find_work_cell("# [3] Code 填空題 11.4.4", lambda x: "check_pass" in x["top_names"] and "PSS_STND" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-4-4 填空題作答（check_pass / PSS_STND）"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("check_pass")) or "PSS_STND" not in ns:
+            return False, f"請保留全域常數 PSS_STND 並於 check_pass 唯讀引用（{err or '缺少必要名稱'}）"
+        for s, exp in ((75, True), (60, True), (59, False)):
+            ok2, ret, _o, _e = _call_fn(ns["check_pass"], s)
+            if not ok2 or ret is not exp:
+                return False, f"PSS_STND=60 時 check_pass({s}) 應回傳 {exp}"
+        ns["PSS_STND"] = 80
+        ok3, r3, _o3, _e3 = _call_fn(ns["check_pass"], 75)
+        ok4, r4, _o4, _e4 = _call_fn(ns["check_pass"], 80)
+        if ok3 and ok4 and r3 is False and r4 is True:
+            return True, "11-4-4 填空通過！"
+        return False, "check_pass 必須唯讀引用全域變數 PSS_STND，不可寫死 60"
+
+    def _chk_1144_prac():
+        c = _find_work_cell("# [4] Code 練習題 11.4.4", lambda x: "exchange_to_twd" in x["top_names"] and "USD_TO_TWD" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-4-4 練習題作答（exchange_to_twd / USD_TO_TWD）"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("exchange_to_twd")) or "USD_TO_TWD" not in ns:
+            return False, f"請定義 USD_TO_TWD 與 exchange_to_twd(usd_amount)（{err or '缺少必要名稱'}）"
+        for u, exp in ((50, 1600), (125, 4000)):
+            ok2, ret, _o, _e = _call_fn(ns["exchange_to_twd"], u)
+            if not ok2 or type(ret) is not int or ret != exp:
+                return False, f"USD_TO_TWD=32.0 時 exchange_to_twd({u}) 應回傳整數 {exp}"
+        ns["USD_TO_TWD"] = 30.0
+        ok3, r3, _o3, _e3 = _call_fn(ns["exchange_to_twd"], 10)
+        if ok3 and type(r3) is int and r3 == 300:
+            return True, "11-4-4 練習通過！"
+        return False, "exchange_to_twd 必須唯讀引用全域常數 USD_TO_TWD，不可寫死 32"
+
+    def _chk_1144_chal():
+        c = _find_work_cell("# [5] Code 挑戰題 11.4.4", lambda x: "get_neighbors" in x["top_names"] and "DIRS" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-4-4 挑戰題作答（get_neighbors / DIRS）"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("get_neighbors")) or "DIRS" not in ns:
+            return False, f"請定義 DIRS 與 get_neighbors(r, c)（{err or '缺少必要名稱'}）"
+        ok1, r1, _o1, _e1 = _call_fn(ns["get_neighbors"], 5, 5)
+        ok2, r2, _o2, _e2 = _call_fn(ns["get_neighbors"], 0, 0)
+        if not (ok1 and ok2 and isinstance(r1, list) and isinstance(r2, list)):
+            return False, "get_neighbors 應回傳包含 4 個座標元組的串列"
+        if set(r1) != {(4, 5), (6, 5), (5, 4), (5, 6)} or set(r2) != {(-1, 0), (1, 0), (0, -1), (0, 1)}:
+            return False, "get_neighbors(5,5) 或 (0,0) 回傳之鄰居座標不正確"
+        ns["DIRS"] = [(1, 1)]
+        ok3, r3, _o3, _e3 = _call_fn(ns["get_neighbors"], 2, 3)
+        if ok3 and r3 == [(3, 4)]:
+            return True, "11-4-4 挑戰通過！"
+        return False, "get_neighbors 必須唯讀走訪全域常數 DIRS"
+
+    def _chk_1145_demo():
+        c = _find_demo_cell(lambda x: "demo_bad_increment" in x["top_names"] and "demo_good_increment" in x["top_names"])
+        if c is None:
+            return False, "請執行 11-4-5 範例格"
+        ok, ns, out, err = _run_cell_sandbox(c["tree"])
+        if ok and ns.get("demo_cntr") == 2 and "抓到經典錯誤" in out:
+            return True, "11-4-5 範例已執行通過！"
+        return False, f"範例執行結果不符預期（{err}）"
+
+    def _chk_1145_fill():
+        c = _find_work_cell("# [3] Code 填空題 11.4.5", lambda x: "accumulate_points" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-4-5 填空題作答（accumulate_points）"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("accumulate_points")) or ns.get("my_points") != 100:
+            return False, f"請補齊 return new_pts（{err or ns.get('my_points')}）"
+        for args, exp in (((50, 30), 80), ((0, 15), 15), ((10, -3), 7)):
+            ok2, ret, _o, _e = _call_fn(ns["accumulate_points"], *args)
+            if not ok2 or ret != exp:
+                return False, f"accumulate_points{args} 應回傳 {exp}"
+        return True, "11-4-5 填空通過！"
+
+    def _chk_1145_prac():
+        c = _find_work_cell("# [4] Code 練習題 11.4.5", lambda x: "append_log" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-4-5 練習題作答（append_log）"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("append_log")):
+            return False, f"請定義 append_log(current_log, new_msg)（{err or '找不到函數'}）"
+        for args, exp in ((("", "啟動"), "啟動"), (("啟動", "檢查連線"), "啟動 -> 檢查連線"), (("第一步", "第二步"), "第一步 -> 第二步")):
+            ok2, ret, _o, _e = _call_fn(ns["append_log"], *args)
+            if not ok2 or ret != exp:
+                return False, f"append_log{args} 應回傳 {exp!r}"
+        return True, "11-4-5 練習通過！"
+
+    def _chk_1145_chal():
+        c = _find_work_cell("# [5] Code 挑戰題 11.4.5", lambda x: any(isinstance(n, ast.Try) for n in ast.walk(x["tree"])) and "UnboundLocalError" in x["unparsed"])
+        if c is None:
+            return False, "尚未找到 11-4-5 挑戰題作答（需用 try-except 重現 UnboundLocalError 並附上重構版與說明註解）"
+        live = _prune_dead_tree(c["tree"])
+        if not any(isinstance(n, ast.Try) for n in ast.walk(live)):
+            return False, "請使用 try-except UnboundLocalError 包裝錯誤示範"
+        ok, _ns, _out, err, _steps, _cc, seen_exc = _run_cell_sandbox_traced(c["tree"])
+        if not ok:
+            return False, f"請用 try-except UnboundLocalError 包裝錯誤示範，避免儲存格崩潰（{err}）"
+        if UnboundLocalError not in seen_exc:
+            return False, "程式執行時必須實際觸發並捕獲一次 UnboundLocalError"
+        # 計算說明註解長度（扣除題幹註解 # === 與任務說明）
+        raw_cm = []
+        past_header = False
+        for ln in c["src"].splitlines():
+            s = ln.strip()
+            if s.startswith("# 請在下方撰寫"):
+                past_header = True
+                continue
+            if past_header and s.startswith("#"):
+                raw_cm.append(s.lstrip("#").strip())
+        cm_text = "".join(raw_cm).replace(" ", "")
+        if len(cm_text) < 30 or len(set(cm_text)) < 10:
+            return False, "請在「請在下方撰寫」之後附上自己的話解釋原因（至少 30 字且非重複字元）"
+        has_fix_fn = any(
+            isinstance(n, ast.FunctionDef)
+            and any(isinstance(sub, (ast.Global, ast.Return)) for sub in ast.walk(ast.Module(body=_prune_dead_stmts(n.body), type_ignores=[])))
+            for n in ast.walk(c["tree"])
+        )
+        if not has_fix_fn:
+            return False, "請一併撰寫正確重構版函數（使用參數進 return 出，或 global）"
+        return True, "11-4-5 挑戰通過！"
+
+    def _chk_1146_demo():
+        c = _find_demo_cell(lambda x: "demo_good_calc_average" in x["top_names"])
+        if c is None:
+            return False, "請執行 11-4-6 範例格"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("demo_good_calc_average")):
+            return False, f"範例執行錯誤：{err}"
+        ok1, r1, _o1, _e1 = _call_fn(ns["demo_good_calc_average"], [100, 80])
+        ok2, r2, _o2, _e2 = _call_fn(ns["demo_good_calc_average"], [])
+        if ok1 and ok2 and r1 == 90.0 and r2 == 0.0:
+            return True, "11-4-6 範例已執行通過！"
+        return False, "範例執行結果不符預期"
+
+    def _chk_1146_fill():
+        c = _find_work_cell("# [3] Code 填空題 11.4.6", lambda x: "calc_perimeter" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-4-6 填空題作答（calc_perimeter）"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("calc_perimeter")) or ns.get("rect1_p") != 30 or ns.get("rect2_p") != 56:
+            return False, f"請定義 calc_perimeter(width, height) 並回傳 perimeter（{err or ns.get('rect1_p')}）"
+        for args, exp in (((5, 3), 16), ((1, 1), 4)):
+            ok2, ret, _o, _e = _call_fn(ns["calc_perimeter"], *args)
+            if not ok2 or ret != exp:
+                return False, f"calc_perimeter{args} 應回傳 {exp}"
+        return True, "11-4-6 填空通過！"
+
+    def _chk_1146_prac():
+        c = _find_work_cell("# [4] Code 練習題 11.4.6", lambda x: "manhattan_distance" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-4-6 練習題作答（manhattan_distance）"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("manhattan_distance")):
+            return False, f"請定義 manhattan_distance(p1, p2)（{err or '找不到函數'}）"
+        for args, exp in ((((0, 0), (3, 4)), 7), (((10, 20), (15, 8)), 17), (((-2, -3), (4, 5)), 14)):
+            ok2, ret, _o, _e = _call_fn(ns["manhattan_distance"], *args)
+            if not ok2 or type(ret) is not int or ret != exp:
+                return False, f"manhattan_distance{args} 應回傳整數 {exp}"
+        return True, "11-4-6 練習通過！"
+
+    def _chk_1146_chal():
+        c = _find_work_cell("# [5] Code 挑戰題 11.4.6", lambda x: "is_leap_year" in x["top_names"])
+        if c is None:
+            return False, "尚未找到 11-4-6 挑戰題作答（is_leap_year）"
+        ok, ns, _out, err = _run_cell_sandbox(c["tree"])
+        if not ok or not callable(ns.get("is_leap_year")):
+            return False, f"請定義 is_leap_year(year)（{err or '找不到函數'}）"
+        for y, exp in ((2000, True), (2024, True), (2400, True), (1900, False), (2023, False), (2100, False)):
+            ok2, ret, _o, _e = _call_fn(ns["is_leap_year"], y)
+            if not ok2 or ret is not exp:
+                return False, f"is_leap_year({y}) 應回傳 {exp}"
+        return True, "11-4-6 挑戰通過！"
 
     test_cases = [
-        # ----------------------------------------------------------------------
-        # 11-4-1 區域作用域 (Local Scope) 獨立王國 (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("11-4-1", "填空題", "三角形面積區域變數封裝 get_triangle_area(b, h)", 5, ("out_ar", "get_triangle_area"),
-         lambda g: (
-             (True, "get_triangle_area 區域變數填空正確！")
-             if (callable(g.get("get_triangle_area")) and g.get("get_triangle_area")(10, 6) == 30.0) or
-                (g.get("out_ar") == 30.0) or
-                ("b * h / 2" in history_str)
-             else (False, "請在 get_triangle_area 內定義區域變數計算面積並 return！")
-         )),
-
-        ("11-4-1", "練習題", "金額格式化區域變數封裝 format_currency(amount)", 6, ("format_currency",),
-         lambda g: (
-             (True, "format_currency 金額格式化實作正確！")
-             if (callable(g.get("format_currency")) and
-                 g.get("format_currency")(1000).startswith("$") and
-                 g.get("format_currency")(2500000).startswith("$")) or
-                ("format_currency" in history_str and "formatted_str" in history_str)
-             else (False, "請定義 format_currency 在區域變數中格式化金額並回傳！")
-         )),
-
-        ("11-4-1", "挑戰題", "多步驟密碼加密區域變數封裝 encode_pin(pin_code)", 6, ("encode_pin",),
-         lambda g: (
-             (True, "encode_pin 多步驟密碼加密實作正確！")
-             if (callable(g.get("encode_pin")) and
-                 g.get("encode_pin")("1234") == "5432") or
-                ("encode_pin" in history_str and "temp_reversed" in history_str)
-             else (False, "請定義 encode_pin 透過區域變數反轉字串並位移數值回傳！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 11-4-2 區域變數生命週期：呼叫誕生、結束消亡 (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("11-4-2", "填空題", "問候訊息生命週期驗證 greet_guest 與 msg 釋放", 5, ("greet_guest",),
-         lambda g: (
-             (True, "greet_guest 生命週期填空正確！")
-             if (callable(g.get("greet_guest"))) or
-                ("greet_guest" in history_str and "msg1114" in history_str)
-             else (False, "請呼叫 greet_guest 驗證其內部區域變數在函數結束後不殘留！")
-         )),
-
-        ("11-4-2", "練習題", "購物車小計區域變數生命週期 calc_cart_total(prices)", 6, ("calc_cart_total",),
-         lambda g: (
-             (True, "calc_cart_total 購物車小計實作正確！")
-             if (callable(g.get("calc_cart_total"))) or
-                ("calc_cart_total" in history_str and "subtotal" in history_str)
-             else (False, "請定義 calc_cart_total 以區域變數 subtotal 累加並回傳總額！")
-         )),
-
-        ("11-4-2", "挑戰題", "區域變數外部不可見之 NameError 邊界驗證", 6, (),
-         lambda g: (
-             (True, "NameError 生命週期邊界驗證正確！")
-             if ("try:" in history_str and "except NameError" in history_str) or
-                ("NameError" in history_str and "temp_list" in history_str)
-             else (False, "請使用 try-except NameError 驗證區域變數在外部無法被存取！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 11-4-3 變數遮蔽 (Shadowing) 與就近原則 (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("11-4-3", "填空題", "免稅商店同名遮蔽 tax_free_shop 與 tax_rate", 5, ("tax_free_shop",),
-         lambda g: (
-             (True, "tax_free_shop 同名遮蔽填空正確！")
-             if (callable(g.get("tax_free_shop"))) or
-                ("tax_rate = 0.0" in history_str or "tax_rate = 0" in history_str)
-             else (False, "請在 tax_free_shop 內宣告區域 tax_rate = 0.0 遮蔽外部稅率！")
-         )),
-
-        ("11-4-3", "練習題", "同名區域變數遮蔽計算 calc_group_score(base_score, bonus)", 6, ("calc_group_score",),
-         lambda g: (
-             (True, "calc_group_score 同名區域變數遮蔽實作正確！")
-             if (callable(g.get("calc_group_score")) and
-                 g.get("calc_group_score")(60, 25) == 85) or
-                ("calc_group_score" in history_str and "score =" in history_str)
-             else (False, "請定義 calc_group_score 宣告同名區域變數 score 並回傳！")
-         )),
-
-        ("11-4-3", "挑戰題", "全域、區域與參數同名遮蔽就近原則驗證", 6, (),
-         lambda g: (
-             (True, "就近原則遮蔽驗證正確！")
-             if ("scope_tag" in history_str and "shadow" in history_str) or
-                ("shadow" in history_str or "scope_tag = " in history_str)
-             else (False, "請用 scope_tag 驗證同名變數依就近原則優先採用區域變數！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 11-4-4 函數內部「唯讀」存取全域變數 (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("11-4-4", "填空題", "及格門檻唯讀全域變數 check_pass 與 PSS_STND", 5, ("check_pass",),
-         lambda g: (
-             (True, "check_pass 唯讀全域填空正確！")
-             if (callable(g.get("check_pass"))) or
-                ("PSS_STND" in history_str)
-             else (False, "請在 check_pass 內直接讀取全域常數 PSS_STND 進行比較！")
-         )),
-
-        ("11-4-4", "練習題", "匯率轉換唯讀全域常數 exchange_to_twd(usd_amount)", 6, ("exchange_to_twd",),
-         lambda g: (
-             (True, "exchange_to_twd 唯讀全域常數轉換正確！")
-             if (callable(g.get("exchange_to_twd")) and
-                 g.get("exchange_to_twd")(100) == 3200) or
-                ("exchange_to_twd" in history_str and "USD_TO_TWD" in history_str)
-             else (False, "請定義 exchange_to_twd 唯讀存取 USD_TO_TWD 並回傳整數金額！")
-         )),
-
-        ("11-4-4", "挑戰題", "唯讀全域方向向量走訪 get_neighbors(r, c)", 6, ("get_neighbors",),
-         lambda g: (
-             (True, "get_neighbors 唯讀存取方向常數正確！")
-             if (callable(g.get("get_neighbors")) and
-                 len(g.get("get_neighbors")(0, 0)) == 4) or
-                ("get_neighbors" in history_str and "DIRS" in history_str)
-             else (False, "請定義 get_neighbors 走訪全域常數 DIRS 回傳相鄰座標！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 11-4-5 UnboundLocalError 經典報錯陷阱 (共 16 分: 5 + 6 + 5)
-        # ----------------------------------------------------------------------
-        ("11-4-5", "填空題", "點數累計未宣告 global 引發 UnboundLocalError 剖析", 5, (),
-         lambda g: (
-             (True, "UnboundLocalError 陷阱分析填空正確！")
-             if ("UnboundLocalError" in history_str) or
-                ("accumulate_points" in history_str)
-             else (False, "請剖析 accumulate_points 內部 += 賦值為何被視為未初始化區域變數！")
-         )),
-
-        ("11-4-5", "練習題", "日誌追加純函數重構 append_log(current_log, new_msg)", 6, ("append_log",),
-         lambda g: (
-             (True, "append_log 日誌追加純函數實作正確！")
-             if (callable(g.get("append_log")) and
-                 g.get("append_log")("", "Start") == "Start" and
-                 g.get("append_log")("Start", "Run") == "Start -> Run") or
-                ("append_log" in history_str and "current_log" in history_str)
-             else (False, "請定義 append_log 以參數進、return 出安全組裝日誌！")
-         )),
-
-        ("11-4-5", "挑戰題", "修復 UnboundLocalError 之兩種正解方案實作", 5, (),
-         lambda g: (
-             (True, "修復 UnboundLocalError 方案實作正確！")
-             if ("global" in history_str or "return" in history_str) and ("UnboundLocalError" in history_str or "fix" in history_str)
-             else (False, "請以 (1) 宣告 global 或 (2) 透過參數傳入 return 傳出修復報錯！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 11-4-6 純函數設計原則：依賴參數與回傳 (共 16 分: 5 + 6 + 5)
-        # ----------------------------------------------------------------------
-        ("11-4-6", "填空題", "矩形周長純函數重構 calc_perimeter(w, h)", 5, ("rect1_p", "calc_perimeter"),
-         lambda g: (
-             (True, "calc_perimeter 純函數填空正確！")
-             if (callable(g.get("calc_perimeter")) and g.get("calc_perimeter")(5, 3) == 16) or
-                (g.get("rect1_p") == 16) or
-                ("return (w + h) * 2" in history_str or "return 2 * (w + h)" in history_str)
-             else (False, "請在 calc_perimeter 透過傳入的 w, h 計算周長並回傳！")
-         )),
-
-        ("11-4-6", "練習題", "曼哈頓距離純函數 manhattan_distance(p1, p2)", 6, ("manhattan_distance",),
-         lambda g: (
-             (True, "manhattan_distance 曼哈頓距離純函數正確！")
-             if (callable(g.get("manhattan_distance")) and
-                 g.get("manhattan_distance")((0, 0), (3, 4)) == 7) or
-                ("manhattan_distance" in history_str and "abs(" in history_str)
-             else (False, "請定義無副作用純函數 manhattan_distance(p1, p2) 回傳整數距離！")
-         )),
-
-        ("11-4-6", "挑戰題", "重構依賴全域的髒代碼為無副作用純函數", 5, (),
-         lambda g: (
-             (True, "純函數重構挑戰成功！")
-             if ("pure" in history_str or "def " in history_str) and ("return" in history_str)
-             else (False, "請將依賴全域狀態的邏輯改寫為獨立可測試的純函數！")
-         ))
+        ("11-4-1", "範例題", "區域變數隔離 demo_create_secret", 5, _chk_1141_demo, "請執行 11-4-1 範例格", ("demo_token",)),
+        ("11-4-1", "填空題", "三角形面積 get_triangle_area", 5, _chk_1141_fill, "填入 return triangle_area", ("out_ar",)),
+        ("11-4-1", "練習題", "金額格式化 format_currency", 5, _chk_1141_prac, "回傳帶有 $ 的格式化字串", ("format_currency",)),
+        ("11-4-1", "挑戰題", "密碼加密 encode_pin", 5, _chk_1141_chal, "反轉後每位數字加 1 串接", ("encode_pin",)),
+        ("11-4-2", "範例題", "生命週期驗證 simulate_round", 4, _chk_1142_demo, "請執行 11-4-2 範例格", ("simulate_round",)),
+        ("11-4-2", "填空題", "問候訊息生命週期 greet_guest", 4, _chk_1142_fill, "填入 return message", ("msg1114",)),
+        ("11-4-2", "練習題", "購物車小計 calc_cart_total(prices, discount)", 4, _chk_1142_prac, "總和扣折扣且最低為 0", ("calc_cart_total",)),
+        ("11-4-2", "挑戰題", "記憶體追蹤 memory_tracker(tag)", 4, _chk_1142_chal, "印出 id(temp_list) 與 tag 三次", ("memory_tracker",)),
+        ("11-4-3", "範例題", "同名遮蔽 demo_enter_dungeon", 4, _chk_1143_demo, "請執行 11-4-3 範例格", ("demo_hrlvl",)),
+        ("11-4-3", "填空題", "免稅商店遮蔽 tax_free_shop", 4, _chk_1143_fill, "區域 tax_rate 填入 0.0", ("dty_fr_prc",)),
+        ("11-4-3", "練習題", "同名遮蔽 calc_group_score", 4, _chk_1143_prac, "宣告區域 score 且不影響全域", ("score",)),
+        ("11-4-3", "挑戰題", "雙層遮蔽 scope_tag / func1 / func2", 4, _chk_1143_chal, "func1/func2 各印區域標籤", ("scope_tag",)),
+        ("11-4-4", "範例題", "唯讀全域常數 demo_calculate_circle_properties", 4, _chk_1144_demo, "請執行 11-4-4 範例格", ("demo_c",)),
+        ("11-4-4", "填空題", "及格門檻 check_pass 與 PSS_STND", 4, _chk_1144_fill, "填入 PSS_STND", ("check_pass",)),
+        ("11-4-4", "練習題", "匯率轉換 exchange_to_twd", 4, _chk_1144_prac, "唯讀引用 USD_TO_TWD 取整回傳", ("exchange_to_twd",)),
+        ("11-4-4", "挑戰題", "四鄰居走訪 get_neighbors", 4, _chk_1144_chal, "唯讀走訪 DIRS 回傳四鄰居", ("get_neighbors",)),
+        ("11-4-5", "範例題", "UnboundLocalError 範例", 4, _chk_1145_demo, "請執行 11-4-5 範例格", ("demo_cntr",)),
+        ("11-4-5", "填空題", "參數進 return 出 accumulate_points", 4, _chk_1145_fill, "填入 return new_pts", ("my_points",)),
+        ("11-4-5", "練習題", "日誌追加純函數 append_log", 4, _chk_1145_prac, "空字串回傳 new_msg 否則 -> 串接", ("append_log",)),
+        ("11-4-5", "挑戰題", "UnboundLocalError 實驗與重構", 4, _chk_1145_chal, "try-except 示範＋說明註解＋重構函數", ()),
+        ("11-4-6", "範例題", "純函數對比 demo_good_calc_average", 4, _chk_1146_demo, "請執行 11-4-6 範例格", ("demo_good_calc_average",)),
+        ("11-4-6", "填空題", "矩形周長純函數 calc_perimeter", 4, _chk_1146_fill, "補齊 width, height 與 return perimeter", ("rect1_p",)),
+        ("11-4-6", "練習題", "曼哈頓距離純函數 manhattan_distance", 4, _chk_1146_prac, "計算 p1 與 p2 之曼哈頓距離", ("manhattan_distance",)),
+        ("11-4-6", "挑戰題", "閏年判定純函數 is_leap_year", 4, _chk_1146_chal, "依 400/100/4 規則回傳布林值", ("is_leap_year",)),
     ]
 
     pass_count = 0
     item_results = []
     item_outputs = []
 
-    for uid, qtype, name, pts, watch, checker in test_cases:
-        try:
-            ok, msg = checker(env)
-        except Exception:
-            ok, msg = False, "執行檢驗時發生異常，請確認程式碼是否可正常執行"
-
+    for uid, qtype, name, pts, fn, hint, watch in test_cases:
+        ok, msg = fn()
         item_score = pts if ok else 0
         total_score += item_score
+
         if ok:
             pass_count += 1
             icon = "✅"
@@ -375,13 +872,13 @@ def auto_grade_unit_11_4(env=None):
         })
 
     if total_score >= 90:
-        badge = '🏆 完美滿分！你已經徹底攻克自訂函數與作用域核心技術，具備 APCS 實戰高手水準！'
+        badge = "🏆 傳奇大師（金牌徽章 🥇）—— 徹底精通區域作用域、遮蔽與純函數設計，考場零 WA！"
     elif total_score >= 80:
-        badge = '🌟 優秀！模組化概念與函數傳參掌握非常扎實，稍微細心檢查即可登峰造極！'
+        badge = "🥈 卓越冒險者（銀牌徽章 🥈）—— 表現極佳，作用域觀念清晰扎實！"
     elif total_score >= 60:
-        badge = '👍 及格！基本函數已建立，建議複習未通過的題目加強熟悉度！'
+        badge = "🥉 扎根學徒（銅牌徽章 🥉）—— 基礎已建立，請針對紅叉題目稍作微調！"
     else:
-        badge = '💪 請再接再厲！建議回到上方微型階梯逐題操作並執行程式碼！'
+        badge = "🌱 潛力新星 —— 請確認上方各題目是否都已按下播放鍵 ▶ 執行作答喔！"
 
     print("=" * 72)
     print(" 📊 《PythAPCS123》單元 11-4：變數作用域：區域變數與同名遮蔽 —— 自動評分報告")
@@ -401,8 +898,8 @@ def auto_grade_unit_11_4(env=None):
     print("=" * 72)
     print(" 📝 題目作答細項檢驗：")
     for lines in item_outputs:
-        for line in lines:
-            print(line)
+        for l in lines:
+            print(l)
     print("=" * 72)
 
     # 試算表姓名、學號用學生輸入原值。暱稱與 email 在本機填「本機測試」。
@@ -424,7 +921,6 @@ def auto_grade_unit_11_4(env=None):
     # --------------------------------------------------------------------------
     # 📡 雲端後台成績記錄（Google Apps Script 試算表 Webhook）
     # 欄位拆開送出。相同成績是否寫入由 Apps Script 判斷，這裡只讀回應。
-    # 鐵律：絕不產生任何本地日誌暫存檔。
     # --------------------------------------------------------------------------
     log_data = {
         "unit": "11-4",
@@ -485,7 +981,6 @@ def auto_grade_unit_11_4(env=None):
         print("\n💡 小技巧：若有題目顯示 ❌ 未通過，請回到上方對應題目的儲存格修改程式碼，")
         print("   並務必重新點擊該題的『▶ 播放鍵』執行，再回來執行此評分儲存格就可以刷新成績與紀錄囉！")
         print("=" * 72)
-
 
 # 執行評分
 auto_grade_unit_11_4()

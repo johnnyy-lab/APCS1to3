@@ -7,7 +7,7 @@
 # 🕵️‍♂️【給順藤摸瓜找到這裡的程式冒險者 —— 一封來自教材團隊的良心提醒信】
 #
 # 嗨！聰明的同學：
-# 如果你有本事一路順著 Colab 的程式碼追查到這裡，並打開了這份評分腳本，
+# 如果你有本事一路順著 Colab 的程式碼追查到 GitHub，並打開了這份評分腳本，
 # 我們要真誠地為你喝采！這代表你具備敏銳的觀察力、駭客的探究精神，以及優異的程式直覺。
 # 這種「打破砂鍋問到底、想搞懂系統底層怎麼運作」的好奇心，正是優秀工程師最珍貴的特質。
 #
@@ -23,9 +23,8 @@
 # ==============================================================================
 
 import sys
-import signal
-import threading
 import os
+import ast
 import json
 import urllib.request
 import urllib.parse
@@ -39,6 +38,7 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 # 確保輸出支援 UTF-8
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
+
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -73,13 +73,13 @@ def _student_value(env, names):
     return ", ".join(parts)[:80]
 
 # ------------------------------------------------------------------------------
-# ------------------------------------------------------------------------------
 # 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
 # ------------------------------------------------------------------------------
 LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
 # 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
+GRADER_VERSION = "2026-12-28"
 NOTEBOOK_FILE = "PythAPCS123_14-8_couplet_apcs_g275.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -103,187 +103,160 @@ def fetch_google_account_info(env=None):
     google_name = str(env.get("google_name") or os.environ.get("GOOGLE_NAME") or "").strip() or None
     return google_email, google_name
 
-# ------------------------------------------------------------------------------
-# ------------------------------------------------------------------------------
-# 🔬 隔離重跑：第 14 章變數名跨格同名時的取值方式
-#
-# 第 14 章的範例、填空、練習格大量重用 u、d、verse、line、ans 這類名字，
-# 學生依序執行時後一格會覆蓋前一格，直接讀全域值會拿到別的題的答案。
-# 黃金標竿做法：先用每格獨有的常數設定（marker）從 IPython 輸入歷史 _ih
-# 定位學生實際執行的那一格，再在乾淨命名空間隔離重跑，取該格自己的結果。
-# 這樣既不受跨格覆蓋影響，也不會因為範例格含同樣的寫法就放水。
-# ------------------------------------------------------------------------------
 
-
-def _isolated_cell(env, marker, names):
-    """從 _ih 找最後一格含 marker 的程式碼，隔離重跑後回傳 {name: value}。
-
-    回傳 None 表示找不到該格或該格無法執行。取不到的名字不在字典裡，
-    checker 因此能分辨沒跑過與跑過但值不對。
-    """
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
     raw = env.get("_ih") or env.get("In") or []
     if not isinstance(raw, list):
-        return None
-    src = None
-    for item in reversed(raw):
-        text = item if isinstance(item, str) else ""
-        if marker and marker in text:
-            src = text
-            break
-    if src is None:
-        return None
-    sandbox = {"__name__": "__grader_sandbox__"}
-    try:
-        exec(compile(src, "<cell>", "exec"), sandbox)
-    except Exception:
-        return None
-    return {name: sandbox.get(name, "__MISSING__") for name in names}
+        return []
 
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
 
-# 🎯 對拍題專用：第 14、15 章真題解題函式比對
-# 依 colab_notebook_generation_rules.md 第八節第五子節：
-#   * 測資只用題目官方公開範例與筆記本內已教過的邊界，不另做隱藏大測資。
-#   * 傳入可變物件前深拷貝，防止學生函式就地修改測資波及後續比對。
-#   * 以 try...except Exception 包裹，遇 RecursionError 或例外給中文提示，
-#     絕不拋出未處理例外讓評分儲存格崩潰。
-#   * 失敗只回報第一筆不符：輸入、學生回傳、預期回傳。
-# ------------------------------------------------------------------------------
-import copy
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
 
-
-
-def _run_solve(fn, args):
-    """呼叫學生函式，回傳 (成功與否, 回傳值或中文錯誤訊息)。"""
-    has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
-    is_main = threading.current_thread() is threading.main_thread()
-    can_alarm = has_alarm and is_main
-    old_handler = None
-    if can_alarm:
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
         try:
-            old_handler = signal.signal(signal.SIGALRM, lambda s, f: (_ for _ in ()).throw(TimeoutError("函式執行逾時（可能陷入死迴圈）")))
-            signal.alarm(2)
-        except (ValueError, OSError):
-            can_alarm = False
-    try:
-        if isinstance(args, (list, dict)):
-            args = copy.deepcopy(args)
-        return True, fn(*args)
-    except RecursionError:
-        return False, "函式執行超出遞迴深度上限，請檢查終止條件"
-    except TimeoutError as te:
-        return False, str(te)
-    except Exception as exc:
-        return False, f"{type(exc).__name__}: {exc}"
-    finally:
-        if can_alarm:
-            try:
-                signal.alarm(0)
-                if old_handler is not None:
-                    signal.signal(signal.SIGALRM, old_handler)
-            except (ValueError, OSError):
-                pass
-
-def _check_q81(g):
-    """14-8-1 填空題：計算上聯中平聲與仄聲的數量 ping_count = u.count(0), ze_count = u.count(1)。"""
-    got = _isolated_cell(g, "平聲個數:", ("ping_count", "ze_count")) or {}
-    p_cnt = got.get("ping_count", "__MISSING__")
-    z_cnt = got.get("ze_count", "__MISSING__")
-    if p_cnt == 4 and z_cnt == 3:
-        return True, "平仄計數完全正確：平聲 ping_count = 4，仄聲 ze_count = 3！"
-    if p_cnt != "__MISSING__" or z_cnt != "__MISSING__":
-        return False, f"目前 ping_count={p_cnt!r}, ze_count={z_cnt!r}，預期為 4 與 3。平聲填 0，仄聲填 1！"
-    return False, "請在 14.8.1 填空題補齊兩個 ___（分別統計 0 與 1）並點擊播放鍵執行！"
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
 
 
-def _check_q82(g):
-    """14-8-2 填空題：補齊關鍵字位索引 w2 = verse[1], w4 = verse[3], w6 = verse[5], w7 = verse[6]。"""
-    got = _isolated_cell(g, "w2=", ("w2", "w4", "w6", "w7")) or {}
-    w2 = got.get("w2", "__MISSING__")
-    w4 = got.get("w4", "__MISSING__")
-    w6 = got.get("w6", "__MISSING__")
-    w7 = got.get("w7", "__MISSING__")
-    if w2 == 1 and w4 == 0 and w6 == 1 and w7 == 1:
-        return True, "關鍵字位索引提取正確：第 2, 4, 6, 7 字分別為 1, 0, 1, 1！"
-    if w2 != "__MISSING__" or w4 != "__MISSING__" or w6 != "__MISSING__" or w7 != "__MISSING__":
-        return False, f"目前提取結果為 ({w2}, {w4}, {w6}, {w7})，預期 (1, 0, 1, 1)。Python 索引從 0 起算，第 k 字為 index k-1！"
-    return False, "請在 14.8.2 填空題補齊四個索引 ___（填入 1, 3, 5, 6）並點擊播放鍵執行！"
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
 
-
-def _check_q83(g):
-    """14-8-3 填空題：補齊規則 A 邏輯運算式 is_ok = (line[1] != line[3]) and (line[1] == line[5])。"""
-    got = _isolated_cell(g, "此句符合規則 A 嗎？", ("is_ok",)) or {}
-    is_ok = got.get("is_ok", "__MISSING__")
-    if is_ok is True:
-        return True, "規則 A 邏輯運算式判定正確：二四不同且二六同，is_ok 為 True！"
-    if is_ok is False:
-        return False, "is_ok 為 False。請比對二四字是否不同（!=）且二六字是否相同（==）！"
-    if is_ok != "__MISSING__":
-        return False, f"is_ok 目前是 {is_ok!r}，預期為 True。"
-    return False, "請在 14.8.3 填空題補齊兩個 ___（填入 != 與 ==）並點擊播放鍵執行！"
-
-
-def _check_q84(g):
-    """14-8-4 填空題：補齊末字平仄檢查 valid_B = (u[6] == 1) and (d[6] == 0)。"""
-    got = _isolated_cell(g, "是否符合仄起平收？", ("valid_B",)) or {}
-    valid = got.get("valid_B", "__MISSING__")
-    if valid is True:
-        return True, "規則 B 仄起平收檢驗正確：上聯末仄(1)且下聯末平(0)，valid_B 為 True！"
-    if valid is False:
-        return False, "valid_B 為 False。請確認上聯末字為 1 且下聯末字為 0！"
-    if valid != "__MISSING__":
-        return False, f"valid_B 目前是 {valid!r}，預期為 True。"
-    return False, "請在 14.8.4 填空題補齊兩個 ___（分別填入 1 與 0）並點擊播放鍵執行！"
-
-
-def _check_q86(g):
-    """14-8-6 填空題：補齊全合格輸出 None 判定 output = 'None'。"""
-    got = _isolated_cell(g, "輸出結果:", ("output",)) or {}
-    out_val = got.get("output", "__MISSING__")
-    if out_val == "None":
-        return True, "全合格字串輸出判定正確：output = 'None'！"
-    if out_val is None:
-        return False, "output 是 Python 內建物件 None，但考場輸出必須是字串 'None' 喔！"
-    if out_val != "__MISSING__":
-        return False, f"output 目前是 {out_val!r}，預期為字串 'None'。"
-    return False, "請在 14.8.6 填空題補齊 ___（填入 'None' 字串）並點擊播放鍵執行！"
 
 
 def _check_solve_g275(g):
-    """14-8-5 對拍題：採選項 A，用 marker 從 cell#38 隔離取出裸 solve 再呼叫。
-    marker 取自 cell#38 的 '=== 8 大情境覆蓋率壓力測試 ==='。
-    """
+    """14-8-8 對拍題：僅讀取學生實作之 solve(u, d)，嚴禁撈取範例格。"""
+    import copy
+    import signal
+    import threading
+
     fn = g.get("solve")
     if not callable(fn):
-        got = _isolated_cell(g, "=== 8 大情境覆蓋率壓力測試 ===", ("solve",)) or {}
-        fn = got.get("solve", "__MISSING__")
-    if not callable(fn):
-        return False, "找不到本節的解題函式 solve，請回到 14.8 的壓力測試範例格（cell#38）按下播放鍵執行！"
+        return False, "找不到解題函式 solve，請在 14.8.8 練習題（cell#40）實作 def solve(u, d): 並點擊播放鍵執行！"
 
     cases = [
-        # 官方範例一 (單首違規 AC)
-        (([1, 0, 0, 0, 0, 1, 1], [0, 1, 0, 0, 1, 1, 0]), "AC"),
-        # 官方範例二 首句 (None)
+        # 8 大情境全覆蓋
         (([0, 1, 0, 0, 0, 1, 1], [1, 0, 1, 1, 1, 0, 0]), "None"),
-        # 官方範例二 次句 (AB)
-        (([0, 1, 0, 1, 1, 1, 0], [1, 0, 0, 0, 0, 0, 1]), "AB"),
-        # 官方範例二 第三句 (ABC)
-        (([0, 1, 0, 0, 1, 1, 1], [1, 0, 0, 0, 0, 1, 1]), "ABC"),
-        # 單一違規 B 邊界 (B)
+        (([0, 0, 0, 0, 0, 0, 1], [1, 1, 1, 1, 1, 1, 0]), "A"),
         (([0, 1, 0, 0, 0, 1, 0], [1, 0, 1, 1, 1, 0, 0]), "B"),
+        (([0, 1, 0, 0, 0, 1, 1], [1, 1, 0, 0, 0, 1, 0]), "C"),
+        (([0, 1, 0, 1, 1, 1, 0], [1, 0, 0, 0, 0, 0, 1]), "AB"),
+        (([1, 0, 0, 0, 0, 1, 1], [0, 1, 0, 0, 1, 1, 0]), "AC"),
+        (([0, 1, 0, 0, 0, 1, 0], [1, 1, 0, 0, 0, 1, 0]), "BC"),
+        (([0, 1, 0, 0, 1, 1, 1], [1, 0, 0, 0, 0, 1, 1]), "ABC"),
+        # 僅下聯違規 A（連帶違規 C）
+        (([0, 1, 0, 0, 0, 1, 1], [1, 0, 0, 0, 0, 0, 0]), "AC"),
+        # 僅下聯末字違規 B
+        (([0, 1, 0, 0, 0, 1, 1], [1, 0, 1, 1, 1, 0, 1]), "B"),
+        # 僅第 2 字相同觸發規則 C（第 4、6 字皆相反）
+        (([0, 1, 0, 0, 0, 0, 1], [0, 1, 0, 1, 0, 1, 0]), "AC"),
+        # 僅第 6 字相同觸發規則 C（第 2、4 字皆相反）
+        (([0, 0, 0, 1, 0, 1, 1], [0, 1, 0, 0, 0, 1, 0]), "AC"),
     ]
 
     for args, expect in cases:
-        ok, got_val = _run_solve(fn, args)
-        if not ok:
-            return False, got_val
-        if str(got_val).strip() != expect:
-            hint = "請檢查：規則 A（二四不同且二六同）、規則 B（仄起平收）、規則 C（同聯相對），全合格時輸出 'None'！"
+        has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
+        is_main = threading.current_thread() is threading.main_thread()
+        can_alarm = has_alarm and is_main
+        old_handler = None
+        if can_alarm:
+            try:
+                old_handler = signal.signal(
+                    signal.SIGALRM,
+                    lambda s, f: (_ for _ in ()).throw(TimeoutError("函式執行逾時（可能陷入死迴圈）")),
+                )
+                signal.alarm(2)
+            except (ValueError, OSError):
+                can_alarm = False
+        try:
+            call_args = copy.deepcopy(args)
+            got_val = fn(*call_args)
+        except RecursionError:
+            return False, "函式執行超出遞迴深度上限，請檢查終止條件"
+        except TimeoutError as te:
+            return False, str(te)
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+        finally:
+            if can_alarm:
+                try:
+                    signal.alarm(0)
+                    if old_handler is not None:
+                        signal.signal(signal.SIGALRM, old_handler)
+                except (ValueError, OSError):
+                    pass
+
+        if got_val is None:
+            return False, f"輸入對聯 {args} 回傳了 Python 物件 None，請回傳字串 'None'！"
+        if not isinstance(got_val, str) or got_val != expect:
+            hint = "請檢查：規則 A（二四不同且二六同）、規則 B（仄起平收）、規則 C（同聯相對），全合格時回傳字串 'None'！"
             return False, f"第一筆不符：輸入對聯 {args}，你的回傳 {got_val!r}，預期 {expect!r}。{hint}"
 
-    return True, f"五組官方範例與邊界全數通過！七言對聯平仄檢驗完全正確（最後一組 {got_val}）。"
+    return True, f"十二組官方範例與全情境邊界全數通過！七言對聯平仄檢驗完全正確（最後一組 {got_val!r}）。"
 
 
 def auto_grade_unit_14_8(env=None):
+    import ast
+    import copy
+    import io
+    import contextlib
+    import signal
+    import threading
+
     env = _student_env(env)
     total_score = 0
     max_score = 100
@@ -319,9 +292,193 @@ def auto_grade_unit_14_8(env=None):
 
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+    cells = _parsed_cells(env)
 
-    # 題目檢驗清單：(子單元, 題型, 題目說明, 配分, 檢驗邏輯)
-        # ----------------------------------------------------------------------
+    def _run_cell_sandbox(tree, overrides=None):
+        """在乾淨命名空間中執行 AST，並可依 overrides 覆寫頂層變數（含解包賦值）。"""
+        mod = copy.deepcopy(tree)
+        applied = set()
+        if overrides:
+            new_body = []
+            for stmt in mod.body:
+                new_body.append(stmt)
+                targets = []
+                if isinstance(stmt, ast.Assign):
+                    for t in stmt.targets:
+                        for sub in ast.walk(t):
+                            if isinstance(sub, ast.Name):
+                                targets.append(sub.id)
+                elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                    targets.append(stmt.target.id)
+                for name in targets:
+                    if name in overrides and name not in applied:
+                        assign_node = ast.Assign(
+                            targets=[ast.Name(id=name, ctx=ast.Store())],
+                            value=ast.parse(repr(overrides[name]), mode="eval").body,
+                        )
+                        new_body.append(assign_node)
+                        applied.add(name)
+            mod.body = new_body
+            ast.fix_missing_locations(mod)
+            if applied != set(overrides):
+                return False, {}, "缺少題目初始輸入變數，請保留原本的初始變數宣告。"
+        has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
+        is_main = threading.current_thread() is threading.main_thread()
+        can_alarm = has_alarm and is_main
+        old_handler = None
+        if can_alarm:
+            try:
+                old_handler = signal.signal(
+                    signal.SIGALRM,
+                    lambda s, f: (_ for _ in ()).throw(TimeoutError("程式碼執行逾時（可能陷入死迴圈）")),
+                )
+                signal.alarm(2)
+            except (ValueError, OSError):
+                can_alarm = False
+        sandbox = {"__name__": "__grader_sandbox__"}
+        buf = io.StringIO()
+        try:
+            code_obj = compile(mod, "<cell>", "exec")
+            with contextlib.redirect_stdout(buf):
+                exec(code_obj, sandbox)
+            return True, sandbox, buf.getvalue()
+        except RecursionError:
+            return False, {}, "程式碼執行超出遞迴深度上限，請檢查終止條件"
+        except TimeoutError as te:
+            return False, {}, str(te)
+        except Exception as exc:
+            return False, {}, f"{type(exc).__name__}: {exc}"
+        finally:
+            if can_alarm:
+                try:
+                    signal.alarm(0)
+                    if old_handler is not None:
+                        signal.signal(signal.SIGALRM, old_handler)
+                except (ValueError, OSError):
+                    pass
+
+    def _check_q81(g):
+        """14-8-1 填空題：計算上聯中平聲與仄聲的數量。"""
+        cell = _latest_cell(cells, lambda c: {"u", "ping_count", "ze_count"} <= c["top_names"])
+        if cell is None:
+            return False, "請在 14.8.1 填空題補齊兩個 ___（分別統計 0 與 1）並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        pc, zc = sb.get("ping_count"), sb.get("ze_count")
+        if type(pc) is not int or type(zc) is not int or pc != 4 or zc != 3:
+            return False, f"目前 ping_count={pc!r}, ze_count={zc!r}，預期整數 4 與 3。平聲填 0，仄聲填 1！"
+        for ov, ep, ez in [
+            ({"u": [0, 0, 0, 0, 0, 0, 1]}, 6, 1),
+            ({"u": [1, 1, 1, 1, 1, 1, 1]}, 0, 7),
+        ]:
+            ok2, sb2, err2 = _run_cell_sandbox(cell["tree"], overrides=ov)
+            if not ok2:
+                return False, f"代換測資執行錯誤：{err2}"
+            if type(sb2.get("ping_count")) is not int or type(sb2.get("ze_count")) is not int or sb2.get("ping_count") != ep or sb2.get("ze_count") != ez:
+                return False, f"當 {ov} 時得到 ({sb2.get('ping_count')!r}, {sb2.get('ze_count')!r})，預期 ({ep}, {ez})。請勿硬寫答案！"
+        return True, "平仄計數完全正確：三組測資全數通過！"
+
+    def _check_q82(g):
+        """14-8-2 填空題：補齊關鍵字位索引 w2, w4, w6, w7。"""
+        cell = _latest_cell(cells, lambda c: {"verse", "w2", "w4", "w6", "w7"} <= c["top_names"])
+        if cell is None:
+            return False, "請在 14.8.2 填空題補齊四個索引 ___（填入 1, 3, 5, 6）並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        got = (sb.get("w2"), sb.get("w4"), sb.get("w6"), sb.get("w7"))
+        if got != (1, 0, 1, 1):
+            return False, f"目前提取結果為 {got!r}，預期 (1, 0, 1, 1)。Python 索引從 0 起算，第 k 字為 index k-1！"
+        ok2, sb2, err2 = _run_cell_sandbox(cell["tree"], overrides={"verse": [10, 20, 30, 40, 50, 60, 70]})
+        if not ok2:
+            return False, f"代換測資執行錯誤：{err2}"
+        got2 = (sb2.get("w2"), sb2.get("w4"), sb2.get("w6"), sb2.get("w7"))
+        if got2 != (20, 40, 60, 70):
+            return False, f"代換相異測資時得到 {got2!r}，預期 (20, 40, 60, 70)。請使用索引 1, 3, 5, 6，勿硬寫常數！"
+        return True, "關鍵字位索引提取正確：第 2, 4, 6, 7 字對位精準！"
+
+    def _check_q83(g):
+        """14-8-3 填空題：規則 A 邏輯運算式 is_ok。"""
+        cell = _latest_cell(cells, lambda c: {"line", "is_ok"} <= c["top_names"])
+        if cell is None:
+            return False, "請在 14.8.3 填空題補齊兩個 ___（填入 != 與 ==）並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        if sb.get("is_ok") is not True:
+            return False, f"is_ok 目前是 {sb.get('is_ok')!r}，預期為 True。請比對二四字是否不同（!=）且二六字是否相同（==）！"
+        for ov, exp in [
+            ({"line": [0, 1, 0, 1, 0, 1, 0]}, False),
+            ({"line": [0, 1, 0, 0, 0, 0, 0]}, False),
+            ({"line": [1, 0, 1, 1, 1, 0, 0]}, True),
+            ({"line": [0, 0, 0, 0, 0, 1, 0]}, False),
+        ]:
+            ok2, sb2, err2 = _run_cell_sandbox(cell["tree"], overrides=ov)
+            if not ok2:
+                return False, f"代換測資執行錯誤：{err2}"
+            if sb2.get("is_ok") is not exp:
+                return False, f"當 {ov} 時 is_ok 為 {sb2.get('is_ok')!r}，預期 {exp}！"
+        return True, "規則 A 邏輯運算式判定正確：五組真值表測資全數通過！"
+
+    def _check_q84(g):
+        """14-8-4 填空題：末字平仄檢查 valid_B。"""
+        cell = _latest_cell(cells, lambda c: {"u", "d", "valid_B"} <= c["top_names"])
+        if cell is None:
+            return False, "請在 14.8.4 填空題補齊兩個 ___（分別填入 1 與 0）並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        if sb.get("valid_B") is not True:
+            return False, f"valid_B 目前是 {sb.get('valid_B')!r}，預期為 True。請確認上聯末字為 1 且下聯末字為 0！"
+        for ov, exp in [
+            ({"u": [1, 0, 0, 0, 0, 1, 0], "d": [0, 1, 0, 0, 1, 1, 0]}, False),
+            ({"u": [1, 0, 0, 0, 0, 1, 1], "d": [0, 1, 0, 0, 1, 1, 1]}, False),
+            ({"u": [1, 0, 0, 0, 0, 1, 0], "d": [0, 1, 0, 0, 1, 1, 1]}, False),
+            ({"u": [0, 0, 0, 0, 0, 0, 1], "d": [1, 1, 1, 1, 1, 1, 0]}, True),
+        ]:
+            ok2, sb2, err2 = _run_cell_sandbox(cell["tree"], overrides=ov)
+            if not ok2:
+                return False, f"代換測資執行錯誤：{err2}"
+            if sb2.get("valid_B") is not exp:
+                return False, f"當 {ov} 時 valid_B 為 {sb2.get('valid_B')!r}，預期 {exp}！"
+        return True, "規則 B 仄起平收檢驗正確：五組真值表與邊界全數通過！"
+
+    def _has_q86_names(cell):
+        all_assigned = set()
+        for node in ast.walk(cell["tree"]):
+            if isinstance(node, ast.Assign):
+                for t in node.targets:
+                    if isinstance(t, ast.Name):
+                        all_assigned.add(t.id)
+        return "violation_code" in cell["top_names"] and "output" in all_assigned
+
+    def _check_q86(g):
+        """14-8-6 填空題：全合格輸出字串 'None' 判定。"""
+        cell = _latest_cell(cells, _has_q86_names)
+        if cell is None:
+            return False, "請在 14.8.6 填空題補齊 ___（填入字串 'None'）並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        out_val = sb.get("output")
+        if out_val is None:
+            return False, "output 是 Python 內建物件 None，但考場輸出必須是字串 'None' 喔！"
+        if type(out_val) is not str or out_val != "None":
+            return False, f"output 目前是 {out_val!r}，預期為字串 'None'。"
+        for ov, exp in [
+            ({"violation_code": "AC"}, "AC"),
+            ({"violation_code": "B"}, "B"),
+        ]:
+            ok2, sb2, err2 = _run_cell_sandbox(cell["tree"], overrides=ov)
+            if not ok2:
+                return False, f"代換測資執行錯誤：{err2}"
+            got2 = sb2.get("output")
+            if type(got2) is not str or got2 != exp:
+                return False, f"當 {ov} 時 output 為 {got2!r}，預期字串 {exp!r}！"
+        return True, "全合格字串輸出判定正確：三組違規代碼測資全數通過！"
+
+    # 題目檢驗清單：(子單元, 題型, 題目說明, 配分, 觀察變數, 檢驗邏輯)
     test_cases = [
         # ----------------------------------------------------------------------
         # 14-8-1 平仄數量統計：ping_count 與 ze_count (共 18 分)
@@ -354,13 +511,11 @@ def auto_grade_unit_14_8(env=None):
          lambda g: _check_q86(g)),
 
         # ----------------------------------------------------------------------
-        # 14-8-8 對拍題：選項 A 隔離取出 cell#38 裸 solve 進行對拍 (共 10 分)
+        # 14-8-8 對拍題：僅讀 cell#40 之 solve(u, d) (共 10 分)
         # ----------------------------------------------------------------------
-        ("14-8-8", "對拍題", "完整解題函式 solve 對官方範例與邊界", 10, (),
+        ("14-8-8", "對拍題", "完整解題函式 solve 對官方範例與邊界", 10, ("solve",),
          lambda g: _check_solve_g275(g)),
     ]
-
-
 
     pass_count = 0
     item_results = []

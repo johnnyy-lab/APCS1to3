@@ -7,7 +7,7 @@
 # 🕵️‍♂️【給順藤摸瓜找到這裡的程式冒險者 —— 一封來自教材團隊的良心提醒信】
 #
 # 嗨！聰明的同學：
-# 如果你有本事一路順著 Colab 的程式碼追查到這裡，並打開了這份評分腳本，
+# 如果你有本事一路順著 Colab 的程式碼追查到 GitHub，並打開了這份評分腳本，
 # 我們要真誠地為你喝采！這代表你具備敏銳的觀察力、駭客的探究精神，以及優異的程式直覺。
 # 這種「打破砂鍋問到底、想搞懂系統底層怎麼運作」的好奇心，正是優秀工程師最珍貴的特質。
 #
@@ -23,12 +23,9 @@
 # ==============================================================================
 
 import sys
-import signal
-import threading
 import os
-import io
+import ast
 import json
-import contextlib
 import urllib.request
 import urllib.parse
 import unicodedata
@@ -41,6 +38,7 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 # 確保輸出支援 UTF-8
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
+
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,13 +73,13 @@ def _student_value(env, names):
     return ", ".join(parts)[:80]
 
 # ------------------------------------------------------------------------------
-# ------------------------------------------------------------------------------
 # 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
 # ------------------------------------------------------------------------------
 LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
 # 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
+GRADER_VERSION = "2026-12-28"
 NOTEBOOK_FILE = "PythAPCS123_14-5_shopping_cart_apcs_f579.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -105,192 +103,79 @@ def fetch_google_account_info(env=None):
     google_name = str(env.get("google_name") or os.environ.get("GOOGLE_NAME") or "").strip() or None
     return google_email, google_name
 
-# ------------------------------------------------------------------------------
-# ------------------------------------------------------------------------------
-# 🔬 隔離重跑：第 14 章變數名跨格同名時的取值方式
-#
-# 第 14 章的範例、填空、練習格大量重用 a、b、cart、net_a、net_b 這類名字，
-# 學生依序執行時後一格會覆蓋前一格，直接讀全域值會拿到別的題的答案。
-# 黃金標竿做法：先用每格獨有的常數設定（marker）從 IPython 輸入歷史 _ih
-# 定位學生實際執行的那一格，再在乾淨命名空間隔離重跑，取該格自己的結果。
-# 這樣既不受跨格覆蓋影響，也不會因為範例格含同樣的寫法就放水。
-# ------------------------------------------------------------------------------
 
-
-def _isolated_cell(env, marker, names):
-    """從 _ih 找最後一格含 marker 的程式碼，隔離重跑後回傳 {name: value}。
-
-    回傳 None 表示找不到該格或該格無法執行。取不到的名字不在字典裡，
-    checker 因此能分辨沒跑過與跑過但值不對。
-    """
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
     raw = env.get("_ih") or env.get("In") or []
     if not isinstance(raw, list):
-        return None
-    src = None
-    for item in reversed(raw):
-        text = item if isinstance(item, str) else ""
-        if marker and marker in text:
-            src = text
-            break
-    if src is None:
-        return None
-    sandbox = {"__name__": "__grader_sandbox__"}
-    try:
-        exec(compile(src, "<cell>", "exec"), sandbox)
-    except Exception:
-        return None
-    return {name: sandbox.get(name, "__MISSING__") for name in names}
+        return []
 
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
 
-# 🎯 對拍題專用：第 14、15 章真題解題函式比對
-# 依 colab_notebook_generation_rules.md 第八節第五子節：
-#   * 測資只用題目官方公開範例與筆記本內已教過的邊界，不另做隱藏大測資。
-#   * 傳入可變物件前深拷貝，防止學生函式就地修改測資波及後續比對。
-#   * 以 try...except Exception 包裹，遇 RecursionError 或例外給中文提示，
-#     絕不拋出未處理例外讓評分儲存格崩潰。
-#   * 失敗只回報第一筆不符：輸入、學生回傳、預期回傳。
-# ------------------------------------------------------------------------------
-import copy
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
 
-
-
-def _run_solve(fn, args):
-    """呼叫學生函式，回傳 (成功與否, 回傳值或中文錯誤訊息)。"""
-    has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
-    is_main = threading.current_thread() is threading.main_thread()
-    can_alarm = has_alarm and is_main
-    old_handler = None
-    if can_alarm:
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
         try:
-            old_handler = signal.signal(signal.SIGALRM, lambda s, f: (_ for _ in ()).throw(TimeoutError("函式執行逾時（可能陷入死迴圈）")))
-            signal.alarm(2)
-        except (ValueError, OSError):
-            can_alarm = False
-    try:
-        if isinstance(args, (list, dict)):
-            args = copy.deepcopy(args)
-        return True, fn(*args)
-    except RecursionError:
-        return False, "函式執行超出遞迴深度上限，請檢查終止條件"
-    except TimeoutError as te:
-        return False, str(te)
-    except Exception as exc:
-        return False, f"{type(exc).__name__}: {exc}"
-    finally:
-        if can_alarm:
-            try:
-                signal.alarm(0)
-                if old_handler is not None:
-                    signal.signal(signal.SIGALRM, old_handler)
-            except (ValueError, OSError):
-                pass
-
-def _capture_print(fn, args):
-    """呼叫會印出結果的學生函式，回傳 (成功與否, 輸出文字或中文錯誤訊息)。"""
-    buf = io.StringIO()
-    has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
-    is_main = threading.current_thread() is threading.main_thread()
-    can_alarm = has_alarm and is_main
-    old_handler = None
-    if can_alarm:
-        try:
-            old_handler = signal.signal(signal.SIGALRM, lambda s, f: (_ for _ in ()).throw(TimeoutError("函式執行逾時（可能陷入死迴圈）")))
-            signal.alarm(2)
-        except (ValueError, OSError):
-            can_alarm = False
-    try:
-        with contextlib.redirect_stdout(buf):
-            fn(*args)
-        return True, buf.getvalue()
-    except RecursionError:
-        return False, "函式執行超出遞迴深度上限，請檢查終止條件"
-    except TimeoutError as te:
-        return False, str(te)
-    except Exception as exc:
-        return False, f"{type(exc).__name__}: {exc}"
-    finally:
-        if can_alarm:
-            try:
-                signal.alarm(0)
-                if old_handler is not None:
-                    signal.signal(signal.SIGALRM, old_handler)
-            except (ValueError, OSError):
-                pass
-
-def _check_q51(g):
-    """14-5-1 填空題：購物車淨數量初探 net_count = 1。"""
-    got = _isolated_cell(g, "商品 1 的淨數量為：", ("net_count",)) or {}
-    cnt = got.get("net_count", "__MISSING__")
-    if cnt == 1:
-        return True, "操作序列淨數量初探正確：net_count = 1！"
-    if cnt != "__MISSING__":
-        return False, f"net_count 目前是 {cnt!r}，預期是 1。放入商品 +1，退回商品 -1！"
-    return False, "請在 14.5.1 填空題補齊淨數量累加與累減並點擊播放鍵執行！"
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
 
 
-def _check_q52(g):
-    """14-5-2 練習題：淨數量計算函式 get_net(cart, item)。"""
-    fn = g.get("get_net")
-    if not callable(fn):
-        return False, "找不到函式 get_net，請在 14.5.2 練習題儲存格（cell#5）點擊播放鍵執行！"
-    cases = [
-        (([2, -2, 3, 0], 2), 0),
-        (([5, 5, 5, -5, 0], 5), 2),
-    ]
-    for args, expect in cases:
-        ok, got = _run_solve(fn, args)
-        if not ok:
-            return False, f"執行時發生例外：{got}"
-        if got != expect:
-            return False, f"輸入購物車 {args[0]} 查詢商品 {args[1]} 回傳 {got!r}，預期 {expect}。"
-    return True, "淨數量計算函式 get_net 驗證全數通過！"
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
 
-
-def _check_q53(g):
-    """14-5-3 填空題：count 方法求商品淨數量 net_a = 1。"""
-    got = _isolated_cell(g, "商品 5 淨購買量：", ("net_a",)) or {}
-    na = got.get("net_a", "__MISSING__")
-    if na == 1:
-        return True, "count 方法計算淨數量正確：net_a = 1！"
-    if na != "__MISSING__":
-        return False, f"net_a 目前是 {na!r}，預期是 1。請使用 cart.count(a) - cart.count(-a)！"
-    return False, "請在 14.5.3 填空題補齊 count 方法與取負號運算並點擊播放鍵執行！"
-
-
-def _check_q54(g):
-    """14-5-4 練習題：顧客資格過濾函式 check_customer(cart, a, b)。"""
-    fn = g.get("check_customer")
-    if not callable(fn):
-        return False, "找不到函式 check_customer，請在 14.5.4 練習題儲存格（cell#20）點擊播放鍵執行！"
-    cases = [
-        (([2, 2, 3, -2, 0], 2, 3), True),
-        (([2, -2, 3, 0], 2, 3), False),
-    ]
-    for args, expect in cases:
-        ok, got = _run_solve(fn, args)
-        if not ok:
-            return False, f"執行時發生例外：{got}"
-        if got is not expect:
-            return False, f"輸入購物車 {args[0]} 判定回傳 {got!r}，預期 {expect}。兩項商品皆須淨購買 > 0！"
-    return True, "顧客資格過濾函式 check_customer 驗證全數通過！"
-
-
-def _check_q55(g):
-    """14-5-5 練習題：完整解題函式 solve_shopping_cart(a, b, customer_carts)。"""
-    fn = g.get("solve_shopping_cart")
-    if not callable(fn):
-        return False, "找不到函式 solve_shopping_cart，請在 14.5.5 練習題儲存格（cell#25）點擊播放鍵執行！"
-    cases = [
-        ((2, 3, [[2, 3, 0], [2, 3, 0], [2, -2, 3, 0]]), 2),
-        ((10, 20, [[10, 0], [20, 0], [30, 0]]), 0),
-    ]
-    for args, expect in cases:
-        ok, got = _run_solve(fn, args)
-        if not ok:
-            return False, f"執行時發生例外：{got}"
-        if got != expect:
-            return False, f"輸入回傳 {got!r}，預期 {expect}。請累計同時購買 a 與 b 的人數！"
-    return True, "完整解題函式 solve_shopping_cart 驗證全數通過！"
 
 
 def _check_solve_f579(g):
@@ -298,31 +183,72 @@ def _check_solve_f579(g):
 
     測資全部來自官方範例與邊界，不另做隱藏大測資。
     """
+    import copy
+    import signal
+    import threading
+
     fn = g.get("solve_shopping_cart")
     if not callable(fn):
-        return False, "找不到解題函式 solve_shopping_cart，請在 14.5.5 練習題儲存格（cell#25）點擊播放鍵執行！"
+        return False, "找不到解題函式 solve_shopping_cart，請在 14.5.5 練習題儲存格（cell#25）定義並點擊播放鍵執行！"
 
     cases = [
-        # 官方範例 1：3 位顧客，2 位同時購買 2 號與 3 號，預期輸出 2
+        # 原 3 組測資
         ((2, 3, [[2, 2, 3, -2, 0], [1, 2, 3, 4, 0], [2, -2, 3, 0]]), 2),
-        # 官方範例 2：全數退貨與未購買，預期輸出 0
         ((1, 2, [[1, -1, 2, -2, 0], [3, 4, 5, 0]]), 0),
-        # 邊界測資：多次退貨與淨數量嚴格大於零檢驗，預期輸出 2
         ((5, 6, [[5, 5, 5, -5, -5, 6, 0], [5, 6, 7, 0], [5, -5, 6, -6, 0]]), 2),
+        # 官方範例 1
+        ((1, 8, [[1, 8, 0], [5, 6, 0], [2, 7, 0], [8, 1, 0], [33, 22, 0]]), 2),
+        # 官方範例 2
+        ((3, 9, [[3, 9, -3, 3, 9, 0], [3, 3, -3, -3, 9, 0]]), 1),
     ]
 
     for args, expect in cases:
-        ok, got = _run_solve(fn, args)
-        if not ok:
-            return False, got
-        if got != expect and str(got).strip() != str(expect):
-            hint = "請檢查：淨購買量是否大於 0（count(x) - count(-x) > 0）？必須同時購買 a 與 b 兩項商品。"
+        has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
+        is_main = threading.current_thread() is threading.main_thread()
+        can_alarm = has_alarm and is_main
+        old_handler = None
+        if can_alarm:
+            try:
+                old_handler = signal.signal(
+                    signal.SIGALRM,
+                    lambda s, f: (_ for _ in ()).throw(TimeoutError("函式執行逾時（可能陷入死迴圈）")),
+                )
+                signal.alarm(2)
+            except (ValueError, OSError):
+                can_alarm = False
+        try:
+            call_args = copy.deepcopy(args)
+            got = fn(*call_args)
+        except RecursionError:
+            return False, "函式執行超出遞迴深度上限，請檢查終止條件"
+        except TimeoutError as te:
+            return False, str(te)
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+        finally:
+            if can_alarm:
+                try:
+                    signal.alarm(0)
+                    if old_handler is not None:
+                        signal.signal(signal.SIGALRM, old_handler)
+                except (ValueError, OSError):
+                    pass
+
+        if type(got) is not int or got != expect:
+            hint = "請檢查：淨購買量是否嚴格大於 0（count(x) - count(-x) > 0）？且必須回傳整數 int（不可為字串或布林值）。"
             return False, f"第一筆不符：輸入參數 {args}，你的輸出 {got!r}，預期 {expect!r}。{hint}"
 
-    return True, f"三組官方範例與邊界全數通過！購物車計數完全正確（最後一組輸出 {got}）。"
+    return True, f"五組官方範例與邊界全數通過！購物車計數完全正確（最後一組輸出 {got}）。"
 
 
 def auto_grade_unit_14_5(env=None):
+    import ast
+    import copy
+    import io
+    import contextlib
+    import signal
+    import threading
+
     env = _student_env(env)
     total_score = 0
     max_score = 100
@@ -358,9 +284,215 @@ def auto_grade_unit_14_5(env=None):
 
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+    cells = _parsed_cells(env)
 
-    # 題目檢驗清單：(子單元, 題型, 題目說明, 配分, 檢驗邏輯)
-        # ----------------------------------------------------------------------
+    def _run_with_timeout(fn, args):
+        has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
+        is_main = threading.current_thread() is threading.main_thread()
+        can_alarm = has_alarm and is_main
+        old_handler = None
+        if can_alarm:
+            try:
+                old_handler = signal.signal(
+                    signal.SIGALRM,
+                    lambda s, f: (_ for _ in ()).throw(TimeoutError("函式執行逾時（可能陷入死迴圈）")),
+                )
+                signal.alarm(2)
+            except (ValueError, OSError):
+                can_alarm = False
+        try:
+            call_args = copy.deepcopy(args)
+            return True, fn(*call_args)
+        except RecursionError:
+            return False, "函式執行超出遞迴深度上限，請檢查終止條件"
+        except TimeoutError as te:
+            return False, str(te)
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+        finally:
+            if can_alarm:
+                try:
+                    signal.alarm(0)
+                    if old_handler is not None:
+                        signal.signal(signal.SIGALRM, old_handler)
+                except (ValueError, OSError):
+                    pass
+
+    def _run_cell_sandbox(tree, overrides=None):
+        """在乾淨命名空間中執行 AST，並可依 overrides 覆寫頂層變數（含解包賦值）。"""
+        mod = copy.deepcopy(tree)
+        applied = set()
+        if overrides:
+            new_body = []
+            for stmt in mod.body:
+                new_body.append(stmt)
+                targets = []
+                if isinstance(stmt, ast.Assign):
+                    for t in stmt.targets:
+                        for sub in ast.walk(t):
+                            if isinstance(sub, ast.Name):
+                                targets.append(sub.id)
+                elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                    targets.append(stmt.target.id)
+                for name in targets:
+                    if name in overrides and name not in applied:
+                        assign_node = ast.Assign(
+                            targets=[ast.Name(id=name, ctx=ast.Store())],
+                            value=ast.parse(repr(overrides[name]), mode="eval").body,
+                        )
+                        new_body.append(assign_node)
+                        applied.add(name)
+            mod.body = new_body
+            ast.fix_missing_locations(mod)
+            if applied != set(overrides):
+                return False, {}, "缺少題目初始輸入變數，請保留原本的初始變數宣告。"
+        has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
+        is_main = threading.current_thread() is threading.main_thread()
+        can_alarm = has_alarm and is_main
+        old_handler = None
+        if can_alarm:
+            try:
+                old_handler = signal.signal(
+                    signal.SIGALRM,
+                    lambda s, f: (_ for _ in ()).throw(TimeoutError("程式碼執行逾時（可能陷入死迴圈）")),
+                )
+                signal.alarm(2)
+            except (ValueError, OSError):
+                can_alarm = False
+        sandbox = {"__name__": "__grader_sandbox__"}
+        buf = io.StringIO()
+        try:
+            code_obj = compile(mod, "<cell>", "exec")
+            with contextlib.redirect_stdout(buf):
+                exec(code_obj, sandbox)
+            return True, sandbox, buf.getvalue()
+        except RecursionError:
+            return False, {}, "程式碼執行超出遞迴深度上限，請檢查終止條件"
+        except TimeoutError as te:
+            return False, {}, str(te)
+        except Exception as exc:
+            return False, {}, f"{type(exc).__name__}: {exc}"
+        finally:
+            if can_alarm:
+                try:
+                    signal.alarm(0)
+                    if old_handler is not None:
+                        signal.signal(signal.SIGALRM, old_handler)
+                except (ValueError, OSError):
+                    pass
+
+    def _check_q51(g):
+        """14-5-1 填空題：購物車淨數量初探 net_count。"""
+        cell = _latest_cell(cells, lambda c: {"cart", "target", "net_count"} <= c["top_names"])
+        if cell is None:
+            return False, "請在 14.5.1 填空題補齊淨數量累加與累減（不可留 ___），並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        cnt = sb.get("net_count")
+        if type(cnt) is not int or cnt != 1:
+            return False, f"net_count 目前是 {cnt!r}，預期是整數 1。放入商品 +1，退回商品 -1！"
+        extra_cases = [
+            ({"cart": [7, 7, 7, -7, 9, 0], "target": 7}, 2),
+            ({"cart": [4, -4, 4, -4, 0], "target": 4}, 0),
+            ({"cart": [8, 9, 0], "target": 3}, 0),
+            ({"cart": [3, -3, -3, 0], "target": 3}, -1),
+        ]
+        for ov, expect in extra_cases:
+            ok2, sb2, err2 = _run_cell_sandbox(cell["tree"], overrides=ov)
+            if not ok2:
+                return False, f"代換測資執行錯誤：{err2}"
+            got2 = sb2.get("net_count")
+            if type(got2) is not int or got2 != expect:
+                return False, f"當 {ov} 時 net_count 為 {got2!r}，預期 {expect}。請勿硬寫答案，請依 cart 與 target 累加/累減！"
+        return True, "操作序列淨數量初探正確：五組測資與邊界全數通過！"
+
+    def _check_q52(g):
+        """14-5-2 練習題：淨數量計算函式 get_net(cart, item)。"""
+        fn = g.get("get_net")
+        if not callable(fn):
+            return False, "找不到函式 get_net，請在 14.5.2 練習題儲存格（cell#5）定義並點擊播放鍵執行！"
+        cases = [
+            (([2, -2, 3, 0], 2), 0),
+            (([5, 5, 5, -5, 0], 5), 2),
+            (([4, 6, 0], 2), 0),
+            (([3, 3, -3, -3, 0], 3), 0),
+        ]
+        for args, expect in cases:
+            ok, got = _run_with_timeout(fn, args)
+            if not ok:
+                return False, f"執行時發生例外：{got}"
+            if type(got) is not int or got != expect:
+                return False, f"輸入購物車 {args[0]} 查詢商品 {args[1]} 回傳 {got!r}，預期整數 {expect}。"
+        return True, "淨數量計算函式 get_net 驗證全數通過！"
+
+    def _check_q53(g):
+        """14-5-3 填空題：count 方法求商品淨數量 net_a。"""
+        cell = _latest_cell(cells, lambda c: {"cart", "target_item", "net_a"} <= c["top_names"])
+        if cell is None:
+            return False, "請在 14.5.3 填空題補齊 count 方法與取負號運算（不可留 ___），並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        na = sb.get("net_a")
+        if type(na) is not int or na != 1:
+            return False, f"net_a 目前是 {na!r}，預期是整數 1。請使用 cart.count(target_item) - cart.count(-target_item)！"
+        extra_cases = [
+            ({"cart": [8, 8, 8, -8, 0], "target_item": 8}, 2),
+            ({"cart": [6, -6, 9, 0], "target_item": 6}, 0),
+            ({"cart": [9, 9, 0], "target_item": 4}, 0),
+            ({"cart": [5, -5, -5, 0], "target_item": 5}, -1),
+        ]
+        for ov, expect in extra_cases:
+            ok2, sb2, err2 = _run_cell_sandbox(cell["tree"], overrides=ov)
+            if not ok2:
+                return False, f"代換測資執行錯誤：{err2}"
+            got2 = sb2.get("net_a")
+            if type(got2) is not int or got2 != expect:
+                return False, f"當 {ov} 時 net_a 為 {got2!r}，預期 {expect}。請勿硬寫答案！"
+        return True, "count 方法計算淨數量正確：五組測資全數通過！"
+
+    def _check_q54(g):
+        """14-5-4 練習題：顧客資格過濾函式 check_customer(cart, a, b)。"""
+        fn = g.get("check_customer")
+        if not callable(fn):
+            return False, "找不到函式 check_customer，請在 14.5.4 練習題儲存格（cell#20）定義並點擊播放鍵執行！"
+        cases = [
+            (([2, 2, 3, -2, 0], 2, 3), True),
+            (([2, -2, 3, 0], 2, 3), False),
+            (([2, 5, 0], 2, 3), False),
+            (([3, 5, 0], 2, 3), False),
+            (([2, -2, 3, -3, 0], 2, 3), False),
+            (([4, 4, 4, -4, -4, 7, 0], 4, 7), True),
+        ]
+        for args, expect in cases:
+            ok, got = _run_with_timeout(fn, args)
+            if not ok:
+                return False, f"執行時發生例外：{got}"
+            if type(got) is not bool or got is not expect:
+                return False, f"輸入購物車 {args[0]} 判定回傳 {got!r}，預期布林值 {expect}。兩項商品皆須淨購買 > 0！"
+        return True, "顧客資格過濾函式 check_customer 六組測資全數通過！"
+
+    def _check_q55(g):
+        """14-5-5 練習題：完整解題函式 solve_shopping_cart(a, b, customer_carts)。"""
+        fn = g.get("solve_shopping_cart")
+        if not callable(fn):
+            return False, "找不到函式 solve_shopping_cart，請在 14.5.5 練習題儲存格（cell#25）定義並點擊播放鍵執行！"
+        cases = [
+            ((2, 3, [[2, 3, 0], [2, 3, 0], [2, -2, 3, 0]]), 2),
+            ((10, 20, [[10, 0], [20, 0], [30, 0]]), 0),
+            ((4, 5, [[4, 4, 4, -4, -4, 5, 0], [4, -4, 5, 0]]), 1),
+            ((1, 2, []), 0),
+        ]
+        for args, expect in cases:
+            ok, got = _run_with_timeout(fn, args)
+            if not ok:
+                return False, f"執行時發生例外：{got}"
+            if type(got) is not int or got != expect:
+                return False, f"輸入 {args} 回傳 {got!r}，預期整數 {expect}。請累計同時購買 a 與 b 的人數！"
+        return True, "完整解題函式 solve_shopping_cart 四組測資全數通過！"
+
+    # 題目檢驗清單：(子單元, 題型, 題目說明, 配分, 觀察變數, 檢驗邏輯)
     test_cases = [
         # ----------------------------------------------------------------------
         # 14-5-1 淨數量統計初探：net_count (共 18 分)
@@ -393,13 +525,11 @@ def auto_grade_unit_14_5(env=None):
          lambda g: _check_q55(g)),
 
         # ----------------------------------------------------------------------
-        # 14-5-8 對拍題：solve_shopping_case 對官方範例與邊界 (共 10 分)
+        # 14-5-8 對拍題：solve_shopping_cart 對官方範例與邊界 (共 10 分)
         # ----------------------------------------------------------------------
         ("14-5-8", "對拍題", "完整解題函式 solve_shopping_cart 對官方範例與邊界", 10, ("solve_shopping_cart",),
          lambda g: _check_solve_f579(g)),
     ]
-
-
 
     pass_count = 0
     item_results = []

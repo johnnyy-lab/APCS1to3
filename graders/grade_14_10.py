@@ -7,7 +7,7 @@
 # 🕵️‍♂️【給順藤摸瓜找到這裡的程式冒險者 —— 一封來自教材團隊的良心提醒信】
 #
 # 嗨！聰明的同學：
-# 如果你有本事一路順著 Colab 的程式碼追查到這裡，並打開了這份評分腳本，
+# 如果你有本事一路順著 Colab 的程式碼追查到 GitHub，並打開了這份評分腳本，
 # 我們要真誠地為你喝采！這代表你具備敏銳的觀察力、駭客的探究精神，以及優異的程式直覺。
 # 這種「打破砂鍋問到底、想搞懂系統底層怎麼運作」的好奇心，正是優秀工程師最珍貴的特質。
 #
@@ -23,9 +23,8 @@
 # ==============================================================================
 
 import sys
-import signal
-import threading
 import os
+import ast
 import json
 import urllib.request
 import urllib.parse
@@ -39,6 +38,7 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 # 確保輸出支援 UTF-8
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
+
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -73,13 +73,13 @@ def _student_value(env, names):
     return ", ".join(parts)[:80]
 
 # ------------------------------------------------------------------------------
-# ------------------------------------------------------------------------------
 # 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
 # ------------------------------------------------------------------------------
 LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
 # 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
+GRADER_VERSION = "2026-12-28"
 NOTEBOOK_FILE = "PythAPCS123_14-10_game_role_apcs_m931.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -103,169 +103,89 @@ def fetch_google_account_info(env=None):
     google_name = str(env.get("google_name") or os.environ.get("GOOGLE_NAME") or "").strip() or None
     return google_email, google_name
 
-# ------------------------------------------------------------------------------
-# ------------------------------------------------------------------------------
-# 🔬 隔離重跑：第 14 章變數名跨格同名時的取值方式
-#
-# 第 14 章的範例、填空、練習格大量重用 atk、defn、power、roles 這類名字，
-# 學生依序執行時後一格會覆蓋前一格，直接讀全域值會拿到別的題的答案。
-# 黃金標竿做法：先用每格獨有的常數設定（marker）從 IPython 輸入歷史 _ih
-# 定位學生實際執行的那一格，再在乾淨命名空間隔離重跑，取該格自己的結果。
-# 這樣既不受跨格覆蓋影響，也不會因為範例格含同樣的寫法就放水。
-# ------------------------------------------------------------------------------
 
-
-def _isolated_cell(env, marker, names):
-    """從 _ih 找最後一格含 marker 的程式碼，隔離重跑後回傳 {name: value}。
-
-    回傳 None 表示找不到該格或該格無法執行。取不到的名字不在字典裡，
-    checker 因此能分辨沒跑過與跑過但值不對。
-    """
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
     raw = env.get("_ih") or env.get("In") or []
     if not isinstance(raw, list):
-        return None
-    src = None
-    for item in reversed(raw):
-        text = item if isinstance(item, str) else ""
-        if marker and marker in text:
-            src = text
-            break
-    if src is None:
-        return None
-    sandbox = {"__name__": "__grader_sandbox__"}
-    try:
-        exec(compile(src, "<cell>", "exec"), sandbox)
-    except Exception:
-        return None
-    return {name: sandbox.get(name, "__MISSING__") for name in names}
+        return []
 
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
 
-# 🎯 對拍題專用：第 14、15 章真題解題函式比對
-# 依 colab_notebook_generation_rules.md 第八節第五子節：
-#   * 測資只用題目官方公開範例與筆記本內已教過的邊界，不另做隱藏大測資。
-#   * 傳入可變物件前深拷貝，防止學生函式就地修改測資波及後續比對。
-#   * 以 try...except Exception 包裹，遇 RecursionError 或例外給中文提示，
-#     絕不拋出未處理例外讓評分儲存格崩潰。
-#   * 失敗只回報第一筆不符：輸入、學生回傳、預期回傳。
-# ------------------------------------------------------------------------------
-import copy
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
 
-
-
-def _run_solve(fn, args):
-    """呼叫學生函式，回傳 (成功與否, 回傳值或中文錯誤訊息)。"""
-    has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
-    is_main = threading.current_thread() is threading.main_thread()
-    can_alarm = has_alarm and is_main
-    old_handler = None
-    if can_alarm:
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
         try:
-            old_handler = signal.signal(signal.SIGALRM, lambda s, f: (_ for _ in ()).throw(TimeoutError("函式執行逾時（可能陷入死迴圈）")))
-            signal.alarm(2)
-        except (ValueError, OSError):
-            can_alarm = False
-    try:
-        if isinstance(args, (list, dict)):
-            args = copy.deepcopy(args)
-        return True, fn(*args)
-    except RecursionError:
-        return False, "函式執行超出遞迴深度上限，請檢查終止條件"
-    except TimeoutError as te:
-        return False, str(te)
-    except Exception as exc:
-        return False, f"{type(exc).__name__}: {exc}"
-    finally:
-        if can_alarm:
-            try:
-                signal.alarm(0)
-                if old_handler is not None:
-                    signal.signal(signal.SIGALRM, old_handler)
-            except (ValueError, OSError):
-                pass
-
-def _check_q101(g):
-    """14-10-1 填空題：完成平方和計算函數 get_power(attack, defense)。"""
-    fn = g.get("get_power")
-    if not callable(fn):
-        return False, "找不到 get_power 函式，請在 14.10.1 填空題補齊公式並點擊播放鍵執行！"
-    cases = [
-        ((3, 4), 25),
-        ((1, 6), 37),
-        ((0, 0), 0),
-        ((5, 8), 89),
-    ]
-    for args, expect in cases:
-        ok, got = _run_solve(fn, args)
-        if not ok:
-            return False, f"輸入 {args} 執行時發生例外：{got}"
-        if got != expect:
-            return False, f"輸入 {args} 回傳 {got!r}，預期 {expect}。請檢查平方運算子是否為 ** 2！"
-    return True, "平方和戰力計算函式正確：get_power(3, 4) = 25，get_power(1, 6) = 37！"
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
 
 
-def _check_q102(g):
-    """14-10-2 填空題：讀取字串並封裝為 (power, atk, defn) 加入 roles_list。"""
-    got = _isolated_cell(g, "sample_line = \"6 8\"", ("atk", "defn", "roles_list")) or {}
-    atk = got.get("atk", "__MISSING__")
-    defn = got.get("defn", "__MISSING__")
-    roles = got.get("roles_list", "__MISSING__")
-    if atk == 6 and defn == 8 and roles == [(100, 6, 8)]:
-        return True, "字串拆解與元組封裝正確：roles_list = [(100, 6, 8)]！"
-    if roles != "__MISSING__" and roles != [(100, 6, 8)]:
-        return False, f"roles_list 目前是 {roles!r}，預期是 [(100, 6, 8)]。請檢查 split() 與 append((p, atk, defn))！"
-    if atk != "__MISSING__" or defn != "__MISSING__":
-        return False, f"atk={atk!r}, defn={defn!r}，請檢查 sample_line.split() 與 map(int, ...)！"
-    return False, "請在 14.10.2 填空題補齊兩個 ___（拆解填 split，加入填 append）並點擊播放鍵執行！"
-
-
-def _check_q104(g):
-    """14-10-4 填空題：排序與倒數第二大索引提取 candidate_list[-2]。"""
-    got = _isolated_cell(g, "candidate_list = [", ("runner_up",)) or {}
-    runner_up = got.get("runner_up", "__MISSING__")
-    if runner_up == (80, 4, 8):
-        return True, "清單排序與倒數第二取值正確：runner_up = (80, 4, 8)！"
-    if runner_up == (90, 3, 9):
-        return False, "取到最大項 (90, 3, 9) 了！倒數第二大請使用負數索引 [-2] 喔！"
-    if runner_up != "__MISSING__":
-        return False, f"runner_up 目前是 {runner_up!r}，預期是 (80, 4, 8)。請檢查 candidate_list.sort() 與 [-2]！"
-    return False, "請在 14.10.4 填空題補齊兩個 ___（排序填 sort，索引填 -2）並點擊播放鍵執行！"
-
-
-def _check_q105(g):
-    """14-10-5 填空題：雙變數動態推擠模型先後順序 m2 = m1, m1 = new_candidate。"""
-    got = _isolated_cell(g, "new_candidate = (89, 5, 8)", ("m1", "m2")) or {}
-    m1 = got.get("m1", "__MISSING__")
-    m2 = got.get("m2", "__MISSING__")
-    if m1 == (89, 5, 8) and m2 == (-1, 0, 0):
-        return True, "動態推擠順序完全正確：舊金牌先退居銀牌（m2 = m1），新人才登頂金牌（m1 = new_candidate）！"
-    if m1 == (89, 5, 8) and m2 == (89, 5, 8):
-        return False, "順序顛倒了！若先寫 m1 = new_candidate，再寫 m2 = m1，舊金牌會被覆蓋，導致兩者都變成新候選人！"
-    if m1 != "__MISSING__" or m2 != "__MISSING__":
-        return False, f"目前 m1={m1!r}, m2={m2!r}，預期金牌 (89, 5, 8)、銀牌 (-1, 0, 0)。請檢查先後順序！"
-    return False, "請在 14.10.5 填空題補齊兩個 ___（先填 m1 退位，後填 new_candidate 就任）並點擊播放鍵執行！"
-
-
-def _check_q106(g):
-    """14-10-6 填空題：串流走訪維護 second_place = (pw, a, d)。"""
-    got = _isolated_cell(g, 'stream_inputs = ["3", "10 2", "3 9", "1 10"]', ("second_place",)) or {}
-    sec = got.get("second_place", "__MISSING__")
-    if sec == (101, 1, 10):
-        return True, "串流篩選銀牌正確：第二高角色攻防為 (101, 1, 10)（攻 1, 防 10）！"
-    if sec != "__MISSING__":
-        return False, f"second_place 目前是 {sec!r}，預期是 (101, 1, 10)。請檢查 elif 分支元組打包 (pw, a, d)！"
-    return False, "請在 14.10.6 填空題補齊三個 ___（分別填入 pw, a, d）並點擊播放鍵執行！"
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
 
 
 def _check_solve_game_role(g):
-    """14-10-8 對拍題：solve_by_sorting 或 solve_streaming 對官方範例與邊界。
+    """14-10-8 對拍題：僅讀取學生實作之 solve_by_sorting(role_pairs)，嚴禁撈取範例格。"""
+    import copy
+    import signal
+    import threading
 
-    測資全部來自官方範例與自訂練習邊界，不另做隱藏大測資。
-    """
-    fn_sort = g.get("solve_by_sorting")
-    fn_stream = g.get("solve_streaming")
-    fn = fn_sort or fn_stream
+    fn = g.get("solve_by_sorting")
     if not callable(fn):
-        return False, "找不到解題函式 solve_by_sorting 或 solve_streaming，請在範例儲存格點擊播放鍵執行！"
+        return False, "找不到解題函式 solve_by_sorting，請在 14.10.8 練習題 8（cell#40）實作 def solve_by_sorting(role_pairs): 並點擊播放鍵執行！"
 
     cases = [
         # 官方範例一 (3 位角色，輸出 1 4)
@@ -276,26 +196,68 @@ def _check_solve_game_role(g):
         ([(5, 8), (2, 3), (4, 9), (7, 1)], (5, 8)),
         # 自訂練習 (3 位角色遞增戰力)
         ([(1, 1), (2, 2), (3, 3)], (2, 2)),
+        # 遞減戰力測資（防未排序直接取 [-2]）
+        ([(10, 10), (5, 5), (1, 1)], (5, 5)),
         # 極端邊界測資 (包含極端值 100 與 0)
         ([(100, 0), (0, 99), (40, 50), (80, 50), (10, 10)], (0, 99)),
+        # 含 0 戰力極小值
+        ([(0, 0), (1, 0), (0, 2)], (1, 0)),
+        # N = 2 且第二高戰力為 0（封殺哨兵誤設 (0, 99, 99)）
+        ([(0, 0), (1, 0)], (0, 0)),
     ]
 
     for role_pairs, expect in cases:
-        if fn == fn_stream:
-            lines = [str(len(role_pairs))] + [f"{a} {d}" for a, d in role_pairs]
-            ok, got = _run_solve(fn, (lines,))
-        else:
-            ok, got = _run_solve(fn, (role_pairs,))
-        if not ok:
-            return False, got
-        if got != expect and (isinstance(got, (tuple, list)) and tuple(got) != expect):
-            hint = "請檢查：是否回傳戰力第二高角色的 (攻擊力, 防禦力)？"
-            return False, f"第一筆不符：輸入角色清單 {role_pairs}，你的回傳 {got!r}，預期 {expect!r}。{hint}"
+        has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
+        is_main = threading.current_thread() is threading.main_thread()
+        can_alarm = has_alarm and is_main
+        old_handler = None
+        if can_alarm:
+            try:
+                old_handler = signal.signal(
+                    signal.SIGALRM,
+                    lambda s, f: (_ for _ in ()).throw(TimeoutError("函式執行逾時（可能陷入死迴圈）")),
+                )
+                signal.alarm(2)
+            except (ValueError, OSError):
+                can_alarm = False
+        try:
+            call_arg = copy.deepcopy(role_pairs)
+            got_val = fn(call_arg)
+        except RecursionError:
+            return False, "函式執行超出遞迴深度上限，請檢查終止條件"
+        except TimeoutError as te:
+            return False, str(te)
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+        finally:
+            if can_alarm:
+                try:
+                    signal.alarm(0)
+                    if old_handler is not None:
+                        signal.signal(signal.SIGALRM, old_handler)
+                except (ValueError, OSError):
+                    pass
 
-    return True, f"五組官方範例與邊界全數通過！第二高角色攻防輸出完全正確（最後一組 {got}）。"
+        if not (
+            isinstance(got_val, (tuple, list))
+            and len(got_val) == 2
+            and all(type(v) is int for v in got_val)
+            and tuple(got_val) == expect
+        ):
+            hint = "請檢查：是否回傳戰力第二高角色的 (攻擊力, 防禦力) 整數二元組？"
+            return False, f"第一筆不符：輸入角色清單 {role_pairs}，你的回傳 {got_val!r}，預期 {expect!r}。{hint}"
+
+    return True, f"八組官方範例與邊界全數通過！第二高角色攻防輸出完全正確（最後一組 {got_val!r}）。"
 
 
 def auto_grade_unit_14_10(env=None):
+    import ast
+    import copy
+    import io
+    import contextlib
+    import signal
+    import threading
+
     env = _student_env(env)
     total_score = 0
     max_score = 100
@@ -331,48 +293,258 @@ def auto_grade_unit_14_10(env=None):
 
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+    cells = _parsed_cells(env)
 
-    # 題目檢驗清單：(子單元, 題型, 題目說明, 配分, 檢驗邏輯)
-        # ----------------------------------------------------------------------
+    def _run_cell_sandbox(tree, overrides=None):
+        """在乾淨命名空間中執行 AST，並可依 overrides 覆寫頂層變數（含解包賦值）。"""
+        mod = copy.deepcopy(tree)
+        applied = set()
+        if overrides:
+            new_body = []
+            for stmt in mod.body:
+                new_body.append(stmt)
+                targets = []
+                if isinstance(stmt, ast.Assign):
+                    for t in stmt.targets:
+                        for sub in ast.walk(t):
+                            if isinstance(sub, ast.Name):
+                                targets.append(sub.id)
+                elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                    targets.append(stmt.target.id)
+                for name in targets:
+                    if name in overrides and name not in applied:
+                        assign_node = ast.Assign(
+                            targets=[ast.Name(id=name, ctx=ast.Store())],
+                            value=ast.parse(repr(overrides[name]), mode="eval").body,
+                        )
+                        new_body.append(assign_node)
+                        applied.add(name)
+            mod.body = new_body
+            ast.fix_missing_locations(mod)
+            if applied != set(overrides):
+                return False, {}, "缺少題目初始輸入變數，請保留原本的初始變數宣告。"
+        has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
+        is_main = threading.current_thread() is threading.main_thread()
+        can_alarm = has_alarm and is_main
+        old_handler = None
+        if can_alarm:
+            try:
+                old_handler = signal.signal(
+                    signal.SIGALRM,
+                    lambda s, f: (_ for _ in ()).throw(TimeoutError("程式碼執行逾時（可能陷入死迴圈）")),
+                )
+                signal.alarm(2)
+            except (ValueError, OSError):
+                can_alarm = False
+        sandbox = {"__name__": "__grader_sandbox__"}
+        buf = io.StringIO()
+        try:
+            code_obj = compile(mod, "<cell>", "exec")
+            with contextlib.redirect_stdout(buf):
+                exec(code_obj, sandbox)
+            return True, sandbox, buf.getvalue()
+        except RecursionError:
+            return False, {}, "程式碼執行超出遞迴深度上限，請檢查終止條件"
+        except TimeoutError as te:
+            return False, {}, str(te)
+        except Exception as exc:
+            return False, {}, f"{type(exc).__name__}: {exc}"
+        finally:
+            if can_alarm:
+                try:
+                    signal.alarm(0)
+                    if old_handler is not None:
+                        signal.signal(signal.SIGALRM, old_handler)
+                except (ValueError, OSError):
+                    pass
+
+    def _check_q101(g):
+        """14-10-1 填空題：完成平方和計算函數 get_power(attack, defense)。"""
+        cell = _latest_cell(cells, lambda c: "get_power" in c["top_names"])
+        if cell is None:
+            return False, "找不到 get_power 函式，請在 14.10.1 填空題補齊公式並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        fn = sb.get("get_power")
+        if not callable(fn):
+            return False, "get_power 必須是一個函式，請保留 def get_power(attack, defense): 定義！"
+        cases = [
+            ((3, 4), 25),
+            ((1, 6), 37),
+            ((0, 0), 0),
+            ((5, 8), 89),
+            ((2, 2), 8),
+            ((100, 99), 19801),
+        ]
+        for args, expect in cases:
+            try:
+                got = fn(*copy.deepcopy(args))
+            except RecursionError:
+                return False, "函式執行超出遞迴深度上限，請檢查終止條件"
+            except Exception as exc:
+                return False, f"輸入 {args} 執行時發生例外：{type(exc).__name__}: {exc}"
+            if type(got) is not int or got != expect:
+                return False, f"輸入 {args} 回傳 {got!r}，預期整數 {expect}。請檢查平方運算子是否為 ** 2！"
+        return True, "平方和戰力計算函式正確：六組測資全數通過！"
+
+    def _check_q102(g):
+        """14-10-2 填空題：讀取字串並封裝為 (power, atk, defn) 加入 roles_list。"""
+        cell = _latest_cell(cells, lambda c: {"sample_line", "atk", "defn", "roles_list"} <= c["top_names"])
+        if cell is None:
+            return False, "請在 14.10.2 填空題補齊兩個 ___（拆解填 split，加入填 append）並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+
+        def _valid_roles(roles, expect):
+            return (
+                isinstance(roles, list)
+                and len(roles) == len(expect)
+                and all(
+                    isinstance(item, tuple)
+                    and len(item) == 3
+                    and all(type(v) is int for v in item)
+                    and item == exp_item
+                    for item, exp_item in zip(roles, expect)
+                )
+            )
+
+        atk, defn, roles = sb.get("atk"), sb.get("defn"), sb.get("roles_list")
+        if type(atk) is not int or type(defn) is not int or atk != 6 or defn != 8 or not _valid_roles(roles, [(100, 6, 8)]):
+            return False, f"目前 atk={atk!r}, defn={defn!r}, roles_list={roles!r}，預期 6, 8, [(100, 6, 8)]。"
+        for ov, ea, ed, er in [
+            ({"sample_line": "3 4"}, 3, 4, [(25, 3, 4)]),
+            ({"sample_line": "5 12"}, 5, 12, [(169, 5, 12)]),
+            ({"sample_line": "12 5"}, 12, 5, [(169, 12, 5)]),
+        ]:
+            ok2, sb2, err2 = _run_cell_sandbox(cell["tree"], overrides=ov)
+            if not ok2:
+                return False, f"代換測資執行錯誤：{err2}"
+            if (
+                type(sb2.get("atk")) is not int
+                or type(sb2.get("defn")) is not int
+                or sb2.get("atk") != ea
+                or sb2.get("defn") != ed
+                or not _valid_roles(sb2.get("roles_list"), er)
+            ):
+                return False, f"當 {ov} 時得到 atk={sb2.get('atk')!r}, defn={sb2.get('defn')!r}, roles_list={sb2.get('roles_list')!r}，預期 {ea}, {ed}, {er}！"
+        return True, "字串拆解與元組封裝正確：四組測資全數通過！"
+
+    def _check_q104(g):
+        """14-10-4 填空題：排序與倒數第二大索引提取 candidate_list[-2]。"""
+        cell = _latest_cell(cells, lambda c: {"candidate_list", "runner_up"} <= c["top_names"])
+        if cell is None:
+            return False, "請在 14.10.4 填空題補齊兩個 ___（排序填 sort，索引填 -2）並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        ru = sb.get("runner_up")
+        if ru == (90, 3, 9):
+            return False, "取到最大項 (90, 3, 9) 了！倒數第二大請使用負數索引 [-2] 喔！"
+        if not (isinstance(ru, tuple) and len(ru) == 3 and all(type(v) is int for v in ru) and ru == (80, 4, 8)):
+            return False, f"runner_up 目前是 {ru!r}，預期 (80, 4, 8)。請檢查 candidate_list.sort() 與 [-2]！"
+        for ov, exp in [
+            ({"candidate_list": [(50, 5, 5), (10, 1, 3), (30, 3, 4)]}, (30, 3, 4)),
+            ({"candidate_list": [(100, 6, 8), (20, 2, 4), (70, 5, 6), (5, 1, 2), (90, 3, 9)]}, (90, 3, 9)),
+        ]:
+            ok2, sb2, err2 = _run_cell_sandbox(cell["tree"], overrides=ov)
+            if not ok2:
+                return False, f"代換測資執行錯誤：{err2}"
+            ru2 = sb2.get("runner_up")
+            if not (isinstance(ru2, tuple) and len(ru2) == 3 and all(type(v) is int for v in ru2) and ru2 == exp):
+                return False, f"當 {ov} 時 runner_up 為 {ru2!r}，預期 {exp}。請使用排序與 [-2]，勿寫死索引 [2]！"
+        return True, "清單排序與倒數第二取值正確：三組測資全數通過！"
+
+    def _check_q105(g):
+        """14-10-5 填空題：雙變數動態推擠模型先後順序 m2 = m1, m1 = new_candidate。"""
+        cell = _latest_cell(cells, lambda c: {"m1", "m2", "new_candidate"} <= c["top_names"])
+        if cell is None:
+            return False, "請在 14.10.5 填空題補齊兩個 ___（先填 m1 退位，後填 new_candidate 就任）並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        def _valid_t3(val, exp):
+            return (
+                isinstance(val, tuple)
+                and len(val) == 3
+                and all(type(v) is int for v in val)
+                and val == exp
+            )
+
+        m1, m2 = sb.get("m1"), sb.get("m2")
+        if m1 == (89, 5, 8) and m2 == (89, 5, 8):
+            return False, "順序顛倒了！若先寫 m1 = new_candidate，再寫 m2 = m1，舊金牌會被覆蓋，導致兩者都變成新候選人！"
+        if not (_valid_t3(m1, (89, 5, 8)) and _valid_t3(m2, (-1, 0, 0))):
+            return False, f"目前 m1={m1!r}, m2={m2!r}，預期金牌 (89, 5, 8)、銀牌 (-1, 0, 0)。請檢查先後順序！"
+        for ov, em1, em2 in [
+            ({"m1": (50, 5, 5), "m2": (20, 2, 4), "new_candidate": (100, 6, 8)}, (100, 6, 8), (50, 5, 5)),
+            ({"m1": (80, 4, 8), "m2": (30, 3, 4), "new_candidate": (40, 2, 6)}, (80, 4, 8), (30, 3, 4)),
+        ]:
+            ok2, sb2, err2 = _run_cell_sandbox(cell["tree"], overrides=ov)
+            if not ok2:
+                return False, f"代換測資執行錯誤：{err2}"
+            if not (_valid_t3(sb2.get("m1"), em1) and _valid_t3(sb2.get("m2"), em2)):
+                return False, f"當 {ov} 時得到 m1={sb2.get('m1')!r}, m2={sb2.get('m2')!r}，預期 {em1}, {em2}！"
+        return True, "動態推擠順序完全正確：三組測資全數通過！"
+
+    def _check_q106(g):
+        """14-10-6 填空題：串流走訪維護 second_place = (pw, a, d)。"""
+        cell = _latest_cell(cells, lambda c: {"stream_inputs", "first_place", "second_place"} <= c["top_names"])
+        if cell is None:
+            return False, "請在 14.10.6 填空題補齊三個 ___（分別填入 pw, a, d）並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        def _valid_t3(val, exp):
+            return (
+                isinstance(val, tuple)
+                and len(val) == 3
+                and all(type(v) is int for v in val)
+                and val == exp
+            )
+
+        fst, sec = sb.get("first_place"), sb.get("second_place")
+        if not (_valid_t3(fst, (104, 10, 2)) and _valid_t3(sec, (101, 1, 10))):
+            return False, f"目前 first_place={fst!r}, second_place={sec!r}，預期 (104, 10, 2) 與 (101, 1, 10)。請正確維護金牌與銀牌！"
+        for ov, efst, esec in [
+            ({"stream_inputs": ["4", "9 1", "2 3", "5 6", "1 1"]}, (82, 9, 1), (61, 5, 6)),
+            ({"stream_inputs": ["3", "1 1", "2 2", "3 3"]}, (18, 3, 3), (8, 2, 2)),
+        ]:
+            ok2, sb2, err2 = _run_cell_sandbox(cell["tree"], overrides=ov)
+            if not ok2:
+                return False, f"代換測資執行錯誤：{err2}"
+            fst2, sec2 = sb2.get("first_place"), sb2.get("second_place")
+            if not (_valid_t3(fst2, efst) and _valid_t3(sec2, esec)):
+                return False, f"當 {ov} 時得到 first_place={fst2!r}, second_place={sec2!r}，預期 {efst} 與 {esec}！"
+        return True, "串流篩選金銀牌正確：三組測資全數通過！"
+
+    # 題目檢驗清單：(子單元, 題型, 題目說明, 配分, 觀察變數, 檢驗邏輯)
     test_cases = [
-        # ----------------------------------------------------------------------
         # 14-10-1 平方和戰力計算：get_power(attack, defense) (共 18 分)
-        # ----------------------------------------------------------------------
         ("14-10-1", "填空題", "平方和戰力計算函式 get_power(attack, defense)", 18, ("get_power",),
          lambda g: _check_q101(g)),
 
-        # ----------------------------------------------------------------------
         # 14-10-2 資料讀取與元組封裝：roles_list 封裝 (共 18 分)
-        # ----------------------------------------------------------------------
         ("14-10-2", "填空題", "字串拆解與多元組封裝 roles_list", 18, (),
          lambda g: _check_q102(g)),
 
-        # ----------------------------------------------------------------------
         # 14-10-4 全清單排序與倒數第二取值：candidate_list[-2] (共 18 分)
-        # ----------------------------------------------------------------------
         ("14-10-4", "填空題", "全清單排序與倒數第二項索引提取 candidate_list[-2]", 18, (),
          lambda g: _check_q104(g)),
 
-        # ----------------------------------------------------------------------
         # 14-10-5 雙變數動態推擠模型：先退位後就職 (共 18 分)
-        # ----------------------------------------------------------------------
         ("14-10-5", "填空題", "雙變數動態推擠模型先後順序 m2 = m1, m1 = new_candidate", 18, (),
          lambda g: _check_q105(g)),
 
-        # ----------------------------------------------------------------------
         # 14-10-6 串流走訪維護：空間複雜度 O(1) 銀牌保衛戰 (共 18 分)
-        # ----------------------------------------------------------------------
         ("14-10-6", "填空題", "空間複雜度 O(1) 串流走訪維護 second_place", 18, (),
          lambda g: _check_q106(g)),
 
-        # ----------------------------------------------------------------------
-        # 14-10-8 對拍題：solve_game_role 對官方範例與邊界 (共 10 分)
-        # ----------------------------------------------------------------------
-        ("14-10-8", "對拍題", "解題函式 solve_by_sorting 對官方範例與邊界", 10, ("solve_by_sorting", "solve_streaming"),
+        # 14-10-8 對拍題：solve_by_sorting 對官方範例與邊界 (共 10 分)
+        ("14-10-8", "對拍題", "解題函式 solve_by_sorting 對官方範例與邊界", 10, ("solve_by_sorting",),
          lambda g: _check_solve_game_role(g)),
     ]
-
-
 
     pass_count = 0
     item_results = []
@@ -521,6 +693,6 @@ def auto_grade_unit_14_10(env=None):
         print("   並務必重新點擊該題的『▶ 播放鍵』執行，再回來執行此評分儲存格就可以刷新成績與紀錄囉！")
         print("=" * 72)
 
-
+# 執行評分
 if os.environ.get("APCS_MOCK_CHECK_ONLY") != "1":
     auto_grade_unit_14_10()

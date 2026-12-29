@@ -7,7 +7,7 @@
 # 🕵️‍♂️【給順藤摸瓜找到這裡的程式冒險者 —— 一封來自教材團隊的良心提醒信】
 #
 # 嗨！聰明的同學：
-# 如果你有本事一路順著 Colab 的程式碼追查到這裡，並打開了這份評分腳本，
+# 如果你有本事一路順著 Colab 的程式碼追查到 GitHub，並打開了這份評分腳本，
 # 我們要真誠地為你喝采！這代表你具備敏銳的觀察力、駭客的探究精神，以及優異的程式直覺。
 # 這種「打破砂鍋問到底、想搞懂系統底層怎麼運作」的好奇心，正是優秀工程師最珍貴的特質。
 #
@@ -23,9 +23,8 @@
 # ==============================================================================
 
 import sys
-import signal
-import threading
 import os
+import ast
 import json
 import urllib.request
 import urllib.parse
@@ -39,6 +38,7 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 # 確保輸出支援 UTF-8
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
+
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -73,13 +73,13 @@ def _student_value(env, names):
     return ", ".join(parts)[:80]
 
 # ------------------------------------------------------------------------------
-# ------------------------------------------------------------------------------
 # 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
 # ------------------------------------------------------------------------------
 LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
 # 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
+GRADER_VERSION = "2026-12-28"
 NOTEBOOK_FILE = "PythAPCS123_14-11_fill_drinks_apcs_o711.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -103,164 +103,89 @@ def fetch_google_account_info(env=None):
     google_name = str(env.get("google_name") or os.environ.get("GOOGLE_NAME") or "").strip() or None
     return google_email, google_name
 
-# ------------------------------------------------------------------------------
-# ------------------------------------------------------------------------------
-# 🔬 隔離重跑：第 14 章變數名跨格同名時的取值方式
-#
-# 第 14 章的範例、填空、練習格大量重用 w1、w2、h1、h2、v、total_v 這類名字，
-# 學生依序執行時後一格會覆蓋前一格，直接讀全域值會拿到別的題的答案。
-# 黃金標竿做法：先用每格獨有的常數設定（marker）從 IPython 輸入歷史 _ih
-# 定位學生實際執行的那一格，再在乾淨命名空間隔離重跑，取該格自己的結果。
-# 這樣既不受跨格覆蓋影響，也不會因為範例格含同樣的寫法就放水。
-# ------------------------------------------------------------------------------
 
-
-def _isolated_cell(env, marker, names):
-    """從 _ih 找最後一格含 marker 的程式碼，隔離重跑後回傳 {name: value}。
-
-    回傳 None 表示找不到該格或該格無法執行。取不到的名字不在字典裡，
-    checker 因此能分辨沒跑過與跑過但值不對。
-    """
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
     raw = env.get("_ih") or env.get("In") or []
     if not isinstance(raw, list):
-        return None
-    src = None
-    for item in reversed(raw):
-        text = item if isinstance(item, str) else ""
-        if marker and marker in text:
-            src = text
-            break
-    if src is None:
-        return None
-    sandbox = {"__name__": "__grader_sandbox__"}
-    try:
-        exec(compile(src, "<cell>", "exec"), sandbox)
-    except Exception:
-        return None
-    return {name: sandbox.get(name, "__MISSING__") for name in names}
+        return []
 
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
 
-# 🎯 對拍題專用：第 14、15 章真題解題函式比對
-# 依 colab_notebook_generation_rules.md 第八節第五子節：
-#   * 測資只用題目官方公開範例與筆記本內已教過的邊界，不另做隱藏大測資。
-#   * 傳入可變物件前深拷貝，防止學生函式就地修改測資波及後續比對。
-#   * 以 try...except Exception 包裹，遇 RecursionError 或例外給中文提示，
-#     絕不拋出未處理例外讓評分儲存格崩潰。
-#   * 失敗只回報第一筆不符：輸入、學生回傳、預期回傳。
-# ------------------------------------------------------------------------------
-import copy
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
 
-
-
-def _run_solve(fn, args):
-    """呼叫學生函式，回傳 (成功與否, 回傳值或中文錯誤訊息)。"""
-    has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
-    is_main = threading.current_thread() is threading.main_thread()
-    can_alarm = has_alarm and is_main
-    old_handler = None
-    if can_alarm:
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
         try:
-            old_handler = signal.signal(signal.SIGALRM, lambda s, f: (_ for _ in ()).throw(TimeoutError("函式執行逾時（可能陷入死迴圈）")))
-            signal.alarm(2)
-        except (ValueError, OSError):
-            can_alarm = False
-    try:
-        if isinstance(args, (list, dict)):
-            args = copy.deepcopy(args)
-        return True, fn(*args)
-    except RecursionError:
-        return False, "函式執行超出遞迴深度上限，請檢查終止條件"
-    except TimeoutError as te:
-        return False, str(te)
-    except Exception as exc:
-        return False, f"{type(exc).__name__}: {exc}"
-    finally:
-        if can_alarm:
-            try:
-                signal.alarm(0)
-                if old_handler is not None:
-                    signal.signal(signal.SIGALRM, old_handler)
-            except (ValueError, OSError):
-                pass
-
-def _check_q111(g):
-    """14-11-1 填空題：補齊幾何常數計算式 c1 = a1 * h1, a2 = w2 * w2, c_total = c1 + c2。"""
-    got = _isolated_cell(g, "A1={a1}, C1={c1}", ("c1", "a2", "c_total")) or {}
-    c1 = got.get("c1", "__MISSING__")
-    a2 = got.get("a2", "__MISSING__")
-    c_tot = got.get("c_total", "__MISSING__")
-    if c1 == 128 and a2 == 36 and c_tot == 308:
-        return True, "幾何常數計算完全正確：C1 = 128, A2 = 36, C_total = 308！"
-    if c1 != "__MISSING__" or a2 != "__MISSING__" or c_tot != "__MISSING__":
-        return False, f"目前 C1={c1!r}, A2={a2!r}, C_total={c_tot!r}，預期為 128, 36, 308。請檢查三處挖空！"
-    return False, "請在 14.11.1 填空題補齊三個 ___（c1 填 h1，a2 填 w2*w2，c_total 填 c2）並點擊播放鍵執行！"
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
 
 
-def _check_q113(g):
-    """14-11-3 填空題：下層水位高度運算 h = v // a1。"""
-    got = _isolated_cell(g, "w1, h1 = 4, 8", ("h",)) or {}
-    h = got.get("h", "__MISSING__")
-    if h == 6 and isinstance(h, int):
-        return True, "下層水位高度整數除法正確：h = 6 cm，型態為 int！"
-    if h == 6.25 or (isinstance(h, float) and int(h) == 6):
-        return False, "高度計算為浮點數！APCS 考場要求整數除法，請使用 // 運算子，不要用 / 喔！"
-    if h != "__MISSING__":
-        return False, f"h 目前是 {h!r}，預期是 6。請檢查 v // a1！"
-    return False, "請在 14.11.3 填空題補齊 ___（填入 // 整數除法運算子）並點擊播放鍵執行！"
-
-
-def _check_q114(g):
-    """14-11-4 填空題：補齊跨層高度公式 h = h1 + (v - c1) // a2。"""
-    got = _isolated_cell(g, "h = h1 + (v - ", ("h",)) or {}
-    h = got.get("h", "__MISSING__")
-    if h == 10:
-        return True, "跨層高度公式計算正確：h = 10 cm！"
-    if h != "__MISSING__":
-        return False, f"h 目前是 {h!r}，預期是 10。請檢查 h1 + (v - c1) // a2！"
-    return False, "請在 14.11.4 填空題補齊兩個 ___（減去下層容量 c1，除以上層底面積 a2）並點擊播放鍵執行！"
-
-
-def _check_q115(g):
-    """14-11-5 填空題：溢出防護邏輯補齊 safe_get_height。"""
-    fn = g.get("safe_get_height")
-    if not callable(fn):
-        return False, "找不到 safe_get_height 函式，請在 14.11.5 填空題補齊溢出防護並點擊播放鍵執行！"
-    
-    cases = [
-        ((999999, 25, 300, 100, 3300, 12, 30), 42),
-        ((200, 25, 300, 100, 3300, 12, 30), 8),
-        ((1300, 25, 300, 100, 3300, 12, 30), 22),
-    ]
-    for args, expect in cases:
-        ok, got = _run_solve(fn, args)
-        if not ok:
-            return False, f"輸入 {args} 執行時發生例外：{got}"
-        if got != expect:
-            return False, f"輸入 {args} 回傳 {got!r}，預期 {expect}。請檢查 v >= c_total 時是否封頂在 h1 + h2！"
-
-    return True, "溢出防護邏輯完全正確：超大水量能安全封頂在總高度，分層高度計算精確！"
-
-
-def _check_q116(g):
-    """14-11-6 填空題：補齊增量計算與狀態移轉 dh = new_h - cur_h, cur_h = new_h。"""
-    got = _isolated_cell(g, "每次高度增量:", ("dh_list", "cur_h")) or {}
-    dhs = got.get("dh_list", "__MISSING__")
-    cur = got.get("cur_h", "__MISSING__")
-    if dhs == [4, 6] and cur == 10:
-        return True, "高度增量與狀態移轉計算正確：dh_list = [4, 6], cur_h = 10！"
-    if dhs != "__MISSING__" or cur != "__MISSING__":
-        return False, f"目前 dh_list={dhs!r}, cur_h={cur!r}，預期 [4, 6] 與 10。請檢查 new_h - cur_h 與 cur_h = new_h！"
-    return False, "請在 14.11.6 填空題補齊兩個 ___（增量填 cur_h，更新填 new_h）並點擊播放鍵執行！"
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
 
 
 def _check_solve_drink(g):
-    """14-11-7 對拍題：solve_drink_simulation(n, w1, w2, h1, h2, pours) 對官方範例與邊界。
+    """14-11-8 對拍題：僅讀取學生實作之 solve_drink_simulation(n, w1, w2, h1, h2, pours)。"""
+    import copy
+    import signal
+    import threading
 
-    測資全部來自官方範例與邊界，不另做隱藏大測資。
-    """
-    fn = g.get("solve_drink_simulation") or g.get("solve")
+    fn = g.get("solve_drink_simulation")
     if not callable(fn):
-        return False, "找不到解題函式 solve_drink_simulation，請在 14.11.7 範例儲存格點擊播放鍵執行！"
+        return False, "找不到解題函式 solve_drink_simulation，請在 14.11.8 練習題（cell#40）實作 def solve_drink_simulation(n, w1, w2, h1, h2, pours): 並點擊播放鍵執行！"
 
     cases = [
         # 範例一（單次注水跨層）
@@ -271,20 +196,62 @@ def _check_solve_drink(g):
         ((4, 5, 10, 12, 30, [400, 600, 2500, 3000]), 23),
         # 自訂練習（完全在下層模擬）
         ((2, 5, 10, 12, 8, [100, 150]), 6),
+        # 極端爆量與小水量邊界
+        ((1, 5, 10, 12, 8, [1000000]), 20),
+        ((3, 5, 10, 12, 8, [10, 10, 10]), 1),
+        ((24, 5, 10, 12, 8, [1] * 24), 0),
+        ((4, 5, 10, 12, 8, [1100, 500, 500, 500]), 20),
+        # 下寬上窄（w1 > w2，封殺誤套 min/max 交換寬度）
+        ((2, 10, 5, 4, 10, [300, 200]), 5),
     ]
 
     for args, expect in cases:
-        ok, got = _run_solve(fn, args)
-        if not ok:
-            return False, got
-        if got != expect:
-            hint = "請檢查：跨層時是否減去下層容量 c1？總水量超過全杯容量時高度是否封頂在 h1 + h2？"
+        has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
+        is_main = threading.current_thread() is threading.main_thread()
+        can_alarm = has_alarm and is_main
+        old_handler = None
+        if can_alarm:
+            try:
+                old_handler = signal.signal(
+                    signal.SIGALRM,
+                    lambda s, f: (_ for _ in ()).throw(TimeoutError("函式執行逾時（可能陷入死迴圈）")),
+                )
+                signal.alarm(2)
+            except (ValueError, OSError):
+                can_alarm = False
+        try:
+            call_args = copy.deepcopy(args)
+            got = fn(*call_args)
+        except RecursionError:
+            return False, "函式執行超出遞迴深度上限，請檢查終止條件"
+        except TimeoutError as te:
+            return False, str(te)
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+        finally:
+            if can_alarm:
+                try:
+                    signal.alarm(0)
+                    if old_handler is not None:
+                        signal.signal(signal.SIGALRM, old_handler)
+                except (ValueError, OSError):
+                    pass
+
+        if type(got) is not int or got != expect:
+            hint = "請檢查：跨層時是否減去下層容量 c1？總水量超過全杯容量時高度是否封頂在 h1 + h2？回傳型態須為 int。"
             return False, f"第一筆不符：輸入規格與水量 {args}，你的回傳 {got!r}，預期 {expect}。{hint}"
 
-    return True, f"四組官方範例與邊界全數通過！最大高度增加量計算完全正確（最後一組 {got}）。"
+    return True, f"九組官方範例與邊界全數通過！最大高度增加量計算完全正確（最後一組 {got}）。"
 
 
 def auto_grade_unit_14_11(env=None):
+    import ast
+    import copy
+    import io
+    import contextlib
+    import signal
+    import threading
+
     env = _student_env(env)
     total_score = 0
     max_score = 100
@@ -320,48 +287,231 @@ def auto_grade_unit_14_11(env=None):
 
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+    cells = _parsed_cells(env)
 
-    # 題目檢驗清單：(子單元, 題型, 題目說明, 配分, 檢驗邏輯)
-        # ----------------------------------------------------------------------
+    def _run_cell_sandbox(tree, overrides=None):
+        """在乾淨命名空間中執行 AST，並可依 overrides 覆寫頂層變數（含解包賦值）。"""
+        mod = copy.deepcopy(tree)
+        applied = set()
+        if overrides:
+            new_body = []
+            for stmt in mod.body:
+                new_body.append(stmt)
+                targets = []
+                if isinstance(stmt, ast.Assign):
+                    for t in stmt.targets:
+                        for sub in ast.walk(t):
+                            if isinstance(sub, ast.Name):
+                                targets.append(sub.id)
+                elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                    targets.append(stmt.target.id)
+                for name in targets:
+                    if name in overrides and name not in applied:
+                        assign_node = ast.Assign(
+                            targets=[ast.Name(id=name, ctx=ast.Store())],
+                            value=ast.parse(repr(overrides[name]), mode="eval").body,
+                        )
+                        new_body.append(assign_node)
+                        applied.add(name)
+            mod.body = new_body
+            ast.fix_missing_locations(mod)
+            if applied != set(overrides):
+                return False, {}, "缺少題目初始輸入變數，請保留原本的初始變數宣告。"
+        has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
+        is_main = threading.current_thread() is threading.main_thread()
+        can_alarm = has_alarm and is_main
+        old_handler = None
+        if can_alarm:
+            try:
+                old_handler = signal.signal(
+                    signal.SIGALRM,
+                    lambda s, f: (_ for _ in ()).throw(TimeoutError("程式碼執行逾時（可能陷入死迴圈）")),
+                )
+                signal.alarm(2)
+            except (ValueError, OSError):
+                can_alarm = False
+        sandbox = {"__name__": "__grader_sandbox__"}
+        buf = io.StringIO()
+        try:
+            code_obj = compile(mod, "<cell>", "exec")
+            with contextlib.redirect_stdout(buf):
+                exec(code_obj, sandbox)
+            return True, sandbox, buf.getvalue()
+        except RecursionError:
+            return False, {}, "程式碼執行超出遞迴深度上限，請檢查終止條件"
+        except TimeoutError as te:
+            return False, {}, str(te)
+        except Exception as exc:
+            return False, {}, f"{type(exc).__name__}: {exc}"
+        finally:
+            if can_alarm:
+                try:
+                    signal.alarm(0)
+                    if old_handler is not None:
+                        signal.signal(signal.SIGALRM, old_handler)
+                except (ValueError, OSError):
+                    pass
+
+    def _check_q111(g):
+        """14-11-1 填空題：補齊幾何常數計算式 c1 = a1 * h1, a2 = w2 * w2, c_total = c1 + c2。"""
+        cell = _latest_cell(cells, lambda c: {"w1", "w2", "h1", "h2", "a1", "c1", "a2", "c2", "c_total"} <= c["top_names"])
+        if cell is None:
+            return False, "請在 14.11.1 填空題補齊四處 ___（c1 填 h1，a2 填 w2 * w2，c_total 填 c2）並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        got = (sb.get("c1"), sb.get("a2"), sb.get("c_total"))
+        if any(type(v) is not int for v in got) or got != (128, 36, 308):
+            return False, f"目前 (c1, a2, c_total) = {got!r}，預期整數 (128, 36, 308)。請檢查挖空算式！"
+        for ov, exp in [
+            ({"w1": 5, "w2": 10, "h1": 12, "h2": 30}, (300, 100, 3300)),
+            ({"w1": 3, "w2": 7, "h1": 4, "h2": 6}, (36, 49, 330)),
+        ]:
+            ok2, sb2, err2 = _run_cell_sandbox(cell["tree"], overrides=ov)
+            if not ok2:
+                return False, f"代換測資執行錯誤：{err2}"
+            got2 = (sb2.get("c1"), sb2.get("a2"), sb2.get("c_total"))
+            if any(type(v) is not int for v in got2) or got2 != exp:
+                return False, f"當 {ov} 時得到 {got2!r}，預期 {exp}。請勿硬寫常數！"
+        return True, "幾何常數計算完全正確：三組測資全數通過！"
+
+    def _check_q113(g):
+        """14-11-3 填空題：下層水位高度運算 h = v // a1。"""
+        cell = _latest_cell(cells, lambda c: {"w1", "h1", "a1", "v", "h"} <= c["top_names"] and "w2" not in c["top_names"])
+        if cell is None:
+            return False, "請在 14.11.3 填空題補齊 ___（填入 // 整數除法運算子）並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        h = sb.get("h")
+        if isinstance(h, float) and int(h) == 6:
+            return False, "高度計算為浮點數！APCS 考場要求整數除法，請使用 // 運算子，不要用 / 喔！"
+        if type(h) is not int or h != 6:
+            return False, f"h 目前是 {h!r}，預期整數 6。請檢查 v // a1！"
+        for ov, exp in [
+            ({"w1": 5, "h1": 12, "v": 124}, 4),
+            ({"w1": 5, "h1": 12, "v": 250}, 10),
+        ]:
+            ok2, sb2, err2 = _run_cell_sandbox(cell["tree"], overrides=ov)
+            if not ok2:
+                return False, f"代換測資執行錯誤：{err2}"
+            h2 = sb2.get("h")
+            if type(h2) is not int or h2 != exp:
+                return False, f"當 {ov} 時 h 為 {h2!r}，預期整數 {exp}。請使用 v // a1！"
+        return True, "下層水位高度整數除法正確：三組測資全數通過！"
+
+    def _check_q114(g):
+        """14-11-4 填空題：補齊跨層高度公式 h = h1 + (v - c1) // a2。"""
+        cell = _latest_cell(cells, lambda c: {"w1", "w2", "h1", "h2", "v", "h"} <= c["top_names"])
+        if cell is None:
+            return False, "請在 14.11.4 填空題補齊兩個 ___（減去下層容量 c1，除以上層底面積 a2）並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        h = sb.get("h")
+        if type(h) is not int or h != 10:
+            return False, f"h 目前是 {h!r}，預期整數 10。請檢查 h1 + (v - c1) // a2！"
+        for ov, exp in [
+            ({"w1": 5, "w2": 10, "h1": 12, "h2": 8, "v": 400}, 13),
+            ({"w1": 5, "w2": 10, "h1": 12, "h2": 8, "v": 1099}, 19),
+        ]:
+            ok2, sb2, err2 = _run_cell_sandbox(cell["tree"], overrides=ov)
+            if not ok2:
+                return False, f"代換測資執行錯誤：{err2}"
+            h2 = sb2.get("h")
+            if type(h2) is not int or h2 != exp:
+                return False, f"當 {ov} 時 h 為 {h2!r}，預期整數 {exp}。請檢查公式！"
+        return True, "跨層高度公式計算正確：三組測資全數通過！"
+
+    def _check_q115(g):
+        """14-11-5 填空題：溢出防護邏輯補齊 safe_get_height。"""
+        cell = _latest_cell(cells, lambda c: "safe_get_height" in c["top_names"])
+        if cell is None:
+            return False, "找不到 safe_get_height 函式，請在 14.11.5 填空題補齊溢出防護並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        fn = sb.get("safe_get_height")
+        if not callable(fn):
+            return False, "safe_get_height 必須是一個函式！"
+        cases = [
+            ((999999, 25, 300, 100, 3300, 12, 30), 42),
+            ((3300, 25, 300, 100, 3300, 12, 30), 42),
+            ((300, 25, 300, 100, 3300, 12, 30), 12),
+            ((200, 25, 300, 100, 3300, 12, 30), 8),
+            ((1300, 25, 300, 100, 3300, 12, 30), 22),
+            ((500, 16, 128, 36, 308, 8, 5), 13),
+            # 非整除有餘數（封殺 ceil / round 取代 //）
+            ((249, 25, 300, 100, 3300, 12, 30), 9),
+            ((1399, 25, 300, 100, 3300, 12, 30), 22),
+        ]
+        for args, expect in cases:
+            try:
+                got = fn(*copy.deepcopy(args))
+            except RecursionError:
+                return False, "函式執行超出遞迴深度上限，請檢查終止條件"
+            except Exception as exc:
+                return False, f"輸入 {args} 執行時發生例外：{type(exc).__name__}: {exc}"
+            if type(got) is not int or got != expect:
+                return False, f"輸入 {args} 回傳 {got!r}，預期整數 {expect}。請檢查 v >= c_total 時是否封頂在 h1 + h2！"
+        return True, "溢出防護邏輯完全正確：八組測資全數通過！"
+
+    def _check_q116(g):
+        """14-11-6 填空題：補齊增量計算與狀態移轉 dh = new_h - cur_h, cur_h = new_h。"""
+        cell = _latest_cell(cells, lambda c: {"total_v", "cur_h", "dh_list", "get_h"} <= c["top_names"])
+        if cell is None:
+            return False, "請在 14.11.6 填空題補齊兩個 ___（增量填 cur_h，更新填 new_h）並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        dhs, cur = sb.get("dh_list"), sb.get("cur_h")
+        if not (isinstance(dhs, list) and all(type(v) is int for v in dhs) and dhs == [4, 6] and type(cur) is int and cur == 10):
+            return False, f"目前 dh_list={dhs!r}, cur_h={cur!r}，預期 [4, 6] 與 10。請檢查 new_h - cur_h 與 cur_h = new_h！"
+        # AST 替換頂層 for 迴圈之 iter 串列，封殺硬寫 dh_list=[4, 6]; cur_h=10
+        mod2 = copy.deepcopy(cell["tree"])
+        replaced = False
+        for stmt in mod2.body:
+            if isinstance(stmt, ast.For):
+                stmt.iter = ast.parse("[75, 200, 1000]", mode="eval").body
+                replaced = True
+                break
+        if not replaced:
+            return False, "請保留原本的 for 迴圈進行動態模擬，勿硬寫結果！"
+        ast.fix_missing_locations(mod2)
+        ok2, sb2, err2 = _run_cell_sandbox(mod2)
+        if not ok2:
+            return False, f"代換注水序列執行錯誤：{err2}"
+        dhs2, cur2 = sb2.get("dh_list"), sb2.get("cur_h")
+        if not (isinstance(dhs2, list) and all(type(v) is int for v in dhs2) and dhs2 == [3, 8, 31] and type(cur2) is int and cur2 == 42):
+            return False, f"當注水序列改為 [75, 200, 1000] 時得到 dh_list={dhs2!r}, cur_h={cur2!r}，預期 [3, 8, 31] 與 42！"
+        return True, "高度增量與狀態移轉計算正確：雙組注水序列動態模擬全數通過！"
+
+    # 題目檢驗清單：(子單元, 題型, 題目說明, 配分, 觀察變數, 檢驗邏輯)
     test_cases = [
-        # ----------------------------------------------------------------------
         # 14-11-1 幾何剖面常數：底面積與分層容量推導 (共 18 分)
-        # ----------------------------------------------------------------------
         ("14-11-1", "填空題", "幾何常數計算式 c1 = a1 * h1, a2 = w2 * w2, c_total", 18, (),
          lambda g: _check_q111(g)),
 
-        # ----------------------------------------------------------------------
         # 14-11-3 下層水位推導：整數除法 h = v // a1 (共 18 分)
-        # ----------------------------------------------------------------------
         ("14-11-3", "填空題", "下層水位高度整數除法 h = v // a1", 18, (),
          lambda g: _check_q113(g)),
 
-        # ----------------------------------------------------------------------
         # 14-11-4 上層跨界水位：h = h1 + (v - c1) // a2 (共 18 分)
-        # ----------------------------------------------------------------------
         ("14-11-4", "填空題", "跨層高度公式 h = h1 + (v - c1) // a2", 18, (),
          lambda g: _check_q114(g)),
 
-        # ----------------------------------------------------------------------
         # 14-11-5 杯滿溢出防護：高度封頂 safe_get_height (共 18 分)
-        # ----------------------------------------------------------------------
         ("14-11-5", "填空題", "溢出防護高度封頂函式 safe_get_height", 18, ("safe_get_height",),
          lambda g: _check_q115(g)),
 
-        # ----------------------------------------------------------------------
         # 14-11-6 狀態機動態模擬：高度增量 dh 與狀態更新 (共 18 分)
-        # ----------------------------------------------------------------------
         ("14-11-6", "填空題", "高度增量與狀態移轉 dh = new_h - cur_h", 18, (),
          lambda g: _check_q116(g)),
 
-        # ----------------------------------------------------------------------
-        # 14-11-7 對拍題：solve_drink 對官方範例與邊界 (共 10 分)
-        # ----------------------------------------------------------------------
-        ("14-11-7", "對拍題", "解題函式 solve_drink_simulation 對官方範例與邊界", 10, ("solve_drink_simulation", "solve"),
+        # 14-11-8 對拍題：solve_drink_simulation 對官方範例與邊界 (共 10 分)
+        ("14-11-8", "對拍題", "解題函式 solve_drink_simulation 對官方範例與邊界", 10, ("solve_drink_simulation",),
          lambda g: _check_solve_drink(g)),
     ]
-
-
 
     pass_count = 0
     item_results = []
@@ -510,6 +660,6 @@ def auto_grade_unit_14_11(env=None):
         print("   並務必重新點擊該題的『▶ 播放鍵』執行，再回來執行此評分儲存格就可以刷新成績與紀錄囉！")
         print("=" * 72)
 
-
+# 執行評分
 if os.environ.get("APCS_MOCK_CHECK_ONLY") != "1":
     auto_grade_unit_14_11()

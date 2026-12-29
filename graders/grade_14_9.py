@@ -7,7 +7,7 @@
 # 🕵️‍♂️【給順藤摸瓜找到這裡的程式冒險者 —— 一封來自教材團隊的良心提醒信】
 #
 # 嗨！聰明的同學：
-# 如果你有本事一路順著 Colab 的程式碼追查到這裡，並打開了這份評分腳本，
+# 如果你有本事一路順著 Colab 的程式碼追查到 GitHub，並打開了這份評分腳本，
 # 我們要真誠地為你喝采！這代表你具備敏銳的觀察力、駭客的探究精神，以及優異的程式直覺。
 # 這種「打破砂鍋問到底、想搞懂系統底層怎麼運作」的好奇心，正是優秀工程師最珍貴的特質。
 #
@@ -23,9 +23,8 @@
 # ==============================================================================
 
 import sys
-import signal
-import threading
 import os
+import ast
 import json
 import urllib.request
 import urllib.parse
@@ -39,6 +38,7 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 # 確保輸出支援 UTF-8
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
+
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -73,13 +73,13 @@ def _student_value(env, names):
     return ", ".join(parts)[:80]
 
 # ------------------------------------------------------------------------------
-# ------------------------------------------------------------------------------
 # 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
 # ------------------------------------------------------------------------------
 LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
 # 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
+GRADER_VERSION = "2026-12-28"
 NOTEBOOK_FILE = "PythAPCS123_14-9_repair_fence_apcs_g595.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -103,155 +103,89 @@ def fetch_google_account_info(env=None):
     google_name = str(env.get("google_name") or os.environ.get("GOOGLE_NAME") or "").strip() or None
     return google_email, google_name
 
-# ------------------------------------------------------------------------------
-# ------------------------------------------------------------------------------
-# 🔬 隔離重跑：第 14 章變數名跨格同名時的取值方式
-#
-# 第 14 章的範例、填空、練習格大量重用 n、h、fence、cost 這類名字，
-# 學生依序執行時後一格會覆蓋前一格，直接讀全域值會拿到別的題的答案。
-# 黃金標竿做法：先用每格獨有的常數設定（marker）從 IPython 輸入歷史 _ih
-# 定位學生實際執行的那一格，再在乾淨命名空間隔離重跑，取該格自己的結果。
-# 這樣既不受跨格覆蓋影響，也不會因為範例格含同樣的寫法就放水。
-# ------------------------------------------------------------------------------
 
-
-def _isolated_cell(env, marker, names):
-    """從 _ih 找最後一格含 marker 的程式碼，隔離重跑後回傳 {name: value}。
-
-    回傳 None 表示找不到該格或該格無法執行。取不到的名字不在字典裡，
-    checker 因此能分辨沒跑過與跑過但值不對。
-    """
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
     raw = env.get("_ih") or env.get("In") or []
     if not isinstance(raw, list):
-        return None
-    src = None
-    for item in reversed(raw):
-        text = item if isinstance(item, str) else ""
-        if marker and marker in text:
-            src = text
-            break
-    if src is None:
-        return None
-    sandbox = {"__name__": "__grader_sandbox__"}
-    try:
-        exec(compile(src, "<cell>", "exec"), sandbox)
-    except Exception:
-        return None
-    return {name: sandbox.get(name, "__MISSING__") for name in names}
+        return []
 
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
 
-# 🎯 對拍題專用：第 14、15 章真題解題函式比對
-# 依 colab_notebook_generation_rules.md 第八節第五子節：
-#   * 測資只用題目官方公開範例與筆記本內已教過的邊界，不另做隱藏大測資。
-#   * 傳入可變物件前深拷貝，防止學生函式就地修改測資波及後續比對。
-#   * 以 try...except Exception 包裹，遇 RecursionError 或例外給中文提示，
-#     絕不拋出未處理例外讓評分儲存格崩潰。
-#   * 失敗只回報第一筆不符：輸入、學生回傳、預期回傳。
-# ------------------------------------------------------------------------------
-import copy
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
 
-
-
-def _run_solve(fn, args):
-    """呼叫學生函式，回傳 (成功與否, 回傳值或中文錯誤訊息)。"""
-    has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
-    is_main = threading.current_thread() is threading.main_thread()
-    can_alarm = has_alarm and is_main
-    old_handler = None
-    if can_alarm:
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
         try:
-            old_handler = signal.signal(signal.SIGALRM, lambda s, f: (_ for _ in ()).throw(TimeoutError("函式執行逾時（可能陷入死迴圈）")))
-            signal.alarm(2)
-        except (ValueError, OSError):
-            can_alarm = False
-    try:
-        if isinstance(args, (list, dict)):
-            args = copy.deepcopy(args)
-        return True, fn(*args)
-    except RecursionError:
-        return False, "函式執行超出遞迴深度上限，請檢查終止條件"
-    except TimeoutError as te:
-        return False, str(te)
-    except Exception as exc:
-        return False, f"{type(exc).__name__}: {exc}"
-    finally:
-        if can_alarm:
-            try:
-                signal.alarm(0)
-                if old_handler is not None:
-                    signal.signal(signal.SIGALRM, old_handler)
-            except (ValueError, OSError):
-                pass
-
-def _check_q91(g):
-    """14-9-1 填空題：補齊 min() 運算求修復高度 cost = min(left, right)。"""
-    got = _isolated_cell(g, "修補花費為:", ("cost",)) or {}
-    cost = got.get("cost", "__MISSING__")
-    if cost == 15:
-        return True, "min() 運算求修復高度正確：cost = 15！"
-    if cost == 20:
-        return False, "修補高度取成較大值 20 了！破損處只需修補到兩側較矮木樁之高度即可，請使用 min() 喔！"
-    if cost != "__MISSING__":
-        return False, f"cost 目前是 {cost!r}，預期是 15。請檢查 min(left, right)！"
-    return False, "請在 14.9.1 填空題把 ___ 替換為 min 並點擊播放鍵執行！"
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
 
 
-def _check_q92(g):
-    """14-9-2 填空題：計數高度為 0 的木樁總數 zero_count = fence.count(0)。"""
-    got = _isolated_cell(g, "破損木樁總數:", ("zero_count",)) or {}
-    cnt = got.get("zero_count", "__MISSING__")
-    if cnt == 2:
-        return True, "破損木樁計數正確：zero_count = 2！"
-    if cnt != "__MISSING__":
-        return False, f"zero_count 目前是 {cnt!r}，預期是 2。請檢查 fence.count(0)！"
-    return False, "請在 14.9.2 填空題補齊 ___（統計數字填 0）並點擊播放鍵執行！"
-
-
-def _check_q93(g):
-    """14-9-3 填空題：補齊內部相鄰索引 left_neighbor = h[i-1], right_neighbor = h[i+1]。"""
-    got = _isolated_cell(g, "left_neighbor = h[", ("left_neighbor", "right_neighbor", "cost")) or {}
-    l_nb = got.get("left_neighbor", "__MISSING__")
-    r_nb = got.get("right_neighbor", "__MISSING__")
-    cost = got.get("cost", "__MISSING__")
-    if l_nb == 20 and r_nb == 30 and cost == 20:
-        return True, "內部相鄰索引與修復花費正確：left_neighbor = 20, right_neighbor = 30, cost = 20！"
-    if l_nb != "__MISSING__" or r_nb != "__MISSING__":
-        return False, f"目前 left_neighbor={l_nb!r}, right_neighbor={r_nb!r}，預期為 20 與 30。請檢查 h[i-1] 與 h[i+1]！"
-    return False, "請在 14.9.3 填空題補齊兩個 ___（左鄰居填 i-1，右鄰居填 i+1）並點擊播放鍵執行！"
-
-
-def _check_q95(g):
-    """14-9-5 填空題：補齊三分支分流條件 i == 0 與 i == n - 1。"""
-    got = _isolated_cell(g, "總修復花費:", ("total",)) or {}
-    total = got.get("total", "__MISSING__")
-    if total == 40:
-        return True, "三分支分流邏輯完全正確：總修復花費 total = 40！"
-    if total != "__MISSING__":
-        return False, f"total 目前是 {total!r}，預期是 40。請檢查最左端條件 i == 0 與最右端條件 i == n - 1！"
-    return False, "請在 14.9.5 填空題補齊兩個 ___（最左端填 0，最右端填 n - 1）並點擊播放鍵執行！"
-
-
-def _check_q96(g):
-    """14-9-6 填空題：補齊加框串列與哨兵常數 padded = [INF] + raw_h + [INF]。"""
-    got = _isolated_cell(g, "加框後的長度:", ("padded",)) or {}
-    padded = got.get("padded", "__MISSING__")
-    if isinstance(padded, list) and len(padded) == 6:
-        if padded[0] >= 100 and padded[-1] >= 100:
-            return True, "哨兵加框技巧完全正確：前後拼接哨兵串列，加框後長度為 6！"
-        return False, f"padded 頭尾值為 ({padded[0]}, {padded[-1]})，哨兵常數必須大於木樁最大高度 100 喔！"
-    if padded != "__MISSING__":
-        return False, f"padded 目前長度為 {len(padded) if isinstance(padded, list) else padded!r}，預期為 6。請檢查 [INF] + raw_h + [INF]！"
-    return False, "請在 14.9.6 填空題補齊兩個 ___（前後皆填 INF）並點擊播放鍵執行！"
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
 
 
 def _check_solve_fence(g):
-    """14-9-8 對拍題：solve_fence_sentinel(n, h) 對官方範例與邊界。
+    """14-9-8 對拍題：僅讀取學生實作之 solve_fence_sentinel(n, h)，嚴禁撈取範例格。"""
+    import copy
+    import signal
+    import threading
 
-    測資全部來自官方範例，不另做隱藏大測資。
-    """
-    fn = g.get("solve_fence_sentinel") or g.get("solve_fence_branching") or g.get("solve")
+    fn = g.get("solve_fence_sentinel")
     if not callable(fn):
-        return False, "找不到解題函式 solve_fence_sentinel，請在 14.9 哨兵加框法範例儲存格點擊播放鍵執行！"
+        return False, "找不到解題函式 solve_fence_sentinel，請在 14.9.8 練習題（cell#40）實作 def solve_fence_sentinel(n, h): 並點擊播放鍵執行！"
 
     cases = [
         # 官方範例一 (內部兩處損壞)
@@ -262,20 +196,61 @@ def _check_solve_fence(g):
         ((6, [10, 20, 0, 30, 0, 15]), 35),
         # 官方範例四 (完全無損壞)
         ((3, [5, 8, 6]), 0),
+        # 極小規模與邊界
+        ((2, [0, 10]), 10),
+        ((2, [10, 0]), 10),
+        ((3, [100, 0, 100]), 100),
+        ((4, [0, 100, 50, 0]), 150),
+        ((5, [0, 5, 0, 5, 0]), 15),
     ]
 
     for args, expect in cases:
-        ok, got = _run_solve(fn, args)
-        if not ok:
-            return False, got
-        if got != expect:
-            hint = "請檢查：兩端破損是否只取單一鄰居？內部破損是否取 min(左, 右)？哨兵加框常數是否大於 100？"
+        has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
+        is_main = threading.current_thread() is threading.main_thread()
+        can_alarm = has_alarm and is_main
+        old_handler = None
+        if can_alarm:
+            try:
+                old_handler = signal.signal(
+                    signal.SIGALRM,
+                    lambda s, f: (_ for _ in ()).throw(TimeoutError("函式執行逾時（可能陷入死迴圈）")),
+                )
+                signal.alarm(2)
+            except (ValueError, OSError):
+                can_alarm = False
+        try:
+            call_args = copy.deepcopy(args)
+            got = fn(*call_args)
+        except RecursionError:
+            return False, "函式執行超出遞迴深度上限，請檢查終止條件"
+        except TimeoutError as te:
+            return False, str(te)
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+        finally:
+            if can_alarm:
+                try:
+                    signal.alarm(0)
+                    if old_handler is not None:
+                        signal.signal(signal.SIGALRM, old_handler)
+                except (ValueError, OSError):
+                    pass
+
+        if type(got) is not int or got != expect:
+            hint = "請檢查：兩端破損是否只取單一鄰居？內部破損是否取 min(左, 右)？哨兵加框常數是否大於 100？回傳型態須為 int。"
             return False, f"第一筆不符：輸入 n={args[0]}, h={args[1]}，你的回傳 {got!r}，預期 {expect}。{hint}"
 
-    return True, f"四組官方範例全數通過！總修復花費計算完全正確（最後一組 {got}）。"
+    return True, f"九組官方範例與邊界全數通過！總修復花費計算完全正確（最後一組 {got}）。"
 
 
 def auto_grade_unit_14_9(env=None):
+    import ast
+    import copy
+    import io
+    import contextlib
+    import signal
+    import threading
+
     env = _student_env(env)
     total_score = 0
     max_score = 100
@@ -311,48 +286,219 @@ def auto_grade_unit_14_9(env=None):
 
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+    cells = _parsed_cells(env)
 
-    # 題目檢驗清單：(子單元, 題型, 題目說明, 配分, 檢驗邏輯)
-        # ----------------------------------------------------------------------
+    def _run_cell_sandbox(tree, overrides=None):
+        """在乾淨命名空間中執行 AST，並可依 overrides 覆寫頂層變數（含解包賦值）。"""
+        mod = copy.deepcopy(tree)
+        applied = set()
+        if overrides:
+            new_body = []
+            for stmt in mod.body:
+                new_body.append(stmt)
+                targets = []
+                if isinstance(stmt, ast.Assign):
+                    for t in stmt.targets:
+                        for sub in ast.walk(t):
+                            if isinstance(sub, ast.Name):
+                                targets.append(sub.id)
+                elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                    targets.append(stmt.target.id)
+                for name in targets:
+                    if name in overrides and name not in applied:
+                        assign_node = ast.Assign(
+                            targets=[ast.Name(id=name, ctx=ast.Store())],
+                            value=ast.parse(repr(overrides[name]), mode="eval").body,
+                        )
+                        new_body.append(assign_node)
+                        applied.add(name)
+            mod.body = new_body
+            ast.fix_missing_locations(mod)
+            if applied != set(overrides):
+                return False, {}, "缺少題目初始輸入變數，請保留原本的初始變數宣告。"
+        has_alarm = hasattr(signal, "alarm") and hasattr(signal, "SIGALRM")
+        is_main = threading.current_thread() is threading.main_thread()
+        can_alarm = has_alarm and is_main
+        old_handler = None
+        if can_alarm:
+            try:
+                old_handler = signal.signal(
+                    signal.SIGALRM,
+                    lambda s, f: (_ for _ in ()).throw(TimeoutError("程式碼執行逾時（可能陷入死迴圈）")),
+                )
+                signal.alarm(2)
+            except (ValueError, OSError):
+                can_alarm = False
+        sandbox = {"__name__": "__grader_sandbox__"}
+        buf = io.StringIO()
+        try:
+            code_obj = compile(mod, "<cell>", "exec")
+            with contextlib.redirect_stdout(buf):
+                exec(code_obj, sandbox)
+            return True, sandbox, buf.getvalue()
+        except RecursionError:
+            return False, {}, "程式碼執行超出遞迴深度上限，請檢查終止條件"
+        except TimeoutError as te:
+            return False, {}, str(te)
+        except Exception as exc:
+            return False, {}, f"{type(exc).__name__}: {exc}"
+        finally:
+            if can_alarm:
+                try:
+                    signal.alarm(0)
+                    if old_handler is not None:
+                        signal.signal(signal.SIGALRM, old_handler)
+                except (ValueError, OSError):
+                    pass
+
+    def _check_q91(g):
+        """14-9-1 填空題：補齊 min() 運算求修復高度 cost = min(left, right)。"""
+        cell = _latest_cell(cells, lambda c: {"left", "right", "cost"} <= c["top_names"])
+        if cell is None:
+            return False, "請在 14.9.1 填空題把 ___ 替換為 min 並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        cost = sb.get("cost")
+        if cost == 20 and type(cost) is int:
+            return False, "修補高度取成較大值 20 了！破損處只需修補到兩側較矮木樁之高度即可，請使用 min() 喔！"
+        if type(cost) is not int or cost != 15:
+            return False, f"cost 目前是 {cost!r}，預期整數 15。請檢查 min(left, right)！"
+        for ov, exp in [
+            ({"left": 7, "right": 19}, 7),
+            ({"left": 42, "right": 9}, 9),
+            ({"left": 12, "right": 12}, 12),
+        ]:
+            ok2, sb2, err2 = _run_cell_sandbox(cell["tree"], overrides=ov)
+            if not ok2:
+                return False, f"代換測資執行錯誤：{err2}"
+            got2 = sb2.get("cost")
+            if type(got2) is not int or got2 != exp:
+                return False, f"當 {ov} 時 cost 為 {got2!r}，預期整數 {exp}。請勿硬寫答案！"
+        return True, "min() 運算求修復高度正確：四組測資全數通過！"
+
+    def _check_q92(g):
+        """14-9-2 填空題：計數高度為 0 的木樁總數 zero_count = fence.count(0)。"""
+        cell = _latest_cell(cells, lambda c: {"fence", "zero_count"} <= c["top_names"])
+        if cell is None:
+            return False, "請在 14.9.2 填空題補齊 ___（統計數字填 0）並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        cnt = sb.get("zero_count")
+        if type(cnt) is not int or cnt != 2:
+            return False, f"zero_count 目前是 {cnt!r}，預期整數 2。請檢查 fence.count(0)！"
+        for ov, exp in [
+            ({"fence": [0, 5, 0, 8, 0]}, 3),
+            ({"fence": [1, 2, 3, 4]}, 0),
+            ({"fence": [0, 10, 20, 30]}, 1),
+        ]:
+            ok2, sb2, err2 = _run_cell_sandbox(cell["tree"], overrides=ov)
+            if not ok2:
+                return False, f"代換測資執行錯誤：{err2}"
+            got2 = sb2.get("zero_count")
+            if type(got2) is not int or got2 != exp:
+                return False, f"當 {ov} 時 zero_count 為 {got2!r}，預期整數 {exp}。請勿硬寫答案！"
+        return True, "破損木樁計數正確：四組測資全數通過！"
+
+    def _check_q93(g):
+        """14-9-3 填空題：補齊內部相鄰索引 left_neighbor = h[i-1], right_neighbor = h[i+1]。"""
+        cell = _latest_cell(cells, lambda c: {"h", "i", "left_neighbor", "right_neighbor", "cost"} <= c["top_names"])
+        if cell is None:
+            return False, "請在 14.9.3 填空題補齊兩個 ___（左鄰居填 i-1，右鄰居填 i+1）並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        got = (sb.get("left_neighbor"), sb.get("right_neighbor"), sb.get("cost"))
+        if any(type(v) is not int for v in got) or got != (20, 30, 20):
+            return False, f"目前 (left_neighbor, right_neighbor, cost) = {got!r}，預期 (20, 30, 20)。請檢查 h[i-1] 與 h[i+1]！"
+        for ov, exp in [
+            ({"h": [10, 20, 0, 30, 0, 15], "i": 4}, (30, 15, 15)),
+            ({"h": [5, 8, 99, 0, 77, 12], "i": 3}, (99, 77, 77)),
+        ]:
+            ok2, sb2, err2 = _run_cell_sandbox(cell["tree"], overrides=ov)
+            if not ok2:
+                return False, f"代換測資執行錯誤：{err2}"
+            got2 = (sb2.get("left_neighbor"), sb2.get("right_neighbor"), sb2.get("cost"))
+            if any(type(v) is not int for v in got2) or got2 != exp:
+                return False, f"當 {ov} 時得到 {got2!r}，預期 {exp}。請勿硬寫索引常數！"
+        return True, "內部相鄰索引與修復花費正確：三組測資全數通過！"
+
+    def _check_q95(g):
+        """14-9-5 填空題：補齊三分支分流條件 i == 0 與 i == num_stakes - 1。"""
+        cell = _latest_cell(cells, lambda c: {"num_stakes", "h", "total"} <= c["top_names"])
+        if cell is None:
+            return False, "請在 14.9.5 填空題補齊兩個 ___（最左端填 0，最右端填 num_stakes - 1）並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        total = sb.get("total")
+        if type(total) is not int or total != 40:
+            return False, f"total 目前是 {total!r}，預期整數 40。請檢查最左端條件 i == 0 與最右端條件 i == num_stakes - 1！"
+        for ov, exp in [
+            ({"num_stakes": 4, "h": [0, 6, 8, 0]}, 14),
+            ({"num_stakes": 5, "h": [3, 0, 5, 0, 4]}, 7),
+            ({"num_stakes": 3, "h": [5, 8, 6]}, 0),
+            ({"num_stakes": 2, "h": [0, 13]}, 13),
+            ({"num_stakes": 2, "h": [17, 0]}, 17),
+        ]:
+            ok2, sb2, err2 = _run_cell_sandbox(cell["tree"], overrides=ov)
+            if not ok2:
+                return False, f"代換測資執行錯誤：{err2}"
+            got2 = sb2.get("total")
+            if type(got2) is not int or got2 != exp:
+                return False, f"當 {ov} 時 total 為 {got2!r}，預期整數 {exp}。請勿硬寫答案！"
+        return True, "三分支分流邏輯完全正確：六組測資全數通過！"
+
+    def _check_q96(g):
+        """14-9-6 填空題：補齊加框串列與哨兵常數 padded = [INF] + raw_h + [INF]。"""
+        cell = _latest_cell(cells, lambda c: {"raw_h", "INF", "padded"} <= c["top_names"])
+        if cell is None:
+            return False, "請在 14.9.6 填空題補齊兩個 ___（前後皆填 INF）並點擊播放鍵執行！"
+        ok, sb, err = _run_cell_sandbox(cell["tree"])
+        if not ok:
+            return False, f"執行時發生錯誤：{err}"
+        padded = sb.get("padded")
+        if not (isinstance(padded, list) and all(type(v) is int for v in padded) and padded == [999, 0, 20, 30, 0, 999]):
+            return False, f"padded 目前是 {padded!r}，預期 [999, 0, 20, 30, 0, 999]。請檢查 [INF] + raw_h + [INF]！"
+        for ov, exp in [
+            ({"raw_h": [5, 0, 8], "INF": 105}, [105, 5, 0, 8, 105]),
+            ({"raw_h": [0, 12], "INF": 500}, [500, 0, 12, 500]),
+        ]:
+            ok2, sb2, err2 = _run_cell_sandbox(cell["tree"], overrides=ov)
+            if not ok2:
+                return False, f"代換測資執行錯誤：{err2}"
+            got2 = sb2.get("padded")
+            if not (isinstance(got2, list) and all(type(v) is int for v in got2) and got2 == exp):
+                return False, f"當 {ov} 時 padded 為 {got2!r}，預期 {exp}。請勿硬寫串列！"
+        return True, "哨兵加框技巧完全正確：三組測資全數通過！"
+
+    # 題目檢驗清單：(子單元, 題型, 題目說明, 配分, 觀察變數, 檢驗邏輯)
     test_cases = [
-        # ----------------------------------------------------------------------
         # 14-9-1 破損修復模型：min() 運算求修復高度 (共 18 分)
-        # ----------------------------------------------------------------------
         ("14-9-1", "填空題", "min() 運算求修復高度 cost = min(left, right)", 18, (),
          lambda g: _check_q91(g)),
 
-        # ----------------------------------------------------------------------
         # 14-9-2 一維相鄰探測：統計高度為 0 的破損木樁 (共 18 分)
-        # ----------------------------------------------------------------------
         ("14-9-2", "填空題", "計數高度為 0 的破損木樁 fence.count(0)", 18, (),
          lambda g: _check_q92(g)),
 
-        # ----------------------------------------------------------------------
         # 14-9-3 內部一般破損修復：雙側相鄰索引 h[i-1], h[i+1] (共 18 分)
-        # ----------------------------------------------------------------------
-        ("14-9-3", "填空題", "內部相鄰索引 left_neighbor 与 right_neighbor", 18, (),
+        ("14-9-3", "填空題", "內部相鄰索引 left_neighbor 與 right_neighbor", 18, (),
          lambda g: _check_q93(g)),
 
-        # ----------------------------------------------------------------------
         # 14-9-5 傳統邊界特判：三分支互斥防禦與花費累加 (共 18 分)
-        # ----------------------------------------------------------------------
-        ("14-9-5", "填空題", "三分支分流條件 i == 0 與 i == n - 1", 18, (),
+        ("14-9-5", "填空題", "三分支分流條件 i == 0 與 i == num_stakes - 1", 18, (),
          lambda g: _check_q95(g)),
 
-        # ----------------------------------------------------------------------
         # 14-9-6 哨兵加框法：前後拼接大常數哨兵 [INF] + raw_h + [INF] (共 18 分)
-        # ----------------------------------------------------------------------
         ("14-9-6", "填空題", "哨兵前後加框技巧 [INF] + raw_h + [INF]", 18, (),
          lambda g: _check_q96(g)),
 
-        # ----------------------------------------------------------------------
-        # 14-9-8 對拍題：solve_fence 對官方範例與邊界 (共 10 分)
-        # ----------------------------------------------------------------------
-        ("14-9-8", "對拍題", "解題函式 solve_fence_sentinel 對官方範例與邊界", 10, ("solve_fence_sentinel", "solve_fence_branching", "solve"),
+        # 14-9-8 對拍題：solve_fence_sentinel 對官方範例與邊界 (共 10 分)
+        ("14-9-8", "對拍題", "解題函式 solve_fence_sentinel 對官方範例與邊界", 10, ("solve_fence_sentinel",),
          lambda g: _check_solve_fence(g)),
     ]
-
-
 
     pass_count = 0
     item_results = []
@@ -501,6 +647,6 @@ def auto_grade_unit_14_9(env=None):
         print("   並務必重新點擊該題的『▶ 播放鍵』執行，再回來執行此評分儲存格就可以刷新成績與紀錄囉！")
         print("=" * 72)
 
-
+# 執行評分
 if os.environ.get("APCS_MOCK_CHECK_ONLY") != "1":
     auto_grade_unit_14_9()

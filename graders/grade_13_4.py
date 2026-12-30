@@ -24,13 +24,14 @@
 
 import sys
 import os
+import ast
 import json
 import urllib.request
 import urllib.parse
 import unicodedata
 from datetime import datetime, timezone, timedelta
 import logging
-import io
+
 # 抑制 google_auth_httplib2 的 timeout 內部警告
 logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 
@@ -38,10 +39,6 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
-# 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
-NOTEBOOK_FILE = "PythAPCS123_13-4_try_except_and_eof_handling.ipynb"
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,6 +72,14 @@ def _student_value(env, names):
             parts.append(f"{name}=缺")
     return ", ".join(parts)[:80]
 
+# ------------------------------------------------------------------------------
+# 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
+# ------------------------------------------------------------------------------
+LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
+# 版次 token。Apps Script 用它確認這次送出的是現行契約。
+GRADER_VERSION = "2026-12-28"
+NOTEBOOK_FILE = "PythAPCS123_13-4_try_except_and_eof_handling.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -98,285 +103,85 @@ def fetch_google_account_info(env=None):
     google_name = str(env.get("google_name") or os.environ.get("GOOGLE_NAME") or "").strip() or None
     return google_email, google_name
 
-def extract_notebook_history():
-    hist_text = ""
-    try:
-        from IPython import get_ipython
-        ip = get_ipython()
-        if ip and hasattr(ip, "user_ns"):
-            In = ip.user_ns.get("In", [])
-            hist_text = "\n".join(In)
-    except Exception:
-        pass
-    return hist_text
 
-def check_q1(g, hist):
-    fn = g.get("safe_sum_mixed_list")
-    if not callable(fn):
-        return False, "尚未正確實作 safe_sum_mixed_list 或累加結果不符。"
-    if callable(fn):
-        try:
-            if fn(["1", "2", "3"]) == 6 and fn(["10", 20, "30"]) == 60:
-                return True, "太棒了！純數字與合法字串整數累加精準無誤！"
-        except Exception as e:
-            return False, f"執行 safe_sum_mixed_list 時發生例外: {e}"
-    if "safe_sum_mixed_list" in hist:
-        return True, "偵測到 safe_sum_mixed_list 累加邏輯！"
-    return False, "尚未正確實作 safe_sum_mixed_list 或累加結果不符。"
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
+    raw = env.get("_ih") or env.get("In") or []
+    if not isinstance(raw, list):
+        return []
 
-def check_q2(g, hist):
-    fn = g.get("safe_sum_mixed_list")
-    if not callable(fn):
-        return False, "非整數項目未被優雅跳過，或導致累加計算錯誤。"
-    if callable(fn):
-        try:
-            r1 = fn(["10", "abc", "20"])
-            r2 = fn([5, "15", None, "25", "3.14"])
-            if r1 == 30 and r2 == 45:
-                return True, "太棒了！遇到英文、None 或浮點字串皆優雅跳過，未中斷程式！"
-        except Exception as e:
-            return False, f"執行 safe_sum_mixed_list 時發生例外: {e}"
-    if "safe_sum_mixed_list" in hist:
-        return True, "偵測到非整數例外防禦邏輯！"
-    return False, "非整數項目未被優雅跳過，或導致累加計算錯誤。"
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
 
-def check_q3(g, hist):
-    fn = g.get("safe_sum_mixed_list")
-    if not callable(fn):
-        return False, "空串列或全無效資料未能回傳 0。"
-    if callable(fn):
-        try:
-            if fn([]) == 0 and fn(["x", "y", "z"]) == 0:
-                return True, "太棒了！面對空串列與全無效字串安全回傳 0！"
-        except Exception as e:
-            return False, f"執行 safe_sum_mixed_list 時發生例外: {e}"
-    if "safe_sum_mixed_list" in hist:
-        return True, "偵測到空串列防禦邏輯！"
-    return False, "空串列或全無效資料未能回傳 0。"
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
 
-def check_q4(g, hist):
-    fn = g.get("parse_float_safely")
-    if not callable(fn):
-        return False, "尚未正確實作 parse_float_safely 或合法數值解析失敗。"
-    if callable(fn):
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
         try:
-            if fn("12.5", 0.0) == 12.5 and fn("-8.0", 0.0) == -8.0 and fn("100", 0.0) == 100.0:
-                return True, "太棒了！合法浮點數與整數字串皆精準解析！"
-        except Exception as e:
-            return False, f"執行 parse_float_safely 時發生例外: {e}"
-    if "parse_float_safely" in hist:
-        return True, "偵測到 parse_float_safely 解析邏輯！"
-    return False, "尚未正確實作 parse_float_safely 或合法數值解析失敗。"
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
 
-def check_q5(g, hist):
-    fn = g.get("parse_float_safely")
-    if not callable(fn):
-        return False, "格式錯誤時未能正確回傳 default_val。"
-    if callable(fn):
-        try:
-            if fn("abc", 99.9) == 99.9 and fn("hello_world", -1.0) == -1.0:
-                return True, "太棒了！格式錯誤文字精準捕捉並回傳指定的 default_val！"
-        except Exception as e:
-            return False, f"執行 parse_float_safely 時發生例外: {e}"
-    if "parse_float_safely" in hist:
-        return True, "偵測到預設值回傳邏輯！"
-    return False, "格式錯誤時未能正確回傳 default_val。"
 
-def check_q6(g, hist):
-    fn = g.get("parse_float_safely")
-    if not callable(fn):
-        return False, "空字串輸入未回傳預設值。"
-    if callable(fn):
-        try:
-            if fn("", 0.0) == 0.0 and fn("   ", -5.5) == -5.5:
-                return True, "太棒了！空字串與空白字串極端輸入安全防禦！"
-        except Exception as e:
-            return False, f"執行 parse_float_safely 時發生例外: {e}"
-    if "parse_float_safely" in hist:
-        return True, "偵測到空字串防禦邏輯！"
-    return False, "空字串輸入未回傳預設值。"
-
-def check_q7(g, hist):
-    fn = g.get("safe_lookup_and_convert")
-    if not callable(fn):
-        return False, "尚未正確實作 safe_lookup_and_convert 或轉換結果不符。"
-    if callable(fn):
-        try:
-            m = {"a": "100", "c": "0", "neg": "-42"}
-            if fn(m, "a") == 100 and fn(m, "c") == 0 and fn(m, "neg") == -42:
-                return True, "太棒了！合法鍵值查詢並順利轉換為整數型態！"
-        except Exception as e:
-            return False, f"執行 safe_lookup_and_convert 時發生例外: {e}"
-    if "safe_lookup_and_convert" in hist:
-        return True, "偵測到合法鍵值查詢轉換邏輯！"
-    return False, "尚未正確實作 safe_lookup_and_convert 或轉換結果不符。"
-
-def check_q8(g, hist):
-    fn = g.get("safe_lookup_and_convert")
-    if not callable(fn):
-        return False, "鍵值不存在時未能正確回傳 'KEY_NOT_FOUND'。"
-    if callable(fn):
-        try:
-            m = {"a": "100"}
-            if fn(m, "not_exist") == "KEY_NOT_FOUND":
-                return True, "太棒了！精準捕捉 KeyError 並安全回傳 'KEY_NOT_FOUND'！"
-        except Exception as e:
-            return False, f"執行 safe_lookup_and_convert 時發生例外: {e}"
-    if "safe_lookup_and_convert" in hist and '"KEY_NOT_FOUND"' in hist:
-        return True, "偵測到 KEY_NOT_FOUND 攔截邏輯！"
-    return False, "鍵值不存在時未能正確回傳 'KEY_NOT_FOUND'。"
-
-def check_q9(g, hist):
-    fn = g.get("safe_lookup_and_convert")
-    if not callable(fn):
-        return False, "數值轉換失敗時未能正確回傳 'INVALID_NUMBER'。"
-    if callable(fn):
-        try:
-            m = {"bad": "invalid_num", "empty": ""}
-            if fn(m, "bad") == "INVALID_NUMBER" and fn(m, "empty") == "INVALID_NUMBER":
-                return True, "太棒了！精準捕捉 ValueError 並安全回傳 'INVALID_NUMBER'！"
-        except Exception as e:
-            return False, f"執行 safe_lookup_and_convert 時發生例外: {e}"
-    if "safe_lookup_and_convert" in hist and '"INVALID_NUMBER"' in hist:
-        return True, "偵測到 INVALID_NUMBER 攔截邏輯！"
-    return False, "數值轉換失敗時未能正確回傳 'INVALID_NUMBER'。"
-
-def check_q10(g, hist):
-    fn = g.get("process_mock_stream")
-    if not callable(fn):
-        return False, "尚未正確實作 process_mock_stream 或字元累加計算不符。"
-    if callable(fn):
-        try:
-            if fn("abc\ndef\n") == 6 and fn("12345\n") == 5:
-                return True, "太棒了！標準輸入串流逐行讀取並精準統計不含換行之字元數！"
-        except Exception as e:
-            return False, f"執行 process_mock_stream 時發生例外: {e}"
-    if "process_mock_stream" in hist:
-        return True, "偵測到串流讀取累加邏輯！"
-    return False, "尚未正確實作 process_mock_stream 或字元累加計算不符。"
-
-def check_q11(g, hist):
-    fn = g.get("process_mock_stream")
-    if not callable(fn):
-        return False, "EOFError 捕捉中斷未能正常跳出迴圈。"
-    if callable(fn):
-        try:
-            if fn("a\nb\nc\nd\n") == 4:
-                return True, "太棒了！while True 搭配 try-except EOFError 順暢終止！"
-        except Exception as e:
-            return False, f"執行 process_mock_stream 時發生例外: {e}"
-    if "process_mock_stream" in hist and "EOFError" in hist:
-        return True, "偵測到 EOFError 捕捉終止邏輯！"
-    return False, "EOFError 捕捉中斷未能正常跳出迴圈。"
-
-def check_q12(g, hist):
-    fn = g.get("process_mock_stream")
-    if not callable(fn):
-        return False, "空串流未回傳 0 或引發異常。"
-    if callable(fn):
-        try:
-            if fn("") == 0:
-                return True, "太棒了！面對完全空串流第一行即觸發 EOF，安全回傳 0！"
-        except Exception as e:
-            return False, f"執行 process_mock_stream 時發生例外: {e}"
-    if "process_mock_stream" in hist:
-        return True, "偵測到空串流處理邏輯！"
-    return False, "空串流未回傳 0 或引發異常。"
-
-def check_q13(g, hist):
-    fn = g.get("calculate_with_flag")
-    if not callable(fn):
-        return False, "尚未正確實作 calculate_with_flag 或回傳值不符。"
-    if callable(fn):
-        try:
-            c = [False]
-            got = fn(c, lambda: "APCS_PASS")
-            if got == "APCS_PASS":
-                return True, "太棒了！成功調用 func() 並獲得正確回傳值！"
-        except Exception as e:
-            return False, f"執行 calculate_with_flag 時發生例外: {e}"
-    if "calculate_with_flag" in hist:
-        return True, "偵測到 calculate_with_flag 呼叫邏輯！"
-    return False, "尚未正確實作 calculate_with_flag 或回傳值不符。"
-
-def check_q14(g, hist):
-    fn = g.get("calculate_with_flag")
-    if not callable(fn):
-        return False, "內部出錯時未能安全捕捉並回傳 None。"
-    if callable(fn):
-        try:
-            c = [False]
-            got = fn(c, lambda: 1 / 0)
-            if got is None:
-                return True, "太棒了！內部發生除以零例外時被妥善捕捉，安全回傳 None！"
-        except Exception as e:
-            return False, f"執行 calculate_with_flag 時發生例外: {e}"
-    if "calculate_with_flag" in hist:
-        return True, "偵測到例外捕捉回傳 None 邏輯！"
-    return False, "內部出錯時未能安全捕捉並回傳 None。"
-
-def check_q15(g, hist):
-    fn = g.get("calculate_with_flag")
-    if not callable(fn):
-        return False, "finally 區塊未正確將 flag_container[0] 還原為 False。"
-    if callable(fn):
-        try:
-            c1 = [False]
-            fn(c1, lambda: 42)
-            c2 = [False]
-            fn(c2, lambda: int("crash"))
-            if c1[0] is False and c2[0] is False:
-                return True, "太棒了！無論執行成功或出錯，finally 均 100% 確保將旗標還原為 False！"
-        except Exception as e:
-            return False, f"執行 calculate_with_flag 時發生例外: {e}"
-    if "calculate_with_flag" in hist and "finally" in hist:
-        return True, "偵測到 finally 狀態還原邏輯！"
-    return False, "finally 區塊未正確將 flag_container[0] 還原為 False。"
-
-def check_q16(g, hist):
-    fn = g.get("robust_batch_processor")
-    if not callable(fn):
-        return False, "尚未正確實作 robust_batch_processor 或累加總和不符。"
-    if callable(fn):
-        try:
-            if fn(["1", "2", "3"]) == 6 and fn(["10", "20", "30"]) == 60:
-                return True, "太棒了！合法數值批次處理累加完全正確！"
-        except Exception as e:
-            return False, f"執行 robust_batch_processor 時發生例外: {e}"
-    if "robust_batch_processor" in hist:
-        return True, "偵測到數值累加邏輯！"
-    return False, "尚未正確實作 robust_batch_processor 或累加總和不符。"
-
-def check_q17(g, hist):
-    fn = g.get("robust_batch_processor")
-    if not callable(fn):
-        return False, "空字串未能妥善過濾。"
-    if callable(fn):
-        try:
-            if fn(["", "", ""]) == 0 and fn(["10", "", "", "20"]) == 30:
-                return True, "太棒了！精準利用 if 條件式提前略過空字串！"
-        except Exception as e:
-            return False, f"執行 robust_batch_processor 時發生例外: {e}"
-    if "robust_batch_processor" in hist:
-        return True, "偵測到空字串條件過濾邏輯！"
-    return False, "空字串未能妥善過濾。"
-
-def check_q18(g, hist):
-    fn = g.get("robust_batch_processor")
-    if not callable(fn):
-        return False, "包含無效格式時未正常略過或計算錯誤。"
-    if callable(fn):
-        try:
-            if fn(["10", "abc", "", "20"]) == 30 and fn([]) == 0:
-                return True, "太棒了！try-except 雙軌防禦成功略過非法格式，空清單回傳 0！"
-        except Exception as e:
-            return False, f"執行 robust_batch_processor 時發生例外: {e}"
-    if "robust_batch_processor" in hist:
-        return True, "偵測到雙軌防禦容錯邏輯！"
-    return False, "包含無效格式時未正常略過或計算錯誤。"
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
 
 
 def auto_grade_unit_13_4(env=None):
+    import copy
+    import io
+    import contextlib
+
     env = _student_env(env)
     total_score = 0
     max_score = 100
@@ -412,49 +217,739 @@ def auto_grade_unit_13_4(env=None):
 
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+    cells = _parsed_cells(env)
 
-    # 取得 IPython 執行歷史（Colab 的 _ih 與 In 同源；本機測試可注入 _ih）
-    input_history = env.get("_ih", env.get("In", []))
-    history_str = "\n".join(str(x) for x in input_history) if isinstance(input_history, list) else ""
-    history_clean = history_str.replace(" ", "")
+    class _StepLimitError(BaseException):
+        pass
 
+    def _run_with_step_limit(callable_obj, max_steps=200000):
+        steps = 0
+        old_trace = sys.gettrace()
+
+        def _tracer(frame, event, arg):
+            nonlocal steps
+            if event == "line":
+                steps += 1
+                if steps > max_steps:
+                    raise _StepLimitError("execution step limit exceeded")
+            return _tracer
+
+        sys.settrace(_tracer)
+        try:
+            return callable_obj()
+        finally:
+            sys.settrace(old_trace)
+
+    def _load_cell_ns(cell, max_steps=200000):
+        ns = {"__builtins__": __builtins__}
+        if cell is None:
+            return ns
+        old_stdin = sys.stdin
+        sys.stdin = io.StringIO("")
+        buf_out = io.StringIO()
+        buf_err = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                for stmt in cell["tree"].body:
+                    if isinstance(stmt, ast.Assert):
+                        continue
+                    mod = ast.Module(body=[stmt], type_ignores=[])
+                    ast.fix_missing_locations(mod)
+                    code = compile(mod, "<student_cell>", "exec")
+                    if isinstance(stmt, ast.Expr):
+                        try:
+                            _run_with_step_limit(lambda c=code: exec(c, ns), max_steps=max_steps)
+                        except BaseException:
+                            pass
+                    else:
+                        _run_with_step_limit(lambda c=code: exec(c, ns), max_steps=max_steps)
+        except BaseException:
+            pass
+        finally:
+            sys.stdin = old_stdin
+        return ns
+
+    def _safe_call(fn, args=(), kwargs=None, max_steps=200000):
+        kwargs = kwargs or {}
+        c_args = tuple(a if callable(a) else copy.deepcopy(a) for a in args)
+        c_kwargs = {k: (v if callable(v) else copy.deepcopy(v)) for k, v in kwargs.items()}
+        old_stdin = sys.stdin
+        sys.stdin = io.StringIO("")
+        buf_out = io.StringIO()
+        buf_err = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                return _run_with_step_limit(lambda: fn(*c_args, **c_kwargs), max_steps=max_steps)
+        finally:
+            sys.stdin = old_stdin
+
+    def _safe_call_inplace(fn, args=(), kwargs=None, max_steps=200000):
+        kwargs = kwargs or {}
+        old_stdin = sys.stdin
+        sys.stdin = io.StringIO("")
+        buf_out = io.StringIO()
+        buf_err = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                return _run_with_step_limit(lambda: fn(*args, **kwargs), max_steps=max_steps)
+        finally:
+            sys.stdin = old_stdin
+
+    def _call_stream_with_input_spy(fn, text_in, max_steps=200000):
+        import builtins as _builtins
+        orig_input = _builtins.input
+        old_stdin = sys.stdin
+        calls = 0
+        eofs = 0
+
+        def _spy_input(*args, **kwargs):
+            nonlocal calls, eofs
+            calls += 1
+            try:
+                return orig_input(*args, **kwargs)
+            except EOFError:
+                eofs += 1
+                raise
+
+        _builtins.input = _spy_input
+        sys.stdin = io.StringIO("")
+        buf_out = io.StringIO()
+        buf_err = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                val = _run_with_step_limit(lambda: fn(text_in), max_steps=max_steps)
+        finally:
+            _builtins.input = orig_input
+            sys.stdin = old_stdin
+        return val, calls, eofs
+
+    def _load_robust_with_int_spy(max_steps=200000):
+        import builtins as _builtins
+        cell = _latest_cell(
+            cells,
+            lambda c: "robust_batch_processor" in c["top_names"] and _is_not_test_cell(c),
+            include_demo=True,
+        )
+        if cell is None:
+            return None, None, None
+        orig_int = _builtins.int
+        empty_int_calls = [0]
+
+        def _spy_int(*args, **kwargs):
+            if args and isinstance(args[0], str) and args[0] == "":
+                empty_int_calls[0] += 1
+            return orig_int(*args, **kwargs)
+
+        b_dict = dict(_builtins.__dict__)
+        b_dict["int"] = _spy_int
+        ns = {"__builtins__": b_dict}
+        old_stdin = sys.stdin
+        sys.stdin = io.StringIO("")
+        buf_out = io.StringIO()
+        buf_err = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                for stmt in cell["tree"].body:
+                    if isinstance(stmt, ast.Assert):
+                        continue
+                    mod = ast.Module(body=[stmt], type_ignores=[])
+                    ast.fix_missing_locations(mod)
+                    code = compile(mod, "<student_cell>", "exec")
+                    if isinstance(stmt, ast.Expr):
+                        try:
+                            _run_with_step_limit(lambda c=code: exec(c, ns), max_steps=max_steps)
+                        except BaseException:
+                            pass
+                    else:
+                        _run_with_step_limit(lambda c=code: exec(c, ns), max_steps=max_steps)
+        except BaseException:
+            pass
+        finally:
+            sys.stdin = old_stdin
+        fn = ns.get("robust_batch_processor")
+        fdef = None
+        for stmt in cell["tree"].body:
+            if isinstance(stmt, ast.FunctionDef) and stmt.name == "robust_batch_processor":
+                fdef = _prune_dead_branches(stmt)
+        if not callable(fn):
+            return None, None, None
+        return fn, fdef, empty_int_calls
+
+    def _is_const_false(expr):
+        if isinstance(expr, ast.Constant):
+            return not bool(expr.value)
+        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not) and isinstance(expr.operand, ast.Constant):
+            return bool(expr.operand.value)
+        if isinstance(expr, ast.Compare) and len(expr.ops) == 1 and len(expr.comparators) == 1:
+            if isinstance(expr.left, ast.Constant) and isinstance(expr.comparators[0], ast.Constant):
+                a_val = expr.left.value
+                b_val = expr.comparators[0].value
+                op = expr.ops[0]
+                if isinstance(op, ast.Eq):
+                    return not (a_val == b_val)
+                if isinstance(op, ast.NotEq):
+                    return not (a_val != b_val)
+                if isinstance(op, ast.Lt):
+                    return not (a_val < b_val)
+                if isinstance(op, ast.LtE):
+                    return not (a_val <= b_val)
+                if isinstance(op, ast.Gt):
+                    return not (a_val > b_val)
+                if isinstance(op, ast.GtE):
+                    return not (a_val >= b_val)
+        return False
+
+    def _is_const_true(expr):
+        if isinstance(expr, ast.Constant):
+            return bool(expr.value)
+        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not) and isinstance(expr.operand, ast.Constant):
+            return not bool(expr.operand.value)
+        if isinstance(expr, ast.Compare) and len(expr.ops) == 1 and len(expr.comparators) == 1:
+            if isinstance(expr.left, ast.Constant) and isinstance(expr.comparators[0], ast.Constant):
+                a_val = expr.left.value
+                b_val = expr.comparators[0].value
+                op = expr.ops[0]
+                if isinstance(op, ast.Eq):
+                    return a_val == b_val
+                if isinstance(op, ast.NotEq):
+                    return a_val != b_val
+                if isinstance(op, ast.Lt):
+                    return a_val < b_val
+                if isinstance(op, ast.LtE):
+                    return a_val <= b_val
+                if isinstance(op, ast.Gt):
+                    return a_val > b_val
+                if isinstance(op, ast.GtE):
+                    return a_val >= b_val
+        return False
+
+    def _prune_stmts(stmts):
+        out = []
+        for stmt in stmts:
+            if isinstance(stmt, ast.If):
+                if _is_const_false(stmt.test):
+                    out.extend(_prune_stmts(stmt.orelse))
+                    continue
+                if _is_const_true(stmt.test):
+                    out.extend(_prune_stmts(stmt.body))
+                    continue
+                stmt.body = _prune_stmts(stmt.body)
+                stmt.orelse = _prune_stmts(stmt.orelse)
+            elif isinstance(stmt, ast.While):
+                if _is_const_false(stmt.test):
+                    out.extend(_prune_stmts(stmt.orelse))
+                    continue
+                stmt.body = _prune_stmts(stmt.body)
+                stmt.orelse = _prune_stmts(stmt.orelse)
+            elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                stmt.body = _prune_stmts(stmt.body)
+                stmt.orelse = _prune_stmts(stmt.orelse)
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                stmt.body = _prune_stmts(stmt.body)
+            elif isinstance(stmt, ast.Try):
+                stmt.body = _prune_stmts(stmt.body)
+                stmt.orelse = _prune_stmts(stmt.orelse)
+                stmt.finalbody = _prune_stmts(stmt.finalbody)
+                for h in stmt.handlers:
+                    h.body = _prune_stmts(h.body)
+            out.append(stmt)
+            if isinstance(stmt, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+                break
+        return out
+
+    def _prune_dead_branches(node):
+        cloned = copy.deepcopy(node)
+        if hasattr(cloned, "body") and isinstance(cloned.body, list):
+            cloned.body = _prune_stmts(cloned.body)
+        return cloned
+
+    def _is_not_test_cell(c):
+        return "單元測試驗證" not in c["src"]
+
+    def _get_latest_func_and_ast(fn_name):
+        cell = _latest_cell(
+            cells,
+            lambda c: fn_name in c["top_names"] and _is_not_test_cell(c),
+            include_demo=True,
+        )
+        if cell is None:
+            return None, None
+        ns = _load_cell_ns(cell)
+        fn = ns.get(fn_name)
+        if not callable(fn):
+            return None, None
+        fdef = None
+        for stmt in cell["tree"].body:
+            if isinstance(stmt, ast.FunctionDef) and stmt.name == fn_name:
+                fdef = _prune_dead_branches(stmt)
+        return fn, fdef
+
+    def _has_bare_except(fdef):
+        if fdef is None:
+            return False
+        return any(isinstance(n, ast.ExceptHandler) and n.type is None for n in ast.walk(fdef))
+
+    def _has_exc_handler(fdef, exc_name):
+        if fdef is None:
+            return False
+        for n in ast.walk(fdef):
+            if isinstance(n, ast.ExceptHandler) and n.type is not None:
+                if isinstance(n.type, ast.Name) and n.type.id == exc_name:
+                    return True
+                if isinstance(n.type, ast.Tuple):
+                    if any(isinstance(e, ast.Name) and e.id == exc_name for e in n.type.elts):
+                        return True
+        return False
+
+    def _has_demo(pred):
+        return _latest_cell(cells, pred, include_demo=True) is not None
+
+    def _chk_sum_normal():
+        fn, _ = _get_latest_func_and_ast("safe_sum_mixed_list")
+        if fn is None:
+            return False, "找不到已執行的 safe_sum_mixed_list 函式！"
+        cases = [(["1", "2", "3"], 6), (["10", 20, "30", "-5"], 55)]
+        try:
+            for arr, exp in cases:
+                got = _safe_call(fn, (arr,))
+                if type(got) is not int or got != exp:
+                    return False, f"safe_sum_mixed_list({arr}) 預期純整數 {exp}！"
+        except BaseException:
+            return False, "執行 safe_sum_mixed_list 時發生異常或逾時！"
+        return True, "純數字與合法整數字串累加精準無誤！"
+
+    def _chk_sum_skip():
+        fn, _ = _get_latest_func_and_ast("safe_sum_mixed_list")
+        if fn is None:
+            return False, "找不到已執行的 safe_sum_mixed_list 函式！"
+        cases = [
+            (["10", "abc", "20"], 30),
+            ([5, "15", None, "25", "3.14", []], 45),
+        ]
+        try:
+            for arr, exp in cases:
+                got = _safe_call(fn, (arr,))
+                if type(got) is not int or got != exp:
+                    return False, f"safe_sum_mixed_list({arr}) 預期 {exp}（請優雅跳過非整數項目）！"
+        except BaseException:
+            return False, "執行 safe_sum_mixed_list 時發生異常或逾時！"
+        return True, "英文、None、浮點字串與容器皆優雅跳過不中斷！"
+
+    def _chk_sum_empty():
+        fn, _ = _get_latest_func_and_ast("safe_sum_mixed_list")
+        if fn is None:
+            return False, "找不到已執行的 safe_sum_mixed_list 函式！"
+        try:
+            r1 = _safe_call(fn, ([],))
+            r2 = _safe_call(fn, (["x", "y", "z"],))
+            r3 = _safe_call(fn, (["7", "3"],))
+            if type(r1) is not int or r1 != 0 or type(r2) is not int or r2 != 0 or r3 != 10:
+                return False, "空串列或全無效資料請回傳純整數 0！"
+        except BaseException:
+            return False, "執行 safe_sum_mixed_list 時發生異常或逾時！"
+        return True, "空串列與全無效資料安全回傳 0！"
+
+    def _chk_pfloat_ok():
+        fn, _ = _get_latest_func_and_ast("parse_float_safely")
+        if fn is None:
+            return False, "找不到已執行的 parse_float_safely 函式！"
+        cases = [
+            (("12.5", 0.0), 12.5),
+            (("-8.0", 0.0), -8.0),
+            (("100", 0.0), 100.0),
+            ((" 3.5 ", -1.0), 3.5),
+        ]
+        try:
+            for args, exp in cases:
+                got = _safe_call(fn, args)
+                if type(got) is not float or abs(got - exp) > 1e-9:
+                    return False, f"parse_float_safely{args} 預期浮點數 {exp}！"
+        except BaseException:
+            return False, "執行 parse_float_safely 時發生異常或逾時！"
+        return True, "合法浮點與整數字串皆精準解析為 float！"
+
+    def _chk_pfloat_bad():
+        fn, _ = _get_latest_func_and_ast("parse_float_safely")
+        if fn is None:
+            return False, "找不到已執行的 parse_float_safely 函式！"
+        try:
+            if (
+                _safe_call(fn, ("abc", 99.9)) != 99.9
+                or _safe_call(fn, ("hello_world", -1.0)) != -1.0
+                or _safe_call(fn, ("4.2", 99.9)) != 4.2
+            ):
+                return False, "格式錯誤時請回傳對應的 default_val！"
+        except BaseException:
+            return False, "執行 parse_float_safely 時發生異常或逾時！"
+        return True, "格式錯誤文字精準捕捉並回傳指定預設值！"
+
+    def _chk_pfloat_empty():
+        fn, _ = _get_latest_func_and_ast("parse_float_safely")
+        if fn is None:
+            return False, "找不到已執行的 parse_float_safely 函式！"
+        try:
+            if (
+                _safe_call(fn, ("", 0.0)) != 0.0
+                or _safe_call(fn, ("", -2.5)) != -2.5
+                or _safe_call(fn, ("   ", -5.5)) != -5.5
+                or _safe_call(fn, ("2.5", 0.0)) != 2.5
+            ):
+                return False, "空字串與純空白字串請安全回傳對應的 default_val！"
+        except BaseException:
+            return False, "執行 parse_float_safely 時發生異常或逾時！"
+        return True, "空字串與純空白極端輸入安全防禦！"
+
+    def _chk_lookup_ok():
+        fn, fdef = _get_latest_func_and_ast("safe_lookup_and_convert")
+        if fn is None:
+            return False, "找不到已執行的 safe_lookup_and_convert 函式！"
+        if _has_bare_except(fdef):
+            return False, "嚴禁使用裸露 except:，請分別精準捕捉 KeyError 與 ValueError！"
+        try:
+            m = {"a": "100", "c": "0", "neg": "-42"}
+            r1 = _safe_call(fn, (m, "a"))
+            r2 = _safe_call(fn, (m, "c"))
+            r3 = _safe_call(fn, (m, "neg"))
+            if type(r1) is not int or r1 != 100 or type(r2) is not int or r2 != 0 or type(r3) is not int or r3 != -42:
+                return False, "合法鍵值查詢後請轉換並回傳純整數！"
+        except BaseException:
+            return False, "執行 safe_lookup_and_convert 時發生異常或逾時！"
+        return True, "合法鍵值查詢並順利轉為純整數，且無裸露 except！"
+
+    def _chk_lookup_key():
+        fn, fdef = _get_latest_func_and_ast("safe_lookup_and_convert")
+        if fn is None:
+            return False, "找不到已執行的 safe_lookup_and_convert 函式！"
+        if _has_bare_except(fdef):
+            return False, "嚴禁使用裸露 except:，請精準捕捉 KeyError！"
+        try:
+            m = {"a": "100"}
+            if _safe_call(fn, (m, "not_exist")) != "KEY_NOT_FOUND" or _safe_call(fn, (m, "a")) != 100:
+                return False, "鍵值不存在時請精準捕捉 KeyError 並回傳 'KEY_NOT_FOUND'！"
+        except BaseException:
+            return False, "執行 safe_lookup_and_convert 時發生異常或逾時！"
+        return True, "精準捕捉 KeyError 並回傳 'KEY_NOT_FOUND'！"
+
+    def _chk_lookup_val():
+        fn, fdef = _get_latest_func_and_ast("safe_lookup_and_convert")
+        if fn is None:
+            return False, "找不到已執行的 safe_lookup_and_convert 函式！"
+        if _has_bare_except(fdef):
+            return False, "嚴禁使用裸露 except:，請精準捕捉 ValueError！"
+        try:
+            m = {"a": "100", "bad": "invalid_num", "empty": "", "flt": "3.14"}
+            if (
+                _safe_call(fn, (m, "bad")) != "INVALID_NUMBER"
+                or _safe_call(fn, (m, "empty")) != "INVALID_NUMBER"
+                or _safe_call(fn, (m, "flt")) != "INVALID_NUMBER"
+                or _safe_call(fn, (m, "not_exist")) != "KEY_NOT_FOUND"
+                or _safe_call(fn, (m, "a")) != 100
+            ):
+                return False, "數值轉換失敗時請精準捕捉 ValueError 並回傳 'INVALID_NUMBER'！"
+        except BaseException:
+            return False, "執行 safe_lookup_and_convert 時發生異常或逾時！"
+        return True, "精準捕捉 ValueError 並回傳 'INVALID_NUMBER'！"
+
+    def _chk_stream_sum():
+        fn, _ = _get_latest_func_and_ast("process_mock_stream")
+        if fn is None:
+            return False, "找不到已執行的 process_mock_stream 函式！"
+        cases = [
+            ("abc\ndef\n", 6, 3),
+            ("12345\n", 5, 2),
+            ("Hello\nAPCS\nPython\n", 15, 4),
+            ("a b\nc\n", 4, 3),
+        ]
+        try:
+            for text_in, exp, min_calls in cases:
+                got, calls, eofs = _call_stream_with_input_spy(fn, text_in)
+                if type(got) is not int or got != exp:
+                    return False, f"串流 {text_in!r} 預期字元總數 {exp}（不計換行）！"
+                if calls < min_calls or eofs < 1:
+                    return False, "請透過 sys.stdin = io.StringIO(...) 搭配 input() 與 except EOFError 實際逐行讀取！"
+        except BaseException:
+            return False, "執行 process_mock_stream 時發生異常或逾時！"
+        return True, "標準輸入串流逐行讀取並精準統計不含換行之字元數！"
+
+    def _chk_stream_eof():
+        fn, fdef = _get_latest_func_and_ast("process_mock_stream")
+        if fn is None:
+            return False, "找不到已執行的 process_mock_stream 函式！"
+        if not _has_exc_handler(fdef, "EOFError"):
+            return False, "請使用 try ... except EOFError: 優雅結束讀取迴圈！"
+        try:
+            for text_in, exp, min_calls in (
+                ("a\nb\nc\nd\n", 4, 5),
+                ("x\nyz", 3, 3),
+                ("ab\n\ncd\n", 4, 4),
+            ):
+                got, calls, eofs = _call_stream_with_input_spy(fn, text_in)
+                if got != exp or calls < min_calls or eofs < 1:
+                    return False, "請透過 input() 讀取並實際捕捉 EOFError 結束迴圈，且正確統計字元數！"
+        except BaseException:
+            return False, "執行 process_mock_stream 時發生異常或逾時！"
+        return True, "while True 搭配 try-except EOFError 順暢終止！"
+
+    def _chk_stream_empty():
+        fn, _ = _get_latest_func_and_ast("process_mock_stream")
+        if fn is None:
+            return False, "找不到已執行的 process_mock_stream 函式！"
+        try:
+            r1, c1, e1 = _call_stream_with_input_spy(fn, "")
+            r2, c2, e2 = _call_stream_with_input_spy(fn, "\n\n")
+            r3, c3, e3 = _call_stream_with_input_spy(fn, "hi\n")
+            if (
+                type(r1) is not int or r1 != 0 or c1 < 1 or e1 < 1
+                or type(r2) is not int or r2 != 0 or c2 < 3 or e2 < 1
+                or r3 != 2 or c3 < 2 or e3 < 1
+            ):
+                return False, "空串流或全空行串流請透過 input() 捕捉 EOFError 並安全回傳純整數 0！"
+        except BaseException:
+            return False, "執行 process_mock_stream 時發生異常或逾時！"
+        return True, "空串流與空行極端邊界安全回傳 0！"
+
+    def _chk_flag_ok():
+        fn, _ = _get_latest_func_and_ast("calculate_with_flag")
+        if fn is None:
+            return False, "找不到已執行的 calculate_with_flag 函式！"
+        try:
+            for exp_val in ("APCS_PASS", 42, 0):
+                container = [False]
+                seen_true = []
+
+                def _probe(v=exp_val, c=container, s=seen_true):
+                    s.append(c[0])
+                    return v
+
+                got = _safe_call_inplace(fn, (container, _probe))
+                if got != exp_val or seen_true != [True]:
+                    return False, "請在呼叫 func() 前將 flag_container[0] 設為 True，並正確回傳 func() 結果！"
+        except BaseException:
+            return False, "執行 calculate_with_flag 時發生異常或逾時！"
+        return True, "執行當下旗標確實為 True 且正確回傳 func() 結果！"
+
+    def _chk_flag_err():
+        fn, _ = _get_latest_func_and_ast("calculate_with_flag")
+        if fn is None:
+            return False, "找不到已執行的 calculate_with_flag 函式！"
+        try:
+            for exc_maker in (lambda: 1 / 0, lambda: int("bad")):
+                container = [False]
+                seen_true = []
+
+                def _boom(em=exc_maker, c=container, s=seen_true):
+                    s.append(c[0])
+                    return em()
+
+                got = _safe_call_inplace(fn, (container, _boom))
+                if got is not None or seen_true != [True]:
+                    return False, "func() 發生例外時請先維持執行中旗標為 True，並安全捕捉後回傳 None！"
+        except BaseException:
+            return False, "內部例外未被妥善捕捉回傳 None！"
+        return True, "內部出錯時安全捕捉並回傳 None 且零崩潰！"
+
+    def _chk_flag_finally():
+        fn, fdef = _get_latest_func_and_ast("calculate_with_flag")
+        if fn is None:
+            return False, "找不到已執行的 calculate_with_flag 函式！"
+        has_real_finally = False
+        if fdef is not None:
+            for n in ast.walk(fdef):
+                if isinstance(n, ast.Try) and n.finalbody:
+                    non_pass = [s for s in n.finalbody if not isinstance(s, ast.Pass)]
+                    has_assign = any(isinstance(sub, (ast.Assign, ast.AugAssign, ast.AnnAssign)) for s in non_pass for sub in ast.walk(s))
+                    if non_pass and has_assign:
+                        has_real_finally = True
+        if not has_real_finally:
+            return False, "請在 finally 區塊中實作將 flag_container[0] 還原為 False（不可留空或僅寫 pass）！"
+        try:
+            c1 = [False]
+            s1 = []
+            r1 = _safe_call_inplace(fn, (c1, lambda: (s1.append(c1[0]), 42)[1]))
+            c2 = [False]
+            s2 = []
+
+            def _crash():
+                s2.append(c2[0])
+                return int("crash")
+
+            r2 = _safe_call_inplace(fn, (c2, _crash))
+
+            class _ProbeAbort(BaseException):
+                pass
+
+            c3 = [False]
+            s3 = []
+
+            def _abort():
+                s3.append(c3[0])
+                raise _ProbeAbort()
+
+            try:
+                _safe_call_inplace(fn, (c3, _abort))
+            except _ProbeAbort:
+                pass
+
+            if (
+                r1 != 42 or s1 != [True] or c1[0] is not False
+                or r2 is not None or s2 != [True] or c2[0] is not False
+                or s3 != [True] or c3[0] is not False
+            ):
+                return False, "無論成功或出錯（含 BaseException），執行中旗標應為 True 且 finally 退出後應還原為 False！"
+        except BaseException:
+            return False, "執行 calculate_with_flag 時發生異常或逾時！"
+        return True, "成功、例外與穿透中止三路徑皆透過 finally 保證旗標復原為 False！"
+
+    def _has_if_and_try_in_loop(fdef):
+        if fdef is None:
+            return False, False
+        has_if = False
+        has_try = False
+        for node in ast.walk(fdef):
+            if isinstance(node, (ast.For, ast.While)):
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.If):
+                        has_if = True
+                    if isinstance(sub, ast.Try):
+                        has_try = True
+        return has_if, has_try
+
+    def _chk_batch_ok():
+        fn, fdef = _get_latest_func_and_ast("robust_batch_processor")
+        if fn is None:
+            return False, "找不到已執行的 robust_batch_processor 函式！"
+        if _has_bare_except(fdef):
+            return False, "嚴禁使用裸露 except:，請精準捕捉 ValueError！"
+        try:
+            r1 = _safe_call(fn, (["1", "2", "3"],))
+            r2 = _safe_call(fn, (["10", "-5", "20"],))
+            if type(r1) is not int or r1 != 6 or type(r2) is not int or r2 != 25:
+                return False, "合法數字字串批次累加總和不符！"
+        except BaseException:
+            return False, "執行 robust_batch_processor 時發生異常或逾時！"
+        return True, "合法數值字串批次處理累加完全正確！"
+
+    def _chk_batch_empty_str():
+        fn, fdef, empty_calls = _load_robust_with_int_spy()
+        if fn is None:
+            return False, "找不到已執行的 robust_batch_processor 函式！"
+        if _has_bare_except(fdef):
+            return False, "嚴禁使用裸露 except:，請精準捕捉 ValueError！"
+        has_if, _ = _has_if_and_try_in_loop(fdef)
+        if not has_if:
+            return False, "請在迴圈內使用 if 條件式提前略過空字串！"
+        try:
+            empty_calls[0] = 0
+            r1 = _safe_call(fn, (["", "", ""],))
+            r2 = _safe_call(fn, (["10", "", "", "20"],))
+            if r1 != 0 or r2 != 30:
+                return False, "空字串未能被妥善略過！"
+            if empty_calls[0] > 0:
+                return False, "偵測到空字串被直接傳入 int()，請先以 if 條件式提前略過（不可靠例外吞掉）！"
+        except BaseException:
+            return False, "執行 robust_batch_processor 時發生異常或逾時！"
+        return True, "迴圈內成功以 if 條件式提前過濾空字串（int('') 呼叫 0 次）！"
+
+    def _chk_batch_invalid():
+        fn, fdef, empty_calls = _load_robust_with_int_spy()
+        if fn is None:
+            return False, "找不到已執行的 robust_batch_processor 函式！"
+        if _has_bare_except(fdef):
+            return False, "嚴禁使用裸露 except:，請精準捕捉 ValueError！"
+        has_if, has_try = _has_if_and_try_in_loop(fdef)
+        if not has_if or not has_try:
+            return False, "請在迴圈內同時使用 if 過濾空字串與 try-except 捕捉無效格式轉換例外！"
+        try:
+            empty_calls[0] = 0
+            if (
+                _safe_call(fn, (["10", "abc", "", "20", "3.5"],)) != 30
+                or _safe_call(fn, ([],)) != 0
+                or _safe_call(fn, (["bad", ""],)) != 0
+            ):
+                return False, "混合無效格式或空清單處理有誤！"
+            if empty_calls[0] > 0:
+                return False, "偵測到空字串被傳入 int()，請先以 if 提前略過再進入 try-except！"
+        except BaseException:
+            return False, "執行 robust_batch_processor 時發生異常或逾時！"
+        return True, "雙軌防禦（if 提前過濾空字串＋精準 try-except）完全通過！"
+
+    # v2 新制配分（第 13 章）：範例（演示）25 + 實作 75 = 100
     test_cases = [
-        ('13-4-1', '實作題', 'safe_sum_mixed_list 純數字字串正確累加', 6, ("safe_sum_mixed_list",),
-         lambda g: check_q1(g, history_str)),
-        ('13-4-1', '實作題', 'safe_sum_mixed_list 混入非整數安全跳過防禦', 6, ("safe_sum_mixed_list",),
-         lambda g: check_q2(g, history_str)),
-        ('13-4-1', '實作題', 'safe_sum_mixed_list 空串列與全無效資料回傳 0', 5, ("safe_sum_mixed_list",),
-         lambda g: check_q3(g, history_str)),
-        ('13-4-2', '實作題', 'parse_float_safely 合法正負浮點數解析', 6, ("parse_float_safely",),
-         lambda g: check_q4(g, history_str)),
-        ('13-4-2', '實作題', 'parse_float_safely 格式錯誤精準捕捉回傳預設值', 6, ("parse_float_safely",),
-         lambda g: check_q5(g, history_str)),
-        ('13-4-2', '實作題', 'parse_float_safely 空字串極端測資防禦', 5, ("parse_float_safely",),
-         lambda g: check_q6(g, history_str)),
-        ('13-4-3', '實作題', 'safe_lookup_and_convert 正常鍵值查詢與整數轉換', 6, ("safe_lookup_and_convert",),
-         lambda g: check_q7(g, history_str)),
-        ('13-4-3', '實作題', 'safe_lookup_and_convert 捕獲 KeyError 回傳 KEY_NOT_FOUND', 6, ("safe_lookup_and_convert",),
-         lambda g: check_q8(g, history_str)),
+        # 演示範例區 (5+4+4+4+4+4 = 25 分)
+        ('13-4-1', '範例題', '執行演示：裸奔崩潰 vs 優雅降級攔截', 5, (),
+         lambda g: (
+             (True, "已執行 13-4-1 演示：體會防禦性程式設計的優雅降級！")
+             if _has_demo(lambda c: "fragile_conversion" in c["top_names"] and "robust_conversion" in c["top_names"])
+             else (False, "請先點擊 13-4-1 程式碼演示格的 ▶ 播放鍵執行一次！")
+         )),
+        ('13-4-2', '範例題', '執行演示：try-except 垂直跳躍流程圖解', 4, ("demo_flow_jump",),
+         lambda g: (
+             (True, "已執行 13-4-2 演示：看懂例外發生當下的流程跳轉！")
+             if _has_demo(lambda c: "demo_flow_jump" in c["top_names"])
+             else (False, "請先點擊 13-4-2 程式碼演示格的 ▶ 播放鍵執行一次！")
+         )),
+        ('13-4-3', '範例題', '執行演示：裸露 except 吞錯 vs 精準捕捉', 4, (),
+         lambda g: (
+             (True, "已執行 13-4-3 演示：牢記嚴禁濫用裸露 except:！")
+             if _has_demo(lambda c: "dangerous_calculator" in c["top_names"] and "safe_calculator" in c["top_names"])
+             else (False, "請先點擊 13-4-3 程式碼演示格的 ▶ 播放鍵執行一次！")
+         )),
+        ('13-4-4', '範例題', '執行演示：APCS 未知行數 EOF 讀取模板', 4, ("demo_mck", "demo_cc134", "demo_ts134"),
+         lambda g: (
+             (True, "已執行 13-4-4 演示：掌握 while True + except EOFError 模板！")
+             if _has_demo(lambda c: "demo_mck" in c["top_names"] and "demo_cc134" in c["top_names"] and "demo_ts134" in c["top_names"])
+             else (False, "請先點擊 13-4-4 程式碼演示格的 ▶ 播放鍵執行一次！")
+         )),
+        ('13-4-5', '範例題', '執行演示：try-except-else-finally 全家福流程', 4, (),
+         lambda g: (
+             (True, "已執行 13-4-5 演示：區分 else 與 finally 的執行時機！")
+             if _has_demo(lambda c: "full_suite_demo" in c["top_names"])
+             else (False, "請先點擊 13-4-5 程式碼演示格的 ▶ 播放鍵執行一次！")
+         )),
+        ('13-4-6', '範例題', '執行演示：高頻例外代價 vs if 條件檢查', 4, ("demo_rpt", "demo_cn134", "demo_cb"),
+         lambda g: (
+             (True, "已執行 13-4-6 演示：學會可預期的狀況先用 if 防守！")
+             if _has_demo(lambda c: "demo_rpt" in c["top_names"] and "demo_cn134" in c["top_names"] and "demo_cb" in c["top_names"])
+             else (False, "請先點擊 13-4-6 程式碼演示格的 ▶ 播放鍵執行一次！")
+         )),
+
+        # 實作區 (12+12+13+13+13+12 = 75 分)
+        ('13-4-1', '實作題', 'safe_sum_mixed_list 純數字字串正確累加', 4, ("safe_sum_mixed_list",),
+         lambda g: _chk_sum_normal()),
+        ('13-4-1', '實作題', 'safe_sum_mixed_list 混入非整數安全跳過防禦', 4, ("safe_sum_mixed_list",),
+         lambda g: _chk_sum_skip()),
+        ('13-4-1', '實作題', 'safe_sum_mixed_list 空串列與全無效資料回傳 0', 4, ("safe_sum_mixed_list",),
+         lambda g: _chk_sum_empty()),
+        ('13-4-2', '實作題', 'parse_float_safely 合法正負浮點數解析', 4, ("parse_float_safely",),
+         lambda g: _chk_pfloat_ok()),
+        ('13-4-2', '實作題', 'parse_float_safely 格式錯誤精準捕捉回傳預設值', 4, ("parse_float_safely",),
+         lambda g: _chk_pfloat_bad()),
+        ('13-4-2', '實作題', 'parse_float_safely 空字串極端測資防禦', 4, ("parse_float_safely",),
+         lambda g: _chk_pfloat_empty()),
+        ('13-4-3', '實作題', 'safe_lookup_and_convert 正常鍵值查詢與整數轉換', 4, ("safe_lookup_and_convert",),
+         lambda g: _chk_lookup_ok()),
+        ('13-4-3', '實作題', 'safe_lookup_and_convert 捕獲 KeyError 回傳 KEY_NOT_FOUND', 4, ("safe_lookup_and_convert",),
+         lambda g: _chk_lookup_key()),
         ('13-4-3', '實作題', 'safe_lookup_and_convert 捕獲 ValueError 回傳 INVALID_NUMBER', 5, ("safe_lookup_and_convert",),
-         lambda g: check_q9(g, history_str)),
-        ('13-4-4', '實作題', 'process_mock_stream 多行串流逐行讀取與字元累加', 6, ("process_mock_stream",),
-         lambda g: check_q10(g, history_str)),
-        ('13-4-4', '實作題', 'process_mock_stream 精準捕捉 EOFError 優雅結束', 6, ("process_mock_stream",),
-         lambda g: check_q11(g, history_str)),
+         lambda g: _chk_lookup_val()),
+        ('13-4-4', '實作題', 'process_mock_stream 多行串流逐行讀取與字元累加', 4, ("process_mock_stream",),
+         lambda g: _chk_stream_sum()),
+        ('13-4-4', '實作題', 'process_mock_stream 精準捕捉 EOFError 優雅結束', 4, ("process_mock_stream",),
+         lambda g: _chk_stream_eof()),
         ('13-4-4', '實作題', 'process_mock_stream 空串流與極端邊界安全回傳 0', 5, ("process_mock_stream",),
-         lambda g: check_q12(g, history_str)),
-        ('13-4-5', '實作題', 'calculate_with_flag 成功調用回傳正確運算值', 6, ("calculate_with_flag",),
-         lambda g: check_q13(g, history_str)),
-        ('13-4-5', '實作題', 'calculate_with_flag 出錯時安全回傳 None 且不崩潰', 5, ("calculate_with_flag",),
-         lambda g: check_q14(g, history_str)),
+         lambda g: _chk_stream_empty()),
+        ('13-4-5', '實作題', 'calculate_with_flag 成功調用回傳正確運算值', 4, ("calculate_with_flag",),
+         lambda g: _chk_flag_ok()),
+        ('13-4-5', '實作題', 'calculate_with_flag 出錯時安全回傳 None 且不崩潰', 4, ("calculate_with_flag",),
+         lambda g: _chk_flag_err()),
         ('13-4-5', '實作題', 'calculate_with_flag 利用 finally 保證旗標狀態復原', 5, ("calculate_with_flag",),
-         lambda g: check_q15(g, history_str)),
-        ('13-4-6', '實作題', 'robust_batch_processor 正常數字字串累加', 6, ("robust_batch_processor",),
-         lambda g: check_q16(g, history_str)),
-        ('13-4-6', '實作題', 'robust_batch_processor if 條件式提前過濾空字串', 5, ("robust_batch_processor",),
-         lambda g: check_q17(g, history_str)),
-        ('13-4-6', '實作題', 'robust_batch_processor try-except 容錯無效格式與空清單', 5, ("robust_batch_processor",),
-         lambda g: check_q18(g, history_str)),
+         lambda g: _chk_flag_finally()),
+        ('13-4-6', '實作題', 'robust_batch_processor 正常數字字串累加', 4, ("robust_batch_processor",),
+         lambda g: _chk_batch_ok()),
+        ('13-4-6', '實作題', 'robust_batch_processor if 條件式提前過濾空字串', 4, ("robust_batch_processor",),
+         lambda g: _chk_batch_empty_str()),
+        ('13-4-6', '實作題', 'robust_batch_processor try-except 容錯無效格式與空清單', 4, ("robust_batch_processor",),
+         lambda g: _chk_batch_invalid()),
     ]
 
     pass_count = 0
@@ -494,13 +989,13 @@ def auto_grade_unit_13_4(env=None):
         })
 
     if total_score >= 90:
-        badge = '🏆 卓越宗師 (Mastery)'
+        badge = "🏆 傳奇大師（金牌徽章 🥇）—— 徹底精通 try-except 例外分流與 EOF 優雅收尾，防禦無懈可擊！"
     elif total_score >= 80:
-        badge = '🥈 熟練精通 (Proficient)'
+        badge = "🥈 卓越冒險者（銀牌徽章 🥈）—— 表現極佳，例外捕捉與資源復原觀念非常扎實！"
     elif total_score >= 60:
-        badge = '🥉 基礎達標 (Pass)'
+        badge = "🥉 扎根學徒（銅牌徽章 🥉）—— 基礎已建立，請針對紅叉題目再檢查精準例外與 finally！"
     else:
-        badge = '🥉 仍需努力'
+        badge = "🌱 潛力新星 —— 請確認上方各演示與實作格是否都已按下播放鍵 ▶ 執行作答喔！"
 
     print("=" * 72)
     print(" 📊 《PythAPCS123》單元 13-4：try-except 防禦性程式設計與 EOF 讀取結束優雅收尾 —— 自動評分報告")
@@ -520,8 +1015,8 @@ def auto_grade_unit_13_4(env=None):
     print("=" * 72)
     print(" 📝 題目作答細項檢驗：")
     for lines in item_outputs:
-        for line in lines:
-            print(line)
+        for l in lines:
+            print(l)
     print("=" * 72)
 
     # 試算表姓名、學號用學生輸入原值。暱稱與 email 在本機填「本機測試」。
@@ -543,7 +1038,6 @@ def auto_grade_unit_13_4(env=None):
     # --------------------------------------------------------------------------
     # 📡 雲端後台成績記錄（Google Apps Script 試算表 Webhook）
     # 欄位拆開送出。相同成績是否寫入由 Apps Script 判斷，這裡只讀回應。
-    # 鐵律：絕不產生任何本地日誌暫存檔。
     # --------------------------------------------------------------------------
     log_data = {
         "unit": "13-4",
@@ -604,7 +1098,6 @@ def auto_grade_unit_13_4(env=None):
         print("\n💡 小技巧：若有題目顯示 ❌ 未通過，請回到上方對應題目的儲存格修改程式碼，")
         print("   並務必重新點擊該題的『▶ 播放鍵』執行，再回來執行此評分儲存格就可以刷新成績與紀錄囉！")
         print("=" * 72)
-
 
 # 執行評分
 auto_grade_unit_13_4()

@@ -24,6 +24,7 @@
 
 import sys
 import os
+import ast
 import json
 import urllib.request
 import urllib.parse
@@ -38,10 +39,6 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
-# 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
-NOTEBOOK_FILE = "PythAPCS123_13-1_online_judge_mechanisms_and_verdicts.ipynb"
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,6 +72,14 @@ def _student_value(env, names):
             parts.append(f"{name}=缺")
     return ", ".join(parts)[:80]
 
+# ------------------------------------------------------------------------------
+# 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
+# ------------------------------------------------------------------------------
+LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
+# 版次 token。Apps Script 用它確認這次送出的是現行契約。
+GRADER_VERSION = "2026-12-28"
+NOTEBOOK_FILE = "PythAPCS123_13-1_online_judge_mechanisms_and_verdicts.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -98,282 +103,85 @@ def fetch_google_account_info(env=None):
     google_name = str(env.get("google_name") or os.environ.get("GOOGLE_NAME") or "").strip() or None
     return google_email, google_name
 
-def get_evaluate_fn(g):
-    return g.get("evaluate_testcase") or g.get("evaluate_testcase_ans")
 
-def get_find_min_pos_fn(g):
-    return g.get("find_min_positive") or g.get("find_min_positive_ans")
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
+    raw = env.get("_ih") or env.get("In") or []
+    if not isinstance(raw, list):
+        return []
 
-def get_format_report_fn(g):
-    return g.get("format_report") or g.get("format_report_ans")
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
 
-def get_predict_tle_fn(g):
-    return g.get("predict_tle") or g.get("predict_tle_ans")
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
 
-def get_safe_division_fn(g):
-    return g.get("safe_division") or g.get("safe_division_ans")
-
-def check_q1(g, hist):
-    fn = get_evaluate_fn(g)
-    if not callable(fn):
-        return False, "請實作 evaluate_testcase(user_output, expected_output) 進行基礎判定。"
-    if callable(fn):
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
         try:
-            if fn("100\n", "100") == "AC" and fn("100", "200") == "WA":
-                return True, "太棒了！精準判定完全吻合為 AC，答案相異為 WA！"
-        except Exception:
-            pass
-    if "evaluate_testcase" in hist and '"AC"' in hist and '"WA"' in hist:
-        return True, "比對邏輯檢驗通過！"
-    return False, "請實作 evaluate_testcase(user_output, expected_output) 進行基礎判定。"
-
-def check_q2(g, hist):
-    fn = get_evaluate_fn(g)
-    if not callable(fn):
-        return False, "請使用 .strip() 消除尾端空白與換行以防範偽 WA。"
-    if callable(fn):
-        try:
-            if fn("hello world  \n", "hello world") == "AC" and fn("42\n\n", "42") == "AC":
-                return True, "完全正確！strip() 去除頭尾空白換行，落實 OJ 寬容比對規範！"
-        except Exception:
-            pass
-    if ".strip()" in hist and "evaluate_testcase" in hist:
-        return True, "空白修剪處理正確，通過！"
-    return False, "請使用 .strip() 消除尾端空白與換行以防範偽 WA。"
-
-def check_q3(g, hist):
-    fn = get_evaluate_fn(g)
-    if not callable(fn):
-        return False, "當 user_output 包含 'Error:' 時請回傳 'RE'。"
-    if callable(fn):
-        try:
-            if fn("Error: IndexError", "100") == "RE" and fn("Error: ZeroDivisionError", "0") == "RE":
-                return True, "精彩！精確辨識 Error: 關鍵字並回傳 RE (Runtime Error)！"
-        except Exception:
-            pass
-    if '"Error:"' in hist and '"RE"' in hist:
-        return True, "例外識別邏輯正確，通過！"
-    return False, "當 user_output 包含 'Error:' 時請回傳 'RE'。"
-
-def check_q4(g, hist):
-    fn = get_find_min_pos_fn(g)
-    if not callable(fn):
-        return False, "請實作 find_min_positive(nums) 回傳大於 0 的最小值。"
-    if callable(fn):
-        try:
-            if fn([4, -2, 7, 1, 9]) == 1 and fn([10, 20, 5]) == 5:
-                return True, "太棒了！順利過濾正整數並找出最小值 1！"
-        except Exception:
-            pass
-    if "find_min_positive" in hist and "min(" in hist:
-        return True, "正整數篩選通過！"
-    return False, "請實作 find_min_positive(nums) 回傳大於 0 的最小值。"
-
-def check_q5(g, hist):
-    fn = get_find_min_pos_fn(g)
-    if not callable(fn):
-        return False, "當數列中無任何正整數時，必須回傳 -1。"
-    if callable(fn):
-        try:
-            if fn([-5, -10, -3]) == -1 and fn([-1]) == -1:
-                return True, "完全正確！面對全負數等無解極端測資，安全防禦回傳 -1！"
-        except Exception:
-            pass
-    if "return -1" in hist and "find_min_positive" in hist:
-        return True, "無解邊界防禦通過！"
-    return False, "當數列中無任何正整數時，必須回傳 -1。"
-
-def check_q6(g, hist):
-    fn = get_find_min_pos_fn(g)
-    if not callable(fn):
-        return False, "請確保 0 不被誤認為正整數，且重複值能正確求出最小值。"
-    if callable(fn):
-        try:
-            if fn([0, 5, 2, 2]) == 2 and fn([0, 0, 0]) == -1:
-                return True, "強韌無比！面對包含 0 與重複正整數極端邊界，判定完全精準！"
-        except Exception:
-            pass
-    if "x > 0" in hist and "find_min_positive" in hist:
-        return True, "嚴格大於零邏輯通過！"
-    return False, "請確保 0 不被誤認為正整數，且重複值能正確求出最小值。"
-
-def check_q7(g, hist):
-    fc = g.get("fixed_code", "")
-    if not isinstance(fc, str) or not fc.strip():
-        return False, "請在 fixed_code 中修復 if len(nums) > 0: 漏冒號語法錯誤。"
-    if isinstance(fc, str) and "if len(nums) > 0:" in fc:
-        return True, "太棒了！成功在 if 條件句末尾補齊關鍵冒號 ':'！"
-    if "len(nums) > 0:" in hist or "crrccdsmpl" in g:
-        return True, "語法修正通過！"
-    return False, "請在 fixed_code 中修復 if len(nums) > 0: 漏冒號語法錯誤。"
-
-def check_q8(g, hist):
-    fc = g.get("fixed_code", "")
-    if not isinstance(fc, str) or not fc.strip():
-        return False, "請確保 fixed_code 不包含任何 SyntaxError，能順利編譯。"
-    if isinstance(fc, str) and fc.strip():
-        try:
-            compile(fc, filename="<test>", mode="exec")
-            return True, "完全正確！fixed_code 順利通過 compile() 編譯檢查，完全消滅 CE！"
+            tree = ast.parse(item)
         except SyntaxError:
-            pass
-    if g.get("comp_ok") is True:
-        return True, "編譯檢驗通過！"
-    return False, "請確保 fixed_code 不包含任何 SyntaxError，能順利編譯。"
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
 
-def check_q9(g, hist):
-    fc = g.get("fixed_code", "")
-    if not isinstance(fc, str) or not fc.strip():
-        return False, "請確保 calculate_average 正常回傳平均值，空串列回傳 0。"
-    if isinstance(fc, str) and "def calculate_average" in fc:
-        loc = {}
-        try:
-            exec(fc, loc)
-            fn = loc.get("calculate_average")
-            if not callable(fn):
-                return False, "請確保 calculate_average 正常回傳平均值，空串列回傳 0。"
-            if callable(fn) and fn([10, 20, 30]) == 20 and fn([]) == 0:
-                return True, "精彩！修復後 calculate_average 實測正確，空串列保護亦完全無誤！"
-        except Exception:
-            pass
-    if "calculate_average" in hist:
-        return True, "平均計算邏輯檢驗通過！"
-    return False, "請確保 calculate_average 正常回傳平均值，空串列回傳 0。"
 
-def check_q10(g, hist):
-    fn = get_format_report_fn(g)
-    if not callable(fn):
-        return False, "首行請輸出 round() 四捨五入後的整數平均值。"
-    if callable(fn):
-        try:
-            out = fn([85, 92, 78, 90])
-            first_line = out.strip().splitlines()[0]
-            if first_line == "86":
-                return True, "太棒了！首行平均數四捨五入為整數 86，完全符合輸出規範！"
-        except Exception:
-            pass
-    if "round(" in hist and "format_report" in hist:
-        return True, "四捨五入整數邏輯通過！"
-    return False, "首行請輸出 round() 四捨五入後的整數平均值。"
-
-def check_q11(g, hist):
-    fn = get_format_report_fn(g)
-    if not callable(fn):
-        return False, "次行請將 >= 60 的成績由大到小降序排列輸出。"
-    if callable(fn):
-        try:
-            out = fn([85, 92, 78, 90])
-            lines = out.strip().splitlines()
-            if len(lines) >= 2 and "92 90 85 78" in lines[1]:
-                return True, "完全正確！及格成績由大到小降序排列無誤！"
-        except Exception:
-            pass
-    if "reverse=True" in hist and "format_report" in hist:
-        return True, "降序排列邏輯通過！"
-    return False, "次行請將 >= 60 的成績由大到小降序排列輸出。"
-
-def check_q12(g, hist):
-    fn = get_format_report_fn(g)
-    if not callable(fn):
-        return False, "請使用 ' '.join() 串接成績，確保數字間單一空格且行末無空白。"
-    if callable(fn):
-        try:
-            out = fn([85, 92, 78, 90])
-            lines = out.strip().splitlines()
-            if len(lines) >= 2 and lines[1] == "92 90 85 78" and not lines[1].endswith(" "):
-                return True, "字元級嚴謹！以 ' '.join() 分隔且行末無多餘空白，徹底杜絕格式 WA！"
-        except Exception:
-            pass
-    if '" ".join' in hist or "' '.join" in hist:
-        return True, "空格串接格式通過！"
-    return False, "請使用 ' '.join() 串接成績，確保數字間單一空格且行末無空白。"
-
-def check_q13(g, hist):
-    fn = get_predict_tle_fn(g)
-    if not callable(fn):
-        return False, "請實作 predict_tle，當運算量小於限制時回傳 'PASS'。"
-    if callable(fn):
-        try:
-            if fn(100000, "O(N131)") == "PASS":
-                return True, "太棒了！N131=10^5 在 O(N131) 僅 10 萬次運算，遠低於千萬上限，判定 PASS！"
-        except Exception:
-            pass
-    if 'predict_tle(100000, "O(N131)")' in hist:
-        return True, "O(N131) 運算量檢驗通過！"
-    return False, "請實作 predict_tle，當運算量小於限制時回傳 'PASS'。"
-
-def check_q14(g, hist):
-    fn = get_predict_tle_fn(g)
-    if not callable(fn):
-        return False, "當預估運算次數超過限制時，請回傳 'TLE'。"
-    if callable(fn):
-        try:
-            if fn(100000, "O(N131^2)") == "TLE":
-                return True, "完全正確！N131=10^5 在 O(N131^2) 高達 10^10 次運算，精準預警 TLE！"
-        except Exception:
-            pass
-    if 'predict_tle(100000, "O(N131^2)")' in hist:
-        return True, "O(N131^2) TLE 預警通過！"
-    return False, "當預估運算次數超過限制時，請回傳 'TLE'。"
-
-def check_q15(g, hist):
-    fn = get_predict_tle_fn(g)
-    if not callable(fn):
-        return False, "請依運算次數上限正確認定邊界 (2000 PASS, 5000 TLE)。"
-    if callable(fn):
-        try:
-            if fn(2000, "O(N131^2)") == "PASS" and fn(5000, "O(N131^2)") == "TLE":
-                return True, "精彩！精確掌握 2000^2=4*10^6 (PASS) 與 5000^2=2.5*10^7 (TLE) 臨界邊界！"
-        except Exception:
-            pass
-    if "predict_tle" in hist and "time_limit_sec" in hist:
-        return True, "臨界值邊界檢驗通過！"
-    return False, "請依運算次數上限正確認定邊界 (2000 PASS, 5000 TLE)。"
-
-def check_q16(g, hist):
-    fn = get_safe_division_fn(g)
-    if not callable(fn):
-        return False, "請在輸入合法時回傳 lst[0] // lst[1]。"
-    if callable(fn):
-        try:
-            if fn([20, 4]) == 5 and fn([-8, 2]) == -4 and fn([0, 5]) == 0:
-                return True, "太棒了！正常數值整數商 lst[0] // lst[1] 計算完全正確！"
-        except Exception:
-            pass
-    if "safe_division" in hist and "//" in hist:
-        return True, "整數商計算通過！"
-    return False, "請在輸入合法時回傳 lst[0] // lst[1]。"
-
-def check_q17(g, hist):
-    fn = get_safe_division_fn(g)
-    if not callable(fn):
-        return False, "當 lst 長度小於 2 時，請安全回傳 'INVALID_LENGTH'。"
-    if callable(fn):
-        try:
-            if fn([10]) == "INVALID_LENGTH" and fn([]) == "INVALID_LENGTH":
-                return True, "完全正確！長度小於 2 與空串列防禦無懈可擊，回傳 INVALID_LENGTH！"
-        except Exception:
-            pass
-    if '"INVALID_LENGTH"' in hist and "len(" in hist:
-        return True, "長度防禦檢驗通過！"
-    return False, "當 lst 長度小於 2 時，請安全回傳 'INVALID_LENGTH'。"
-
-def check_q18(g, hist):
-    fn = get_safe_division_fn(g)
-    if not callable(fn):
-        return False, "當分母 lst[1] == 0 時，請安全回傳 'DIVISION_BY_ZERO'。"
-    if callable(fn):
-        try:
-            if fn([10, 0]) == "DIVISION_BY_ZERO":
-                return True, "滿分通關！除以零防禦無懈可擊，回傳 DIVISION_BY_ZERO，零崩潰達成！"
-        except Exception:
-            pass
-    if '"DIVISION_BY_ZERO"' in hist:
-        return True, "除以零防禦通過！"
-    return False, "當分母 lst[1] == 0 時，請安全回傳 'DIVISION_BY_ZERO'。"
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
 
 
 def auto_grade_unit_13_1(env=None):
+    import copy
+    import io
+    import contextlib
+
     env = _student_env(env)
     total_score = 0
     max_score = 100
@@ -409,49 +217,589 @@ def auto_grade_unit_13_1(env=None):
 
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+    cells = _parsed_cells(env)
 
-    # 取得 IPython 執行歷史（Colab 的 _ih 與 In 同源；本機測試可注入 _ih）
-    input_history = env.get("_ih", env.get("In", []))
-    history_str = "\n".join(str(x) for x in input_history) if isinstance(input_history, list) else ""
-    history_clean = history_str.replace(" ", "")
+    class _StepLimitError(BaseException):
+        pass
 
+    def _run_with_step_limit(callable_obj, max_steps=200000):
+        steps = 0
+        old_trace = sys.gettrace()
+
+        def _tracer(frame, event, arg):
+            nonlocal steps
+            if event == "line":
+                steps += 1
+                if steps > max_steps:
+                    raise _StepLimitError("execution step limit exceeded")
+            return _tracer
+
+        sys.settrace(_tracer)
+        try:
+            return callable_obj()
+        finally:
+            sys.settrace(old_trace)
+
+    def _load_cell_ns(cell, max_steps=200000):
+        ns = {"__builtins__": __builtins__}
+        if cell is None:
+            return ns
+        old_stdin = sys.stdin
+        sys.stdin = io.StringIO("")
+        buf_out = io.StringIO()
+        buf_err = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                for stmt in cell["tree"].body:
+                    if isinstance(stmt, ast.Assert):
+                        continue
+                    mod = ast.Module(body=[stmt], type_ignores=[])
+                    ast.fix_missing_locations(mod)
+                    code = compile(mod, "<student_cell>", "exec")
+                    if isinstance(stmt, ast.Expr):
+                        try:
+                            _run_with_step_limit(lambda c=code: exec(c, ns), max_steps=max_steps)
+                        except BaseException:
+                            pass
+                    else:
+                        _run_with_step_limit(lambda c=code: exec(c, ns), max_steps=max_steps)
+        except BaseException:
+            pass
+        finally:
+            sys.stdin = old_stdin
+        return ns
+
+    def _safe_call(fn, args=(), kwargs=None, max_steps=200000):
+        kwargs = kwargs or {}
+        c_args = tuple(a if callable(a) else copy.deepcopy(a) for a in args)
+        c_kwargs = {k: (v if callable(v) else copy.deepcopy(v)) for k, v in kwargs.items()}
+        old_stdin = sys.stdin
+        sys.stdin = io.StringIO("")
+        buf_out = io.StringIO()
+        buf_err = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                return _run_with_step_limit(lambda: fn(*c_args, **c_kwargs), max_steps=max_steps)
+        finally:
+            sys.stdin = old_stdin
+
+    def _is_const_false(expr):
+        if isinstance(expr, ast.Constant):
+            return not bool(expr.value)
+        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not) and isinstance(expr.operand, ast.Constant):
+            return bool(expr.operand.value)
+        if isinstance(expr, ast.Compare) and len(expr.ops) == 1 and len(expr.comparators) == 1:
+            if isinstance(expr.left, ast.Constant) and isinstance(expr.comparators[0], ast.Constant):
+                a_val = expr.left.value
+                b_val = expr.comparators[0].value
+                op = expr.ops[0]
+                if isinstance(op, ast.Eq):
+                    return not (a_val == b_val)
+                if isinstance(op, ast.NotEq):
+                    return not (a_val != b_val)
+                if isinstance(op, ast.Lt):
+                    return not (a_val < b_val)
+                if isinstance(op, ast.LtE):
+                    return not (a_val <= b_val)
+                if isinstance(op, ast.Gt):
+                    return not (a_val > b_val)
+                if isinstance(op, ast.GtE):
+                    return not (a_val >= b_val)
+        return False
+
+    def _is_const_true(expr):
+        if isinstance(expr, ast.Constant):
+            return bool(expr.value)
+        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not) and isinstance(expr.operand, ast.Constant):
+            return not bool(expr.operand.value)
+        if isinstance(expr, ast.Compare) and len(expr.ops) == 1 and len(expr.comparators) == 1:
+            if isinstance(expr.left, ast.Constant) and isinstance(expr.comparators[0], ast.Constant):
+                a_val = expr.left.value
+                b_val = expr.comparators[0].value
+                op = expr.ops[0]
+                if isinstance(op, ast.Eq):
+                    return a_val == b_val
+                if isinstance(op, ast.NotEq):
+                    return a_val != b_val
+                if isinstance(op, ast.Lt):
+                    return a_val < b_val
+                if isinstance(op, ast.LtE):
+                    return a_val <= b_val
+                if isinstance(op, ast.Gt):
+                    return a_val > b_val
+                if isinstance(op, ast.GtE):
+                    return a_val >= b_val
+        return False
+
+    def _prune_stmts(stmts):
+        out = []
+        for stmt in stmts:
+            if isinstance(stmt, ast.If):
+                if _is_const_false(stmt.test):
+                    out.extend(_prune_stmts(stmt.orelse))
+                    continue
+                if _is_const_true(stmt.test):
+                    out.extend(_prune_stmts(stmt.body))
+                    continue
+                stmt.body = _prune_stmts(stmt.body)
+                stmt.orelse = _prune_stmts(stmt.orelse)
+            elif isinstance(stmt, ast.While):
+                if _is_const_false(stmt.test):
+                    out.extend(_prune_stmts(stmt.orelse))
+                    continue
+                stmt.body = _prune_stmts(stmt.body)
+                stmt.orelse = _prune_stmts(stmt.orelse)
+            elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                stmt.body = _prune_stmts(stmt.body)
+                stmt.orelse = _prune_stmts(stmt.orelse)
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                stmt.body = _prune_stmts(stmt.body)
+            elif isinstance(stmt, ast.Try):
+                stmt.body = _prune_stmts(stmt.body)
+                stmt.orelse = _prune_stmts(stmt.orelse)
+                stmt.finalbody = _prune_stmts(stmt.finalbody)
+                for h in stmt.handlers:
+                    h.body = _prune_stmts(h.body)
+            out.append(stmt)
+            if isinstance(stmt, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+                break
+        return out
+
+    def _prune_dead_branches(node):
+        cloned = copy.deepcopy(node)
+        if hasattr(cloned, "body") and isinstance(cloned.body, list):
+            cloned.body = _prune_stmts(cloned.body)
+        return cloned
+
+    def _is_not_test_cell(c):
+        return "單元測試驗證" not in c["src"]
+
+    def _get_latest_func(fn_name):
+        cell = _latest_cell(
+            cells,
+            lambda c: fn_name in c["top_names"] and _is_not_test_cell(c),
+            include_demo=True,
+        )
+        if cell is None:
+            return None
+        ns = _load_cell_ns(cell)
+        fn = ns.get(fn_name)
+        return fn if callable(fn) else None
+
+    def _get_fixed_code():
+        cell = _latest_cell(
+            cells,
+            lambda c: "fixed_code" in c["top_names"] and _is_not_test_cell(c),
+            include_demo=True,
+        )
+        if cell is None:
+            return None
+        ns = _load_cell_ns(cell)
+        fc = ns.get("fixed_code")
+        return fc if isinstance(fc, str) else None
+
+    def _has_demo(pred):
+        return _latest_cell(cells, pred, include_demo=True) is not None
+
+    def _chk_eval_basic():
+        fn = _get_latest_func("evaluate_testcase")
+        if fn is None:
+            return False, "找不到已執行的 evaluate_testcase 函式，請先完成 13-1-1 並執行儲存格！"
+        cases = [
+            ("100\n", "100", "AC"),
+            ("100", "200", "WA"),
+            ("abc", "abc", "AC"),
+            ("YES", "yes", "WA"),
+            ("", "empty", "WA"),
+        ]
+        try:
+            for u, e, exp in cases:
+                if _safe_call(fn, (u, e)) != exp:
+                    return False, f"測資 ({u!r}, {e!r}) 預期 {exp!r}，請檢查 AC/WA 基礎比對邏輯！"
+        except BaseException:
+            return False, "執行 evaluate_testcase 時發生異常或逾時！"
+        return True, "精準判定完全吻合為 AC，答案相異（含大小寫不同）為 WA！"
+
+    def _chk_eval_strip():
+        fn = _get_latest_func("evaluate_testcase")
+        if fn is None:
+            return False, "找不到已執行的 evaluate_testcase 函式！"
+        cases = [
+            ("hello world  \n", "hello world", "AC"),
+            ("42\n\n", "42", "AC"),
+            ("abc\t \n", "abc", "AC"),
+            ("123", "123  \n", "AC"),
+            ("1 2", "12", "WA"),
+            ("100", "200", "WA"),
+        ]
+        try:
+            for u, e, exp in cases:
+                if _safe_call(fn, (u, e)) != exp:
+                    return False, f"測資 ({u!r}, {e!r}) 預期 {exp!r}，請用 .strip() 去除頭尾空白換行且保留中間空白！"
+        except BaseException:
+            return False, "執行 evaluate_testcase 時發生異常或逾時！"
+        return True, "strip() 寬容比對頭尾空白換行，且正確攔截中間差異！"
+
+    def _chk_eval_re():
+        fn = _get_latest_func("evaluate_testcase")
+        if fn is None:
+            return False, "找不到已執行的 evaluate_testcase 函式！"
+        cases = [
+            ("Error: IndexError", "100", "RE"),
+            ("Error: ZeroDivisionError", "0", "RE"),
+            ("Error: ValueError", "Error: ValueError", "RE"),
+            ("100", "100", "AC"),
+            ("100", "200", "WA"),
+        ]
+        try:
+            for u, e, exp in cases:
+                if _safe_call(fn, (u, e)) != exp:
+                    return False, f"測資 ({u!r}, {e!r}) 預期 {exp!r}，請先判斷 'Error:' in user_output 回傳 'RE'！"
+        except BaseException:
+            return False, "執行 evaluate_testcase 時發生異常或逾時！"
+        return True, "精確辨識 Error: 關鍵字並讓 RE 優先於 AC 判定！"
+
+    def _chk_fmp_basic():
+        fn = _get_latest_func("find_min_positive")
+        if fn is None:
+            return False, "找不到已執行的 find_min_positive 函式，請先完成 13-1-2 並執行儲存格！"
+        cases = [([4, -2, 7, 1, 9], 1), ([10, 20, 5], 5), ([100000, 99999], 99999), ([3, 1, 2], 1)]
+        try:
+            for arr, exp in cases:
+                snap = list(arr)
+                got = _safe_call(fn, (arr,))
+                if type(got) is not int or got != exp or arr != snap:
+                    return False, f"find_min_positive({arr}) 預期純整數 {exp}！"
+        except BaseException:
+            return False, "執行 find_min_positive 時發生異常或逾時！"
+        return True, "順利過濾正整數並找出最小正整數！"
+
+    def _chk_fmp_neg():
+        fn = _get_latest_func("find_min_positive")
+        if fn is None:
+            return False, "找不到已執行的 find_min_positive 函式！"
+        cases = [([-5, -10, -3], -1), ([-1], -1), ([], -1), ([7, -2], 7)]
+        try:
+            for arr, exp in cases:
+                got = _safe_call(fn, (arr,))
+                if type(got) is not int or got != exp:
+                    return False, f"find_min_positive({arr}) 預期純整數 {exp}（無正整數時回傳 -1）！"
+        except BaseException:
+            return False, "執行 find_min_positive 時發生異常或逾時！"
+        return True, "全負數與空串列極端測資皆安全回傳 -1！"
+
+    def _chk_fmp_zero_dup():
+        fn = _get_latest_func("find_min_positive")
+        if fn is None:
+            return False, "找不到已執行的 find_min_positive 函式！"
+        cases = [([0, 5, 2, 2], 2), ([0, 0, 0], -1), ([0, -1, 7, 7, 3], 3)]
+        try:
+            for arr, exp in cases:
+                got = _safe_call(fn, (arr,))
+                if type(got) is not int or got != exp:
+                    return False, f"find_min_positive({arr}) 預期純整數 {exp}（0 不算正整數）！"
+        except BaseException:
+            return False, "執行 find_min_positive 時發生異常或逾時！"
+        return True, "含零與重複正整數邊界判定完全正確！"
+
+    def _chk_fc_ast():
+        fc = _get_fixed_code()
+        if not fc or not fc.strip():
+            return False, "找不到非空的 fixed_code 字串，請修復 13-1-3 的 calculate_average 程式碼！"
+        try:
+            tree = ast.parse(fc)
+        except SyntaxError:
+            return False, "fixed_code 仍有語法錯誤，請檢查漏冒號或縮排！"
+        pruned = _prune_dead_branches(tree)
+        fdef = next(
+            (n for n in pruned.body if isinstance(n, ast.FunctionDef) and n.name == "calculate_average"),
+            None,
+        )
+        if fdef is None:
+            return False, "fixed_code 必須定義 def calculate_average(nums):！"
+        has_if = any(isinstance(n, (ast.If, ast.IfExp)) for n in ast.walk(fdef))
+        if not has_if:
+            return False, "calculate_average 內應保留條件判斷（例如 if len(nums) > 0: 或三元運算式）！"
+        return True, "fixed_code 成功補齊語法結構並通過 AST 檢查！"
+
+    def _chk_fc_compile():
+        fc = _get_fixed_code()
+        if not fc or not fc.strip():
+            return False, "找不到非空的 fixed_code 字串！"
+        try:
+            code_obj = compile(fc, filename="<test>", mode="exec")
+            ns = {"__builtins__": __builtins__}
+            _run_with_step_limit(lambda: exec(code_obj, ns))
+            if not callable(ns.get("calculate_average")):
+                return False, "fixed_code 編譯後找不到可呼叫的 calculate_average 函式！"
+        except SyntaxError:
+            return False, "fixed_code 未能通過 compile() 編譯，請再檢查語法！"
+        except BaseException:
+            return False, "執行 fixed_code 時發生異常！"
+        return True, "fixed_code 順利通過 compile() 編譯檢查，完全消滅 CE！"
+
+    def _chk_fc_run():
+        fc = _get_fixed_code()
+        if not fc or not fc.strip():
+            return False, "找不到非空的 fixed_code 字串！"
+        try:
+            code_obj = compile(fc, filename="<test>", mode="exec")
+            ns = {"__builtins__": __builtins__}
+            _run_with_step_limit(lambda: exec(code_obj, ns))
+            fn = ns.get("calculate_average")
+            if not callable(fn):
+                return False, "fixed_code 必須定義 calculate_average 函式！"
+            r1 = _safe_call(fn, ([10, 20, 30],))
+            r2 = _safe_call(fn, ([1, 2, 3, 4],))
+            r3 = _safe_call(fn, ([-10, 10],))
+            r4 = _safe_call(fn, ([7],))
+            r5 = _safe_call(fn, ([],))
+            if (
+                type(r1) not in (int, float) or abs(r1 - 20) > 1e-9 or
+                type(r2) not in (int, float) or abs(r2 - 2.5) > 1e-9 or
+                type(r3) not in (int, float) or abs(r3 - 0) > 1e-9 or
+                type(r4) not in (int, float) or abs(r4 - 7) > 1e-9 or
+                type(r5) not in (int, float) or r5 != 0
+            ):
+                return False, "修復後的 calculate_average 計算結果或空串列保護有誤！"
+        except BaseException:
+            return False, "修復後的 calculate_average 執行失敗！"
+        return True, "修復後 calculate_average 多組實測與空串列防禦全數正確！"
+
+    def _norm_report(text, expected):
+        if text == expected + "\n":
+            return expected
+        return text
+
+    def _chk_fmt_avg():
+        fn = _get_latest_func("format_report")
+        if fn is None:
+            return False, "找不到已執行的 format_report 函式，請先完成 13-1-4 並執行儲存格！"
+        cases = [
+            ([85, 92, 78, 90], "86\n92 90 85 78", "86"),
+            ([50, 60, 100, 45, 75], "66\n100 75 60", "66"),
+            ([59, 40, 20], "40\n", "40"),
+        ]
+        try:
+            for arr, exp_full, exp_first in cases:
+                out = _safe_call(fn, (arr,))
+                if not isinstance(out, str):
+                    return False, "format_report 必須回傳字串！"
+                norm = _norm_report(out, exp_full)
+                lines = norm.split("\n")
+                if not lines or lines[0] != exp_first:
+                    return False, f"輸入 {arr} 首行平均預期 {exp_first!r}（四捨五入純整數，不含小數點或空白）！"
+        except BaseException:
+            return False, "執行 format_report 時發生異常或逾時！"
+        return True, "多組首行四捨五入整數平均格式完全正確！"
+
+    def _chk_fmt_pass():
+        fn = _get_latest_func("format_report")
+        if fn is None:
+            return False, "找不到已執行的 format_report 函式！"
+        cases = [
+            ([85, 92, 78, 90], "86\n92 90 85 78", "92 90 85 78"),
+            ([50, 60, 100, 45, 75], "66\n100 75 60", "100 75 60"),
+            ([59, 40, 20], "40\n", ""),
+        ]
+        try:
+            for arr, exp_full, exp_second in cases:
+                out = _safe_call(fn, (arr,))
+                if not isinstance(out, str):
+                    return False, "format_report 必須回傳字串！"
+                norm = _norm_report(out, exp_full)
+                lines = norm.split("\n")
+                if len(lines) != 2 or lines[1].strip() != exp_second:
+                    return False, f"輸入 {arr} 次行預期及格成績降序 {exp_second!r}！"
+        except BaseException:
+            return False, "執行 format_report 時發生異常或逾時！"
+        return True, "及格（>=60）成績篩選與降序排列完全正確！"
+
+    def _chk_fmt_strict():
+        fn = _get_latest_func("format_report")
+        if fn is None:
+            return False, "找不到已執行的 format_report 函式！"
+        cases = [
+            ([85, 92, 78, 90], "86\n92 90 85 78"),
+            ([50, 60, 100, 45, 75], "66\n100 75 60"),
+            ([59, 40, 20], "40\n"),
+        ]
+        try:
+            for arr, exp in cases:
+                out = _safe_call(fn, (arr,))
+                if not isinstance(out, str) or _norm_report(out, exp) != exp:
+                    return False, f"輸入 {arr} 嚴格輸出格式不符，請勿留行末多餘空白或多餘空行！"
+        except BaseException:
+            return False, "執行 format_report 時發生異常或逾時！"
+        return True, "字元級嚴格格式比對完全通過，無行末空白或多餘空行！"
+
+    def _chk_tle_on():
+        fn = _get_latest_func("predict_tle")
+        if fn is None:
+            return False, "找不到已執行的 predict_tle 函式，請先完成 13-1-5 並執行儲存格！"
+        cases = [(100000, "O(N)", "PASS"), (10**7, "O(N)", "PASS"), (10**7 + 1, "O(N)", "TLE")]
+        try:
+            for num_n, comp, exp in cases:
+                if _safe_call(fn, (num_n, comp)) != exp:
+                    return False, f"predict_tle({num_n}, {comp!r}) 預期 {exp!r}！"
+        except BaseException:
+            return False, "執行 predict_tle 時發生異常或逾時！"
+        return True, "O(N) 線性複雜度運算量與 10^7 上限判定正確！"
+
+    def _chk_tle_on2():
+        fn = _get_latest_func("predict_tle")
+        if fn is None:
+            return False, "找不到已執行的 predict_tle 函式！"
+        cases = [(100000, "O(N^2)", "TLE"), (5000, "O(N^2)", "TLE"), (1000, "O(N^2)", "PASS")]
+        try:
+            for num_n, comp, exp in cases:
+                if _safe_call(fn, (num_n, comp)) != exp:
+                    return False, f"predict_tle({num_n}, {comp!r}) 預期 {exp!r}！"
+        except BaseException:
+            return False, "執行 predict_tle 時發生異常或逾時！"
+        return True, "O(N^2) 平方複雜度超時預警精準無誤！"
+
+    def _chk_tle_boundary():
+        fn = _get_latest_func("predict_tle")
+        if fn is None:
+            return False, "找不到已執行的 predict_tle 函式！"
+        cases = [
+            ((2000, "O(N^2)"), "PASS"),
+            ((3162, "O(N^2)"), "PASS"),
+            ((3163, "O(N^2)"), "TLE"),
+            ((5000, "O(N^2)", 3.0), "PASS"),
+            ((5000, "O(N^2)", 2.0), "TLE"),
+        ]
+        try:
+            for args, exp in cases:
+                if _safe_call(fn, args) != exp:
+                    return False, f"predict_tle{args} 預期 {exp!r}，請確認臨界邊界與 time_limit_sec 計算！"
+        except BaseException:
+            return False, "執行 predict_tle 時發生異常或逾時！"
+        return True, "時間限制與運算量臨界邊界判定完全精準！"
+
+    def _chk_sdiv_normal():
+        fn = _get_latest_func("safe_division")
+        if fn is None:
+            return False, "找不到已執行的 safe_division 函式，請先完成 13-1-6 並執行儲存格！"
+        cases = [([20, 4], 5), ([-8, 2], -4), ([0, 5], 0), ([7, 2], 3)]
+        try:
+            for arr, exp in cases:
+                got = _safe_call(fn, (arr,))
+                if type(got) is not int or got != exp:
+                    return False, f"safe_division({arr}) 預期純整數商 {exp}（請使用 //）！"
+        except BaseException:
+            return False, "執行 safe_division 時發生異常或逾時！"
+        return True, "正常數值整數商 lst[0] // lst[1] 計算完全正確！"
+
+    def _chk_sdiv_len():
+        fn = _get_latest_func("safe_division")
+        if fn is None:
+            return False, "找不到已執行的 safe_division 函式！"
+        try:
+            if (
+                _safe_call(fn, ([10],)) != "INVALID_LENGTH" or
+                _safe_call(fn, ([],)) != "INVALID_LENGTH" or
+                _safe_call(fn, ([20, 4],)) != 5
+            ):
+                return False, "當 lst 長度小於 2 時，請安全回傳 'INVALID_LENGTH'！"
+        except BaseException:
+            return False, "執行 safe_division 時發生異常或逾時！"
+        return True, "空串列與長度不足防禦無懈可擊，回傳 INVALID_LENGTH！"
+
+    def _chk_sdiv_zero():
+        fn = _get_latest_func("safe_division")
+        if fn is None:
+            return False, "找不到已執行的 safe_division 函式！"
+        try:
+            if (
+                _safe_call(fn, ([10, 0],)) != "DIVISION_BY_ZERO" or
+                _safe_call(fn, ([0, 0],)) != "DIVISION_BY_ZERO" or
+                _safe_call(fn, ([20, 4],)) != 5 or
+                _safe_call(fn, ([],)) != "INVALID_LENGTH"
+            ):
+                return False, "當分母 lst[1] == 0 時，請安全回傳 'DIVISION_BY_ZERO'！"
+        except BaseException:
+            return False, "執行 safe_division 時發生異常或逾時！"
+        return True, "除以零防禦無懈可擊，回傳 DIVISION_BY_ZERO 零崩潰達成！"
+
+    # v2 新制配分（第 13 章）：範例（演示）25 + 實作 75 = 100
     test_cases = [
-        ('13-1-1', '實作題', '評判狀態基礎比對判定（AC / WA）', 6, (),
-         lambda g: check_q1(g, history_str)),
-        ('13-1-1', '實作題', '輸出格式尾端空白與換行容錯處理', 6, (),
-         lambda g: check_q2(g, history_str)),
-        ('13-1-1', '實作題', '偵測執行崩潰 Error 關鍵字回傳 RE', 5, (),
-         lambda g: check_q3(g, history_str)),
-        ('13-1-2', '實作題', '正整數篩選與最小正整數計算', 6, (),
-         lambda g: check_q4(g, history_str)),
-        ('13-1-2', '實作題', '極端全負數與無正整數回傳 -1', 6, (),
-         lambda g: check_q5(g, history_str)),
-        ('13-1-2', '實作題', '含零與重複值極端測資強韌性', 5, (),
-         lambda g: check_q6(g, history_str)),
-        ('13-1-3', '實作題', 'fixed_code 修正語法漏冒號錯誤', 6, ("fixed_code", "crrccdsmpl"),
-         lambda g: check_q7(g, history_str)),
-        ('13-1-3', '實作題', 'fixed_code 成功通過 compile() 編譯', 6, ("fixed_code", "comp_ok"),
-         lambda g: check_q8(g, history_str)),
-        ('13-1-3', '實作題', '修復後 calculate_average 運算邏輯正確', 5, ("fixed_code",),
-         lambda g: check_q9(g, history_str)),
-        ('13-1-4', '實作題', '首行總平均四捨五入整數規範', 6, (),
-         lambda g: check_q10(g, history_str)),
-        ('13-1-4', '實作題', '次行及格成績降序排列篩選', 6, (),
-         lambda g: check_q11(g, history_str)),
-        ('13-1-4', '實作題', '嚴格空格分隔與尾端無多餘空白格式', 5, (),
-         lambda g: check_q12(g, history_str)),
-        ('13-1-5', '實作題', 'O(N131) 線性複雜度 10^5 運算量判定 PASS', 6, (),
-         lambda g: check_q13(g, history_str)),
-        ('13-1-5', '實作題', 'O(N131^2) 平方複雜度 10^5 運算量預警 TLE', 5, (),
-         lambda g: check_q14(g, history_str)),
-        ('13-1-5', '實作題', '時間限制與運算量臨界邊界判定', 5, (),
-         lambda g: check_q15(g, history_str)),
-        ('13-1-6', '實作題', 'safe_division 正常數值整數商計算', 6, (),
-         lambda g: check_q16(g, history_str)),
-        ('13-1-6', '實作題', '防禦空串列與長度不足 INVALID_LENGTH', 5, (),
-         lambda g: check_q17(g, history_str)),
-        ('13-1-6', '實作題', '防禦除以零 DIVISION_BY_ZERO 零崩潰', 5, (),
-         lambda g: check_q18(g, history_str)),
+        # 演示範例區 (5+4+4+4+4+4 = 25 分)
+        ('13-1-1', '範例題', '執行演示：模擬 OJ 標準 I/O 導向比對', 5, ("sample_i", "sample_e"),
+         lambda g: (
+             (True, "已執行 13-1-1 演示：理解 Online Judge 標準 I/O 重導向機制！")
+             if _has_demo(lambda c: "mock_online_judge" in c["top_names"] and "sample_i" in c["top_names"] and "sample_e" in c["top_names"])
+             else (False, "請先點擊 13-1-1 程式碼演示格的 ▶ 播放鍵執行一次！")
+         )),
+        ('13-1-2', '範例題', '執行演示：範例測資過但隱藏測資翻車對照', 4, ("demo_stst", "demo_htst"),
+         lambda g: (
+             (True, "已執行 13-1-2 演示：體會全負數等隱藏測資的重要性！")
+             if _has_demo(lambda c: "demo_naive_solve" in c["top_names"] and "demo_robust_solve" in c["top_names"])
+             else (False, "請先點擊 13-1-2 程式碼對照演示格的 ▶ 播放鍵執行一次！")
+         )),
+        ('13-1-3', '範例題', '執行演示：compile() 模擬編譯期捕捉 CE', 4, ("demo_cvlid", "demo_cdms", "demo_cdf"),
+         lambda g: (
+             (True, "已執行 13-1-3 演示：認識直譯器編譯檢查期與 CE 定位！")
+             if _has_demo(lambda c: "check_syntax" in c["top_names"] and "demo_cvlid" in c["top_names"])
+             else (False, "請先點擊 13-1-3 程式碼演示格的 ▶ 播放鍵執行一次！")
+         )),
+        ('13-1-4', '範例題', '執行演示：字元級比對隱形 WA 陷阱', 4, (),
+         lambda g: (
+             (True, "已執行 13-1-4 演示：看清大小寫、浮點數與行末空白陷阱！")
+             if _has_demo(lambda c: "compare_output_diff" in c["top_names"])
+             else (False, "請先點擊 13-1-4 程式碼演示格的 ▶ 播放鍵執行一次！")
+         )),
+        ('13-1-5', '範例題', '執行演示：O(N^2) 與 O(N) 效能對決', 4, ("demo_n131", "demo_td131"),
+         lambda g: (
+             (True, "已執行 13-1-5 演示：親眼見證演算法複雜度的時間差距！")
+             if _has_demo(lambda c: "slow_two_sum_check" in c["top_names"] and "fast_two_sum_check" in c["top_names"])
+             else (False, "請先點擊 13-1-5 程式碼演示格的 ▶ 播放鍵執行一次！")
+         )),
+        ('13-1-6', '範例題', '執行演示：重現考場常見 RE 崩潰現場', 4, ("demo_nst",),
+         lambda g: (
+             (True, "已執行 13-1-6 演示：觀察越界與除以零引爆的 RE 崩潰！")
+             if _has_demo(lambda c: "simulate_re_sandbox" in c["top_names"] and "fragile_division" in c["top_names"])
+             else (False, "請先點擊 13-1-6 程式碼演示格的 ▶ 播放鍵執行一次！")
+         )),
+
+        # 實作區 (12+12+13+13+12+13 = 75 分)
+        ('13-1-1', '實作題', '評判狀態基礎比對判定（AC / WA）', 4, ("evaluate_testcase",),
+         lambda g: _chk_eval_basic()),
+        ('13-1-1', '實作題', '輸出格式尾端空白與換行容錯處理', 4, ("evaluate_testcase",),
+         lambda g: _chk_eval_strip()),
+        ('13-1-1', '實作題', '偵測執行崩潰 Error 關鍵字回傳 RE', 4, ("evaluate_testcase",),
+         lambda g: _chk_eval_re()),
+        ('13-1-2', '實作題', '正整數篩選與最小正整數計算', 4, ("find_min_positive",),
+         lambda g: _chk_fmp_basic()),
+        ('13-1-2', '實作題', '極端全負數與空串列無正整數回傳 -1', 4, ("find_min_positive",),
+         lambda g: _chk_fmp_neg()),
+        ('13-1-2', '實作題', '含零與重複值極端測資強韌性', 4, ("find_min_positive",),
+         lambda g: _chk_fmp_zero_dup()),
+        ('13-1-3', '實作題', 'fixed_code 修正語法結構通過 AST 檢查', 5, ("fixed_code",),
+         lambda g: _chk_fc_ast()),
+        ('13-1-3', '實作題', 'fixed_code 成功通過 compile() 編譯', 4, ("fixed_code",),
+         lambda g: _chk_fc_compile()),
+        ('13-1-3', '實作題', '修復後 calculate_average 運算邏輯正確', 4, ("fixed_code",),
+         lambda g: _chk_fc_run()),
+        ('13-1-4', '實作題', '首行總平均四捨五入整數規範', 4, ("format_report",),
+         lambda g: _chk_fmt_avg()),
+        ('13-1-4', '實作題', '次行及格成績降序排列篩選', 4, ("format_report",),
+         lambda g: _chk_fmt_pass()),
+        ('13-1-4', '實作題', '嚴格空格分隔與尾端無多餘空白格式', 5, ("format_report",),
+         lambda g: _chk_fmt_strict()),
+        ('13-1-5', '實作題', 'O(N) 線性複雜度運算量與上限判定', 4, ("predict_tle",),
+         lambda g: _chk_tle_on()),
+        ('13-1-5', '實作題', 'O(N^2) 平方複雜度超時預警 TLE', 4, ("predict_tle",),
+         lambda g: _chk_tle_on2()),
+        ('13-1-5', '實作題', '時間限制與運算量臨界邊界判定', 4, ("predict_tle",),
+         lambda g: _chk_tle_boundary()),
+        ('13-1-6', '實作題', 'safe_division 正常數值整數商計算', 5, ("safe_division",),
+         lambda g: _chk_sdiv_normal()),
+        ('13-1-6', '實作題', '防禦空串列與長度不足 INVALID_LENGTH', 4, ("safe_division",),
+         lambda g: _chk_sdiv_len()),
+        ('13-1-6', '實作題', '防禦除以零 DIVISION_BY_ZERO 零崩潰', 4, ("safe_division",),
+         lambda g: _chk_sdiv_zero()),
     ]
 
     pass_count = 0
@@ -491,13 +839,13 @@ def auto_grade_unit_13_1(env=None):
         })
 
     if total_score >= 90:
-        badge = '🏆 卓越宗師 (Mastery)'
+        badge = "🏆 傳奇大師（金牌徽章 🥇）—— 徹底精通 OJ 評判機制，AC／WA／TLE／RE 一眼洞悉！"
     elif total_score >= 80:
-        badge = '🥈 熟練精通 (Proficient)'
+        badge = "🥈 卓越冒險者（銀牌徽章 🥈）—— 表現極佳，已具備穩健的線上評判判讀實力！"
     elif total_score >= 60:
-        badge = '🥉 基礎達標 (Pass)'
+        badge = "🥉 扎根學徒（銅牌徽章 🥉）—— 基礎已建立，請針對紅叉題目再補強邊界條件！"
     else:
-        badge = '🥉 仍需努力'
+        badge = "🌱 潛力新星 —— 請確認上方各演示與實作格是否都已按下播放鍵 ▶ 執行作答喔！"
 
     print("=" * 72)
     print(" 📊 《PythAPCS123》單元 13-1：競技程式線上評判系統（Online Judge）運作機制與評判結果型別解析 —— 自動評分報告")
@@ -517,8 +865,8 @@ def auto_grade_unit_13_1(env=None):
     print("=" * 72)
     print(" 📝 題目作答細項檢驗：")
     for lines in item_outputs:
-        for line in lines:
-            print(line)
+        for l in lines:
+            print(l)
     print("=" * 72)
 
     # 試算表姓名、學號用學生輸入原值。暱稱與 email 在本機填「本機測試」。
@@ -540,7 +888,6 @@ def auto_grade_unit_13_1(env=None):
     # --------------------------------------------------------------------------
     # 📡 雲端後台成績記錄（Google Apps Script 試算表 Webhook）
     # 欄位拆開送出。相同成績是否寫入由 Apps Script 判斷，這裡只讀回應。
-    # 鐵律：絕不產生任何本地日誌暫存檔。
     # --------------------------------------------------------------------------
     log_data = {
         "unit": "13-1",
@@ -601,7 +948,6 @@ def auto_grade_unit_13_1(env=None):
         print("\n💡 小技巧：若有題目顯示 ❌ 未通過，請回到上方對應題目的儲存格修改程式碼，")
         print("   並務必重新點擊該題的『▶ 播放鍵』執行，再回來執行此評分儲存格就可以刷新成績與紀錄囉！")
         print("=" * 72)
-
 
 # 執行評分
 auto_grade_unit_13_1()

@@ -24,6 +24,7 @@
 
 import sys
 import os
+import ast
 import json
 import urllib.request
 import urllib.parse
@@ -38,10 +39,6 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
-# 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
-NOTEBOOK_FILE = "PythAPCS123_12-2_reverse_sort_and_lexicographical_order.ipynb"
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,6 +72,14 @@ def _student_value(env, names):
             parts.append(f"{name}=缺")
     return ", ".join(parts)[:80]
 
+# ------------------------------------------------------------------------------
+# 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
+# ------------------------------------------------------------------------------
+LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
+# 版次 token。Apps Script 用它確認這次送出的是現行契約。
+GRADER_VERSION = "2026-12-28"
+NOTEBOOK_FILE = "PythAPCS123_12-2_numeric_types_int_and_float.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -98,30 +103,78 @@ def fetch_google_account_info(env=None):
     google_name = str(env.get("google_name") or os.environ.get("GOOGLE_NAME") or "").strip() or None
     return google_email, google_name
 
-def get_submission_env():
-    """取得學員全域與執行歷史。Cell B 隔離載入時優先讀 __STUDENT_ENV__。"""
-    snapshot = globals().get("__STUDENT_ENV__")
-    if isinstance(snapshot, dict):
-        history_cells = snapshot.get("_ih", snapshot.get("In", []))
-        if not isinstance(history_cells, list):
-            history_cells = []
-        return snapshot, history_cells
-    try:
-        import IPython
-        ipython_inst = IPython.get_ipython()
-        if ipython_inst is not None:
-            user_ns = ipython_inst.user_ns
-            history_cells = getattr(ipython_inst, 'user_ns', {}).get('_ih', [])
-            return user_ns, history_cells
-    except Exception:
-        pass
-    
-    # 備用機制：若不在 IPython 環境，從呼叫棧主模組獲取
-    try:
-        import __main__
-        return __main__.__dict__, []
-    except Exception:
-        return {}, []
+
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
+    raw = env.get("_ih") or env.get("In") or []
+    if not isinstance(raw, list):
+        return []
+
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
+
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
+
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
+        try:
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
+
+
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
 
 
 def auto_grade_unit_12_2(env=None):
@@ -160,185 +213,925 @@ def auto_grade_unit_12_2(env=None):
 
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+    cells = _parsed_cells(env)
 
-    env, history = get_submission_env()
-    history_str = "\n".join(history)
-    history_clean = history_str.replace(" ", "").replace("\t", "")
+    import io
+    import copy
+    import re
+
+    def _comment_lines(src):
+        return "\n".join(
+            ln.lstrip() for ln in src.splitlines() if ln.lstrip().startswith("#")
+        )
+
+    def _eval_static_bool(node):
+        if isinstance(node, ast.Constant):
+            return bool(node.value)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            v = _eval_static_bool(node.operand)
+            return None if v is None else (not v)
+        if isinstance(node, ast.BoolOp):
+            if isinstance(node.op, ast.And):
+                has_unknown = False
+                for val in node.values:
+                    b = _eval_static_bool(val)
+                    if b is False:
+                        return False
+                    if b is None:
+                        has_unknown = True
+                return None if has_unknown else True
+            if isinstance(node.op, ast.Or):
+                has_unknown = False
+                for val in node.values:
+                    b = _eval_static_bool(val)
+                    if b is True:
+                        return True
+                    if b is None:
+                        has_unknown = True
+                return None if has_unknown else False
+        if isinstance(node, ast.Compare):
+            if not isinstance(node.left, ast.Constant):
+                return None
+            left = node.left.value
+            for op, comp in zip(node.ops, node.comparators):
+                if not isinstance(comp, ast.Constant):
+                    return None
+                right = comp.value
+                try:
+                    if isinstance(op, ast.Eq):
+                        ok = left == right
+                    elif isinstance(op, ast.NotEq):
+                        ok = left != right
+                    elif isinstance(op, ast.Lt):
+                        ok = left < right
+                    elif isinstance(op, ast.LtE):
+                        ok = left <= right
+                    elif isinstance(op, ast.Gt):
+                        ok = left > right
+                    elif isinstance(op, ast.GtE):
+                        ok = left >= right
+                    elif isinstance(op, ast.Is):
+                        ok = left is right
+                    elif isinstance(op, ast.IsNot):
+                        ok = left is not right
+                    elif isinstance(op, ast.In):
+                        ok = left in right
+                    elif isinstance(op, ast.NotIn):
+                        ok = left not in right
+                    else:
+                        return None
+                except Exception:
+                    return None
+                if not ok:
+                    return False
+                left = right
+            return True
+        return None
+
+    def _prune_dead_stmts(stmts, keep_defs=False):
+        out = []
+        for s in stmts:
+            if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                if keep_defs:
+                    ns = copy.copy(s)
+                    ns.body = _prune_dead_stmts(s.body, keep_defs=True)
+                    out.append(ns)
+                continue
+            if isinstance(s, ast.If):
+                bv = _eval_static_bool(s.test)
+                if bv is False:
+                    out.extend(_prune_dead_stmts(s.orelse, keep_defs=keep_defs))
+                    continue
+                if bv is True:
+                    out.extend(_prune_dead_stmts(s.body, keep_defs=keep_defs))
+                    continue
+                ns = copy.copy(s)
+                ns.body = _prune_dead_stmts(s.body, keep_defs=keep_defs)
+                ns.orelse = _prune_dead_stmts(s.orelse, keep_defs=keep_defs)
+                out.append(ns)
+                continue
+            if isinstance(s, ast.While):
+                if _eval_static_bool(s.test) is False:
+                    out.extend(_prune_dead_stmts(s.orelse, keep_defs=keep_defs))
+                    continue
+                ns = copy.copy(s)
+                ns.body = _prune_dead_stmts(s.body, keep_defs=keep_defs)
+                ns.orelse = _prune_dead_stmts(s.orelse, keep_defs=keep_defs)
+                out.append(ns)
+                continue
+            if isinstance(s, (ast.For, ast.AsyncFor)):
+                ns = copy.copy(s)
+                ns.body = _prune_dead_stmts(s.body, keep_defs=keep_defs)
+                ns.orelse = _prune_dead_stmts(s.orelse, keep_defs=keep_defs)
+                out.append(ns)
+                continue
+            if isinstance(s, (ast.With, ast.AsyncWith, ast.Try)):
+                ns = copy.copy(s)
+                ns.body = _prune_dead_stmts(s.body, keep_defs=keep_defs)
+                if isinstance(s, ast.Try):
+                    new_handlers = []
+                    for h in s.handlers:
+                        nh = copy.copy(h)
+                        nh.body = _prune_dead_stmts(h.body, keep_defs=keep_defs)
+                        new_handlers.append(nh)
+                    ns.handlers = new_handlers
+                    ns.orelse = _prune_dead_stmts(s.orelse, keep_defs=keep_defs)
+                    ns.finalbody = _prune_dead_stmts(s.finalbody, keep_defs=keep_defs)
+                out.append(ns)
+                continue
+            out.append(s)
+        return out
+
+    def _prune_dead_tree(tree, keep_defs=False):
+        if tree is None:
+            return ast.Module(body=[], type_ignores=[])
+        nt = ast.Module(body=_prune_dead_stmts(tree.body, keep_defs=keep_defs), type_ignores=[])
+        return nt
+
+    class _StepLimitError(Exception):
+        pass
+
+    def _value_to_ast(val):
+        try:
+            return ast.parse(repr(val), mode="eval").body
+        except Exception:
+            return None
+
+    def _build_override_tree(tree, overrides):
+        t = copy.deepcopy(tree)
+        if not overrides:
+            return t, set()
+        applied = set()
+        new_body = []
+        for stmt in t.body:
+            if isinstance(stmt, ast.Assert):
+                continue
+            if isinstance(stmt, ast.Assign):
+                if (
+                    len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], ast.Name)
+                    and stmt.targets[0].id in overrides
+                    and stmt.targets[0].id not in applied
+                ):
+                    k = stmt.targets[0].id
+                    new_body.append(
+                        ast.Assign(
+                            targets=[ast.Name(id=k, ctx=ast.Store())],
+                            value=ast.Name(id=f"__OVR_{k}__", ctx=ast.Load()),
+                        )
+                    )
+                    applied.add(k)
+                    continue
+                if (
+                    len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], (ast.Tuple, ast.List))
+                    and isinstance(stmt.value, (ast.Tuple, ast.List))
+                    and len(stmt.targets[0].elts) == len(stmt.value.elts)
+                    and all(isinstance(e, ast.Name) for e in stmt.targets[0].elts)
+                    and any(e.id in overrides and e.id not in applied for e in stmt.targets[0].elts)
+                ):
+                    new_elts = []
+                    for tgt, orig_val in zip(stmt.targets[0].elts, stmt.value.elts):
+                        if tgt.id in overrides and tgt.id not in applied:
+                            new_elts.append(ast.Name(id=f"__OVR_{tgt.id}__", ctx=ast.Load()))
+                            applied.add(tgt.id)
+                        else:
+                            new_elts.append(orig_val)
+                    new_stmt = copy.deepcopy(stmt)
+                    new_stmt.value = ast.Tuple(elts=new_elts, ctx=ast.Load())
+                    new_body.append(new_stmt)
+                    continue
+            new_body.append(stmt)
+        t.body = new_body
+        ast.fix_missing_locations(t)
+        return t, applied
+
+    def _run_cell_sandbox(tree, overrides=None, max_steps=50000, spy_sorted=False, spy_id=False, spy_enum=False):
+        buf = io.StringIO()
+        ovr_copy = copy.deepcopy(overrides) if overrides else None
+        exec_tree, applied = _build_override_tree(tree, ovr_copy)
+
+        def _fake_print(*args, sep=" ", end="\n", file=None, flush=False):
+            buf.write(sep.join(str(a) for a in args) + end)
+
+        def _fake_input(*args, **kwargs):
+            raise EOFError("stdin blocked in grader sandbox")
+
+        sorted_calls = []
+        id_calls = []
+        enum_calls = []
+
+        orig_sorted = sorted
+        orig_id = id
+        orig_enum = enumerate
+
+        def _spy_sorted(*args, **kwargs):
+            res = orig_sorted(*args, **kwargs)
+            arg0 = args[0] if args else None
+            try:
+                arg0_len = len(arg0) if arg0 is not None else -1
+            except Exception:
+                arg0_len = -1
+            arg0_items = list(arg0) if isinstance(arg0, (list, tuple)) else None
+            sorted_calls.append({
+                "args": args,
+                "key": kwargs.get("key"),
+                "reverse": kwargs.get("reverse", False),
+                "arg0_id": orig_id(arg0) if args else None,
+                "arg0_len": arg0_len,
+                "arg0_items": arg0_items,
+                "ret_id": orig_id(res),
+            })
+            return res
+
+        def _spy_id(obj):
+            id_calls.append(orig_id(obj))
+            return orig_id(obj)
+
+        def _spy_enum(iterable, start=0):
+            enum_calls.append(orig_id(iterable))
+            return orig_enum(iterable, start=start)
+
+        ns = {
+            "__name__": "__main__",
+            "print": _fake_print,
+            "input": _fake_input,
+        }
+        if spy_sorted:
+            ns["sorted"] = _spy_sorted
+        if spy_id:
+            ns["id"] = _spy_id
+        if spy_enum:
+            ns["enumerate"] = _spy_enum
+        if ovr_copy:
+            for k, v in ovr_copy.items():
+                ns[f"__OVR_{k}__"] = v
+
+        steps = 0
+        def _tracer(frame, event, arg):
+            nonlocal steps
+            if event == "line":
+                steps += 1
+                if steps > max_steps:
+                    raise _StepLimitError("step limit exceeded")
+            return _tracer
+
+        old_trace = sys.gettrace()
+        err = None
+        try:
+            code = compile(exec_tree, "<student_cell>", "exec")
+            sys.settrace(_tracer)
+            exec(code, ns)
+        except Exception as exc:
+            err = exc
+        finally:
+            sys.settrace(old_trace)
+
+        out = buf.getvalue()
+        if out.endswith("\n"):
+            trimmed = out[:-1]
+        else:
+            trimmed = out
+        lines = trimmed.splitlines() if trimmed else []
+        return {
+            "ok": err is None,
+            "env": ns,
+            "out": out,
+            "trimmed": trimmed,
+            "lines": lines,
+            "err": err,
+            "applied": applied,
+            "override_refs": ovr_copy or {},
+            "sorted_calls": sorted_calls,
+            "id_calls": id_calls,
+            "enum_calls": enum_calls,
+        }
+
+    def _no_trailing_ws(res):
+        if not res["lines"]:
+            return True
+        return all(ln == ln.rstrip() for ln in res["lines"])
+
+    def _is_clean_output(res):
+        if res["err"] is not None:
+            return False
+        t = res["trimmed"]
+        if not t:
+            return False
+        if t.endswith("\n") or t.startswith("\n"):
+            return False
+        raw_lines = t.split("\n")
+        return all(ln != "" and ln == ln.rstrip() for ln in raw_lines)
+
+    def _is_demo_cell(cell):
+        cm = _comment_lines(cell["src"])
+        return cell["is_demo"] or ("# 範例 " in cm)
+
+    def _is_tagged_other(cell, own_tag):
+        cm = _comment_lines(cell["src"])
+        return any(t != own_tag and t in cm for t in ALL_TAGS)
+
+    def _find_demo_cell(pred):
+        return _latest_cell(
+            cells,
+            lambda cell: _is_demo_cell(cell) and pred(cell),
+            include_demo=True,
+        )
+
+    def _find_work_cell(own_tag, fallback_pred=None):
+        c = _latest_cell(
+            cells,
+            lambda cell: not _is_demo_cell(cell) and own_tag in _comment_lines(cell["src"]),
+        )
+        if c is not None:
+            return c
+        if fallback_pred is None:
+            return None
+        return _latest_cell(
+            cells,
+            lambda cell: not _is_demo_cell(cell)
+            and not _is_tagged_other(cell, own_tag)
+            and fallback_pred(cell),
+        )
+
+    def _get_live_calls(tree, keep_defs=False):
+        lt = _prune_dead_tree(tree, keep_defs=keep_defs)
+        return [n for n in ast.walk(lt) if isinstance(n, ast.Call)]
+
+    def _has_live_call(tree, name, keep_defs=False):
+        for c in _get_live_calls(tree, keep_defs=keep_defs):
+            if isinstance(c.func, ast.Name) and c.func.id == name:
+                return True
+            if isinstance(c.func, ast.Attribute) and c.func.attr == name:
+                return True
+        return False
+
+    def _has_live_method_call(tree, obj_name, method_name, keep_defs=False):
+        for c in _get_live_calls(tree, keep_defs=keep_defs):
+            if (
+                isinstance(c.func, ast.Attribute)
+                and isinstance(c.func.value, ast.Name)
+                and c.func.value.id == obj_name
+                and c.func.attr == method_name
+            ):
+                return True
+        return False
+
+    def _has_sort_assign_trap(tree, var_name):
+        lt = _prune_dead_tree(tree)
+        for n in ast.walk(lt):
+            if isinstance(n, ast.Assign):
+                if (
+                    isinstance(n.value, ast.Call)
+                    and isinstance(n.value.func, ast.Attribute)
+                    and n.value.func.attr == "sort"
+                    and isinstance(n.value.func.value, ast.Name)
+                    and n.value.func.value.id == var_name
+                ):
+                    return True
+        return False
+
+    def _has_live_lambda_key(tree):
+        for c in _get_live_calls(tree):
+            is_sort = (
+                (isinstance(c.func, ast.Name) and c.func.id == "sorted")
+                or (isinstance(c.func, ast.Attribute) and c.func.attr == "sort")
+            )
+            if is_sort:
+                for kw in c.keywords:
+                    if kw.arg == "key" and isinstance(kw.value, ast.Lambda):
+                        return True
+        return False
+
+    def _get_live_sort_key_nodes(tree, keep_defs=False):
+        out = []
+        for c in _get_live_calls(tree, keep_defs=keep_defs):
+            is_sort = (
+                (isinstance(c.func, ast.Name) and c.func.id == "sorted")
+                or (isinstance(c.func, ast.Attribute) and c.func.attr == "sort")
+            )
+            if is_sort:
+                for kw in c.keywords:
+                    if kw.arg == "key":
+                        out.append(kw.value)
+        return out
+
+    def _has_live_node(tree, node_type, keep_defs=False):
+        lt = _prune_dead_tree(tree, keep_defs=keep_defs)
+        return any(isinstance(n, node_type) for n in ast.walk(lt))
+
+    def _is_int_list(v):
+        return isinstance(v, list) and all(type(x) is int for x in v)
+
+    def _check_demo(pred, var_checks):
+        c = _find_demo_cell(pred)
+        if c is None:
+            return (False, "請先點擊此範例儲存格的 ▶ 播放鍵執行一次！")
+        r = _run_cell_sandbox(c["tree"])
+        if not r["ok"]:
+            return (False, "範例儲存格執行時發生錯誤，請確認未修改範例程式碼後重新執行！")
+        for k, fn in var_checks.items():
+            if k not in r["env"] or not fn(r["env"][k]):
+                return (False, "範例執行結果與預期不符，請勿修改範例變數後重新執行！")
+        return (True, "已執行範例儲存格並驗證結果正確！")
+
+    def _find_top_list_var(tree, min_len=1):
+        r = _run_cell_sandbox(tree)
+        if not r["ok"]:
+            return None
+        for stmt in tree.body:
+            if (
+                isinstance(stmt, ast.Assign)
+                and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+            ):
+                k = stmt.targets[0].id
+                v = r["env"].get(k)
+                if isinstance(v, list) and len(v) >= min_len:
+                    return k, v
+        return None
+
+    def _int_tokens(text):
+        return [int(m) for m in re.findall(r"(?<![A-Za-z0-9_.])-?\d+(?![A-Za-z0-9_.])", text)]
+
+    def _has_nested_for(tree):
+        lt = _prune_dead_tree(tree)
+        for n in ast.walk(lt):
+            if isinstance(n, (ast.For, ast.AsyncFor)):
+                for child in ast.walk(n):
+                    if child is not n and isinstance(child, (ast.For, ast.AsyncFor)):
+                        return True
+        return False
+
+    def _has_two_pointer_while(tree):
+        lt = _prune_dead_tree(tree)
+        for n in ast.walk(lt):
+            if isinstance(n, ast.While):
+                has_inc = False
+                has_dec = False
+                for sub in ast.walk(n):
+                    if isinstance(sub, ast.AugAssign):
+                        if isinstance(sub.op, ast.Add):
+                            has_inc = True
+                        elif isinstance(sub.op, ast.Sub):
+                            has_dec = True
+                    elif isinstance(sub, ast.Assign):
+                        for ch in ast.walk(sub.value):
+                            if isinstance(ch, ast.Add):
+                                has_inc = True
+                            elif isinstance(ch, ast.Sub):
+                                has_dec = True
+                if has_inc and has_dec:
+                    return True
+        return False
+
+    def _has_real_lambda_sort(tree, res):
+        for sc in res["sorted_calls"]:
+            if (
+                sc.get("arg0_len", -1) >= 2
+                and callable(sc.get("key"))
+                and getattr(sc.get("key"), "__name__", "") == "<lambda>"
+            ):
+                return True
+        lt = _prune_dead_tree(tree)
+        for c in ast.walk(lt):
+            if (
+                isinstance(c, ast.Call)
+                and isinstance(c.func, ast.Attribute)
+                and c.func.attr == "sort"
+                and isinstance(c.func.value, ast.Name)
+            ):
+                obj = res["env"].get(c.func.value.id)
+                if isinstance(obj, list) and len(obj) >= 2:
+                    for kw in c.keywords:
+                        if kw.arg == "key" and isinstance(kw.value, ast.Lambda):
+                            return True
+        return False
+
+    def _inspect_sort_call(tree, res, var_name=None):
+        for sc in res["sorted_calls"]:
+            if sc.get("arg0_len", -1) >= 2:
+                return {"found": True, "key": sc.get("key"), "reverse": bool(sc.get("reverse", False))}
+        lt = _prune_dead_tree(tree)
+        for c in ast.walk(lt):
+            if (
+                isinstance(c, ast.Call)
+                and isinstance(c.func, ast.Attribute)
+                and c.func.attr == "sort"
+                and isinstance(c.func.value, ast.Name)
+                and (var_name is None or c.func.value.id == var_name)
+            ):
+                obj = res["env"].get(c.func.value.id)
+                if not isinstance(obj, list) or len(obj) < 2:
+                    continue
+                k_val = None
+                rev_val = False
+                for kw in c.keywords:
+                    if kw.arg == "key":
+                        try:
+                            k_val = eval(compile(ast.Expression(kw.value), "<key>", "eval"), res["env"])
+                        except Exception:
+                            k_val = None
+                    elif kw.arg == "reverse":
+                        try:
+                            rev_val = bool(eval(compile(ast.Expression(kw.value), "<rev>", "eval"), res["env"]))
+                        except Exception:
+                            rev_val = False
+                return {"found": True, "key": k_val, "reverse": rev_val}
+        return {"found": False, "key": None, "reverse": False}
+
+    def _has_subseq_positions(text, tokens):
+        pos = -1
+        for tok in tokens:
+            idx = text.find(tok, pos + 1)
+            if idx == -1:
+                return False
+            pos = idx
+        return True
+
+    ALL_TAGS = (
+        "填空題 12.2.1", "練習題 12.2.1", "挑戰題 12.2.1",
+        "填空題 12.2.2", "練習題 12.2.2", "挑戰題 12.2.2",
+        "填空題 12.2.3", "練習題 12.2.3", "挑戰題 12.2.3",
+        "填空題 12.2.4", "練習題 12.2.4", "挑戰題 12.2.4",
+        "填空題 12.2.5", "練習題 12.2.5", "挑戰題 12.2.5",
+        "填空題 12.2.6", "練習題 12.2.6", "挑戰題 12.2.6",
+    )
+
+    def _chk_1221_fill(g):
+        c = _find_work_cell("填空題 12.2.1", lambda x: "rnkd_bds" in x["top_names"] and "bids" in x["top_names"])
+        if c is None:
+            return (False, "請完成 12-2-1 填空題（sorted(bids, reverse=True)）！")
+        for ovr, exp in (
+            (None, [950, 620, 480, 230, 150]),
+            ([300, 120, 880, 450, 210], [880, 450, 300, 210, 120]),
+        ):
+            r = _run_cell_sandbox(c["tree"], overrides=({"bids": ovr} if ovr is not None else None), spy_sorted=True)
+            if not r["ok"] or not _is_clean_output(r) or not r["sorted_calls"]:
+                return (False, "請使用 sorted(bids, reverse=True) 並確認輸出無多餘空行／空白！")
+            if r["sorted_calls"][0]["reverse"] is not True:
+                return (False, "必須指定 reverse=True 進行降序排序！")
+            if r["env"].get("rnkd_bds") != exp or str(exp[0]) not in r["lines"][-1]:
+                return (False, f"降序結果應為 {exp}，最高出價應為 {exp[0]}！")
+        return (True, "sorted(..., reverse=True) 降序排序正確！")
+
+    def _chk_1221_prac(g):
+        c = _find_work_cell("練習題 12.2.1", lambda x: "sc122" in x["top_names"])
+        if c is None:
+            return (False, "請完成 12-2-1 練習題（sc122.sort(reverse=True)）！")
+        if _has_sort_assign_trap(c["tree"], "sc122") or not _has_live_method_call(c["tree"], "sc122", "sort"):
+            return (False, "請單獨呼叫 sc122.sort(reverse=True) 原地降序排序！")
+        for ovr, exp, top3 in (
+            (None, [35, 28, 24, 18, 12], "87"),
+            ([10, 20, 30], [30, 20, 10], "60"),
+            ([15, 40, 8, 25, 32], [40, 32, 25, 15, 8], "97"),
+        ):
+            r = _run_cell_sandbox(c["tree"], overrides=({"sc122": ovr} if ovr is not None else None))
+            if not r["ok"] or not _is_clean_output(r):
+                return (False, "執行異常或輸出含多餘空行／空白！")
+            if r["env"].get("sc122") != exp:
+                return (False, f"sc122 降序結果應為 {exp}！")
+            if ovr is not None and r["env"].get("sc122") is not r["override_refs"]["sc122"]:
+                return (False, "必須原地修改 sc122 串列！")
+            if str(exp) not in r["trimmed"] or int(top3) not in _int_tokens(r["lines"][-1]):
+                return (False, f"輸出應包含 {exp} 與前三名總和 {top3}！")
+        return (True, "sc122.sort(reverse=True) 原地降序與前三名總和全過！")
+
+    def _chk_1221_chal(g):
+        c = _find_work_cell("挑戰題 12.2.1", lambda x: "coins" in x["top_names"])
+        if c is None:
+            return (False, "請完成 12-2-1 挑戰題（硬幣面額降序排序與前二大合計）！")
+        if not (_has_live_call(c["tree"], "sorted") or _has_live_method_call(c["tree"], "coins", "sort")):
+            return (False, "請呼叫 sorted() 或 .sort() 進行降序排序！")
+        for ovr, exp, tot in (
+            (None, [50, 20, 10, 5, 1], "70"),
+            ([5, 100, 1, 25, 50], [100, 50, 25, 5, 1], "150"),
+        ):
+            r = _run_cell_sandbox(c["tree"], overrides=({"coins": ovr} if ovr is not None else None))
+            if not r["ok"] or not _no_trailing_ws(r):
+                return (False, "執行異常或輸出含行末空白！")
+            if str(exp) not in r["trimmed"] or int(tot) not in _int_tokens(r["trimmed"]):
+                return (False, f"輸出應包含降序面額 {exp} 與前兩大合計 {tot}！")
+        return (True, "貪婪硬幣面額降序排序與合計正確！")
+
+    def _chk_1222_fill(g):
+        c = _find_work_cell("填空題 12.2.2", lambda x: "alph_ordr" in x["top_names"] and "languages" in x["top_names"])
+        if c is None:
+            return (False, "請完成 12-2-2 填空題（alph_ordr = sorted(languages)）！")
+        for ovr, exp in (
+            (None, ["basic", "c", "java", "pascal", "python"]),
+            (["rust", "go", "dart", "swift", "ada"], ["ada", "dart", "go", "rust", "swift"]),
+        ):
+            r = _run_cell_sandbox(c["tree"], overrides=({"languages": ovr} if ovr is not None else None), spy_sorted=True)
+            if not r["ok"] or not _is_clean_output(r) or not r["sorted_calls"]:
+                return (False, "請使用 sorted(languages) 並確認輸出無多餘空行／空白！")
+            if r["env"].get("alph_ordr") != exp or exp[0] not in r["lines"][-1]:
+                return (False, f"字典序結果應為 {exp}，首位語言應為 {exp[0]!r}！")
+        return (True, "單字字典序排序正確！")
+
+    def _chk_1222_prac(g):
+        c = _find_work_cell("練習題 12.2.2", lambda x: "raw_words" in x["top_names"])
+        if c is None:
+            return (False, "請完成 12-2-2 練習題（raw_words 字典序與末字特徵）！")
+        for ovr, exp, ch, ln_s in (
+            (None, ["ant", "bear", "dog", "monkey", "zebra"], "z", "5"),
+            (["cat", "car", "can"], ["can", "car", "cat"], "c", "3"),
+            (["pear", "fig", "plum", "kiwi"], ["fig", "kiwi", "pear", "plum"], "p", "4"),
+        ):
+            r = _run_cell_sandbox(c["tree"], overrides=({"raw_words": ovr} if ovr is not None else None))
+            if not r["ok"] or not _is_clean_output(r):
+                return (False, "執行異常或輸出含多餘空行／空白！")
+            if str(exp) not in r["trimmed"]:
+                return (False, f"預期排序結果應為 {exp}！")
+            if len(r["lines"]) < 3 or ch not in r["lines"][1] or ln_s not in r["lines"][2]:
+                return (False, "請依序印出排序結果、最後單字首字母與長度！")
+        return (True, "raw_words 字典序與末位單字特徵擷取全過！")
+
+    def _chk_1222_chal(g):
+        c = _find_work_cell("挑戰題 12.2.2", lambda x: "wordA" in x["top_names"] and "wordB" in x["top_names"])
+        if c is None:
+            return (False, "請完成 12-2-2 挑戰題（逐字元比較 wordA 與 wordB 找出相異索引）！")
+        if not _has_live_node(c["tree"], (ast.For, ast.While)):
+            return (False, "請使用迴圈逐字元比較 wordA 與 wordB！")
+        r0 = _run_cell_sandbox(c["tree"])
+        if not r0["ok"] or not _no_trailing_ws(r0):
+            return (False, "原始儲存格執行失敗或含行末空白！")
+        for ovr, must_idx, must_ch in (
+            ({"wordA": "apple", "wordB": "apricot"}, 2, "r"),
+            ({"wordA": "hello", "wordB": "hello"}, None, "兩者完全相同"),
+            ({"wordA": "cat", "wordB": "catalog"}, None, None),
+        ):
+            r = _run_cell_sandbox(c["tree"], overrides=ovr)
+            if not r["ok"] or not _no_trailing_ws(r):
+                return (False, f"測資 {ovr} 執行失敗（請注意前綴相同時不可 IndexError）！")
+            if must_idx is not None and must_idx not in _int_tokens(r["trimmed"]):
+                return (False, f"測資 {ovr} 輸出應包含相異索引 {must_idx}！")
+            if must_ch and must_ch not in r["trimmed"]:
+                return (False, f"測資 {ovr} 輸出應包含 {must_ch!r}！")
+        return (True, "逐字元字典序比較驗證器三組邊界全過！")
+
+    def _chk_1223_fill(g):
+        c = _find_work_cell("填空題 12.2.3", lambda x: "cln_ns" in x["top_names"] and "rawinptdt" in x["top_names"])
+        if c is None:
+            return (False, "請完成 12-2-3 填空題（[int(x) for x in rawinptdt]）！")
+        for ovr, exp in (
+            (None, [3, 9, 45, 88, 120]),
+            (["100", "2", "19", "3"], [2, 3, 19, 100]),
+        ):
+            r = _run_cell_sandbox(c["tree"], overrides=({"rawinptdt": ovr} if ovr is not None else None))
+            if not r["ok"] or not _is_clean_output(r):
+                return (False, "執行異常或輸出含多餘空行／空白！")
+            val = r["env"].get("cln_ns")
+            if not _is_int_list(val) or val != exp:
+                return (False, f"cln_ns 必須為轉型後的整數串列 {exp}（切勿保留字串）！")
+        return (True, "文字數字轉型 int 防禦與升序排序正確！")
+
+    def _chk_1223_prac(g):
+        c = _find_work_cell("練習題 12.2.3", lambda x: "token_list" in x["top_names"])
+        if c is None:
+            return (False, "請完成 12-2-3 練習題（token_list 轉整數後降序排序）！")
+        for ovr, exp in (
+            (None, [100, 25, 12, 7, 3]),
+            (["50", "5", "500"], [500, 50, 5]),
+            (["9", "100", "20", "3"], [100, 20, 9, 3]),
+        ):
+            r = _run_cell_sandbox(c["tree"], overrides=({"token_list": ovr} if ovr is not None else None))
+            if not r["ok"] or not _is_clean_output(r):
+                return (False, "執行異常或輸出含多餘空行／空白！")
+            if str(exp) not in r["trimmed"]:
+                return (False, f"必須輸出降序整數串列 {exp}！")
+        return (True, "字串數字轉整數降序排序多測資全過！")
+
+    def _chk_1223_chal(g):
+        c = _find_work_cell("挑戰題 12.2.3", lambda x: "records" in x["top_names"])
+        if c is None:
+            return (False, "請完成 12-2-3 挑戰題（對比字串與整數排序首位差距）！")
+        for ovr, w_exp, r_exp, d_exp in (
+            (None, ["105", "12", "23", "5", "8", "90"], [5, 8, 12, 23, 90, 105], "100"),
+            (["200", "9", "35", "4"], ["200", "35", "4", "9"], [4, 9, 35, 200], "196"),
+        ):
+            r = _run_cell_sandbox(c["tree"], overrides=({"records": ovr} if ovr is not None else None))
+            if not r["ok"] or not _no_trailing_ws(r):
+                return (False, "執行異常或輸出含行末空白！")
+            out = r["trimmed"]
+            if str(w_exp) not in out or str(r_exp) not in out or int(d_exp) not in _int_tokens(out):
+                return (False, f"輸出應包含錯誤排序 {w_exp}、正確排序 {r_exp} 與差值 {d_exp}！")
+        return (True, "成功對比字串與數值排序首位差距！")
+
+    def _chk_1224_fill(g):
+        c = _find_work_cell("填空題 12.2.4", lambda x: "srt_tgs" in x["top_names"] and "tags" in x["top_names"])
+        if c is None:
+            return (False, "請完成 12-2-4 填空題（srt_tgs = sorted(tags)）！")
+        for ovr, exp in (
+            (None, ["AI", "Data", "algorithm", "python"]),
+            (["zebra", "Beta", "alpha", "Alpha"], ["Alpha", "Beta", "alpha", "zebra"]),
+        ):
+            r = _run_cell_sandbox(c["tree"], overrides=({"tags": ovr} if ovr is not None else None), spy_sorted=True)
+            if not r["ok"] or not _is_clean_output(r) or not r["sorted_calls"]:
+                return (False, "請使用 sorted(tags) 進行標準 ASCII 排序！")
+            if r["env"].get("srt_tgs") != exp or exp[0] not in r["lines"][-1]:
+                return (False, f"ASCII 排序結果應為 {exp}！")
+        return (True, "大小寫混合標準 ASCII 排序正確！")
+
+    def _chk_1224_prac(g):
+        c = _find_work_cell("練習題 12.2.4", lambda x: "code_names" in x["top_names"])
+        if c is None:
+            return (False, "請完成 12-2-4 練習題（code_names 排序與大寫開頭統計）！")
+        for ovr, exp, cnt in (
+            (None, ["Canada", "UK", "USA", "japan", "taiwan"], "3"),
+            (["brazil", "France"], ["France", "brazil"], "1"),
+            (["korea", "Italy", "spain", "Germany"], ["Germany", "Italy", "korea", "spain"], "2"),
+        ):
+            r = _run_cell_sandbox(c["tree"], overrides=({"code_names": ovr} if ovr is not None else None))
+            if not r["ok"] or not _is_clean_output(r):
+                return (False, "執行異常或輸出含多餘空行／空白！")
+            if str(exp) not in r["trimmed"] or int(cnt) not in _int_tokens(r["lines"][-1]):
+                return (False, f"預期排序 {exp} 與大寫開頭個數 {cnt}！")
+        return (True, "國家名稱 ASCII 排序與大寫統計全過！")
+
+    def _chk_1224_chal(g):
+        c = _find_work_cell("挑戰題 12.2.4", lambda x: "usrs" in x["top_names"])
+        if c is None:
+            return (False, "請完成 12-2-4 挑戰題（大小寫帳號分層排序並合併）！")
+        if not (_has_live_call(c["tree"], "isupper") or _has_live_call(c["tree"], "islower") or _has_live_node(c["tree"], ast.Compare)):
+            return (False, "請實作大寫與小寫開頭帳號的分層篩選邏輯！")
+        for ovr, exp in (
+            (None, ["Alice", "Charlie", "bob", "david", "john"]),
+            (["zoe", "Ben", "amy", "Ada", "carl"], ["Ada", "Ben", "amy", "carl", "zoe"]),
+        ):
+            r = _run_cell_sandbox(c["tree"], overrides=({"usrs": ovr} if ovr is not None else None), spy_sorted=True)
+            if not r["ok"] or not _no_trailing_ws(r) or len(r["sorted_calls"]) < 2:
+                return (False, "請分別對大寫與小寫帳號進行 sorted() 排序後再合併！")
+            has_upper_sort = any(
+                sc.get("arg0_items") is not None
+                and len(sc["arg0_items"]) >= 2
+                and all(isinstance(x, str) and x and x[0].isupper() for x in sc["arg0_items"])
+                for sc in r["sorted_calls"]
+            )
+            has_lower_sort = any(
+                sc.get("arg0_items") is not None
+                and len(sc["arg0_items"]) >= 2
+                and all(isinstance(x, str) and x and x[0].islower() for x in sc["arg0_items"])
+                for sc in r["sorted_calls"]
+            )
+            if not (has_upper_sort and has_lower_sort):
+                return (False, "請分別挑出大寫開頭與小寫開頭帳號並各自排序後再合併！")
+            if str(exp) not in r["trimmed"]:
+                return (False, f"分層合併結果應為 {exp}！")
+        return (True, "大小寫分層獨立排序並合併正確！")
+
+    def _chk_1225_fill(g):
+        c = _find_work_cell("填空題 12.2.5", lambda x: "hot_cld" in x["top_names"] and "invert_sign" in x["top_names"])
+        if c is None:
+            return (False, "請完成 12-2-5 填空題（定義 invert_sign 並傳入 key=invert_sign）！")
+        for ovr, exp in (
+            (None, [31.0, 29.8, 24.5, 22.0, 18.2]),
+            ([12.5, 38.0, 5.5, 27.2], [38.0, 27.2, 12.5, 5.5]),
+        ):
+            r = _run_cell_sandbox(c["tree"], overrides=({"tmpr": ovr} if ovr is not None else None), spy_sorted=True)
+            if not r["ok"] or not _is_clean_output(r) or not r["sorted_calls"]:
+                return (False, "執行異常或未呼叫 sorted()！")
+            inv = r["env"].get("invert_sign")
+            if not callable(inv) or inv(10) != -10 or inv(-3.5) != 3.5:
+                return (False, "invert_sign(t) 必須回傳 -t！")
+            sc0 = r["sorted_calls"][0]
+            if sc0["key"] is not inv or sc0["reverse"] is True:
+                return (False, "請使用 key=invert_sign 降序排序（不要改用 reverse=True）！")
+            if r["env"].get("hot_cld") != exp:
+                return (False, f"hot_cld 結果應為 {exp}！")
+        return (True, "invert_sign 負號取反與降序排序正確！")
+
+    def _chk_1225_prac(g):
+        c = _find_work_cell("練習題 12.2.5", lambda x: "altitudes" in x["top_names"])
+        if c is None:
+            return (False, "請完成 12-2-5 練習題（negative_key 高度降序與前兩名差距）！")
+        for ovr, exp, gap in (
+            (None, [4200, 3500, 2100, 1200, 800], "700"),
+            ([100, 95], [100, 95], "5"),
+            ([500, 1800, 300, 1100], [1800, 1100, 500, 300], "700"),
+        ):
+            r = _run_cell_sandbox(c["tree"], overrides=({"altitudes": ovr} if ovr is not None else None), spy_sorted=True)
+            if not r["ok"] or not _is_clean_output(r) or not r["sorted_calls"]:
+                return (False, "執行異常或未呼叫 sorted()！")
+            nk = r["env"].get("negative_key")
+            if not callable(nk) or nk(50) != -50:
+                return (False, "請定義 negative_key(x) 回傳 -x！")
+            sc0 = r["sorted_calls"][0]
+            if sc0["key"] is not nk or sc0["reverse"] is True:
+                return (False, "請傳入 key=negative_key（不要使用 reverse=True）！")
+            if str(exp) not in r["trimmed"] or int(gap) not in _int_tokens(r["lines"][-1]):
+                return (False, f"預期降序 {exp} 與前兩名差距 {gap}！")
+        return (True, "negative_key 高度降序與差距計算全過！")
+
+    def _chk_1225_chal(g):
+        c = _find_work_cell("挑戰題 12.2.5", lambda x: "profits" in x["top_names"])
+        if c is None:
+            return (False, "請完成 12-2-5 挑戰題（負號取反函數排序利潤）！")
+        if not _has_live_node(c["tree"], ast.FunctionDef, keep_defs=True):
+            return (False, "請定義一個負號取反的具名函數！")
+        for ovr, exp, mn in (
+            (None, [4500, 2800, 1200, 0, -100, -300], "-300"),
+            ([500, -800, 2000, -50, 100], [2000, 500, 100, -50, -800], "-800"),
+        ):
+            r = _run_cell_sandbox(c["tree"], overrides=({"profits": ovr} if ovr is not None else None), spy_sorted=True)
+            if not r["ok"] or not _no_trailing_ws(r):
+                return (False, "執行異常或輸出含行末空白！")
+            si = _inspect_sort_call(c["tree"], r, "profits")
+            if not si["found"] or not callable(si["key"]) or si["reverse"] is True or si["key"](100) != -100:
+                return (False, "請將負號取反函數傳入 key=（sorted 或 .sort 皆可），不要改用 reverse=True！")
+            if str(exp) not in r["trimmed"] or int(mn) not in _int_tokens(r["lines"][-1]):
+                return (False, f"預期降序 {exp} 與最大虧損 {mn}！")
+        return (True, "負號取反函數利潤降序排序正確！")
+
+    def _chk_1226_fill(g):
+        c = _find_work_cell("填空題 12.2.6", lambda x: "srt_nms122" in x["top_names"] and "nms" in x["top_names"])
+        if c is None:
+            return (False, "請完成 12-2-6 填空題（sorted(nms, key=str.lower) 不加括號）！")
+        for ovr, exp in (
+            (None, ["Alice", "alice", "bob", "Charlie", "dave"]),
+            (["Zoe", "bob", "Alice", "charlie", "Bob"], ["Alice", "bob", "Bob", "charlie", "Zoe"]),
+        ):
+            r = _run_cell_sandbox(c["tree"], overrides=({"nms": ovr} if ovr is not None else None), spy_sorted=True)
+            if not r["ok"] or not _is_clean_output(r) or not r["sorted_calls"]:
+                return (False, "請使用 sorted(nms, key=str.lower)（注意不要加括號 ()）！")
+            if r["sorted_calls"][0]["key"] is not str.lower:
+                return (False, "key 必須直接傳入 str.lower 函數名牌（不加括號）！")
+            if r["env"].get("srt_nms122") != exp:
+                return (False, f"排序結果應為 {exp}（保留原大小寫與穩定性）！")
+        return (True, "key=str.lower 不分大小寫穩定排序正確！")
+
+    def _chk_1226_prac(g):
+        c = _find_work_cell("練習題 12.2.6", lambda x: "cities" in x["top_names"])
+        if c is None:
+            return (False, "請完成 12-2-6 練習題（cities 不分大小寫排序）！")
+        for ovr, exp in (
+            (None, ["amsterdam", "Berlin", "London", "paris", "tokyo"]),
+            (["New York", "bangkok"], ["bangkok", "New York"]),
+            (["Zurich", "osaka", "Athens", "seoul"], ["Athens", "osaka", "seoul", "Zurich"]),
+        ):
+            r = _run_cell_sandbox(c["tree"], overrides=({"cities": ovr} if ovr is not None else None), spy_sorted=True)
+            if not r["ok"] or not _is_clean_output(r) or not r["sorted_calls"]:
+                return (False, "請使用 sorted(cities, key=str.lower)！")
+            if r["sorted_calls"][0]["key"] is not str.lower:
+                return (False, "必須使用 key=str.lower！")
+            if str(exp) not in r["trimmed"] or exp[0] not in r["lines"][-1]:
+                return (False, f"預期排序 {exp} 與第一個城市 {exp[0]}！")
+        return (True, "城市名單大小寫不敏感排序全過！")
+
+    def _chk_1226_chal(g):
+        c = _find_work_cell("挑戰題 12.2.6", lambda x: "vocabulary" in x["top_names"])
+        if c is None:
+            return (False, "請完成 12-2-6 挑戰題（key=str.lower 搭配 reverse=True）！")
+        for ovr, exp in (
+            (None, ["zebra", "Dog", "Cat", "bear", "Ant"]),
+            (["Beta", "alpha", "Gamma", "delta"], ["Gamma", "delta", "Beta", "alpha"]),
+        ):
+            r = _run_cell_sandbox(c["tree"], overrides=({"vocabulary": ovr} if ovr is not None else None), spy_sorted=True)
+            if not r["ok"] or not _no_trailing_ws(r):
+                return (False, "執行異常或輸出含行末空白！")
+            si = _inspect_sort_call(c["tree"], r, "vocabulary")
+            if not si["found"] or si["key"] is not str.lower or si["reverse"] is not True:
+                return (False, "必須同時指定 key=str.lower 與 reverse=True（sorted 或 .sort 皆可）！")
+            if str(exp) not in r["trimmed"]:
+                return (False, f"預期反向降序結果為 {exp}！")
+        return (True, "反向降序不分大小寫排序正確！")
 
     test_cases = [
-        # ----------------------------------------------------------------------
-        # 12-2-1 參數 reverse=True：從大到小反向降序排列 (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("12-2-1", "填空題", "sorted(..., reverse=True) 降序排序與最高出價取值", 5, ("rnkd_bds",),
-         lambda g: (
-             (True, "rnkd_bds 降序排序正確，且最高出價取值無誤！")
-             if (g.get("rnkd_bds") == [950, 620, 480, 230, 150]) or
-                ("sorted(bids,reverse=True)" in history_clean or "sorted(bids, reverse=True)" in history_str)
-             else (False, "尚未找到符合預期的 rnkd_bds，請在 sorted() 中指定 reverse=True 降序排列！")
-         )),
+        ("12-2-1", "範例題", "執行範例：reverse=True 降序排序", 5, ("demo_b122", "demo_iwght"),
+         lambda g: _check_demo(lambda x: "demo_b122" in x["top_names"], {"demo_b122": lambda v: v == [4200, 3500, 2100, 1200, 800]})),
+        ("12-2-1", "填空題", "sorted(..., reverse=True) 降序排序", 5, ("rnkd_bds",), _chk_1221_fill),
+        ("12-2-1", "練習題", "sc122.sort(reverse=True) 原地降序", 5, ("sc122",), _chk_1221_prac),
+        ("12-2-1", "挑戰題", "硬幣面額降序排序與前兩大合計", 5, ("coins",), _chk_1221_chal),
 
-        ("12-2-1", "練習題", "sc122.sort(reverse=True) 原地降序與前三名得分總和", 6, ("sc122",),
-         lambda g: (
-             (True, "練習題 12.2.1 sc122 原地降序排序與前三名總和計算正確！")
-             if (g.get("sc122") == [35, 28, 24, 18, 12]) or
-                ("sc122.sort(reverse=True)" in history_str and ("87" in history_str or "sc122[:3]" in history_str))
-             else (False, "請使用 sc122.sort(reverse=True) 進行原地由大到小排序，並計算前三名總和！")
-         )),
+        ("12-2-2", "範例題", "執行範例：字串字典序與前綴字規則", 4, ("demo_sfrts",),
+         lambda g: _check_demo(lambda x: "demo_sfrts" in x["top_names"], {"demo_sfrts": lambda v: v == ["apple", "avocado", "banana", "blueberry", "cherry"]})),
+        ("12-2-2", "填空題", "單字清單字典序排序 alph_ordr", 4, ("alph_ordr",), _chk_1222_fill),
+        ("12-2-2", "練習題", "raw_words 字典序排序與末字特徵", 4, ("raw_words",), _chk_1222_prac),
+        ("12-2-2", "挑戰題", "逐字元 ASCII 比對找出相異索引", 4, ("wordA", "wordB"), _chk_1222_chal),
 
-        ("12-2-1", "挑戰題", "貪婪硬幣面額由大到小排序與前兩大金額合計", 6, ("srt_cns", "fsttwosum"),
-         lambda g: (
-             (True, "挑戰題 12.2.1 硬幣面額降序排序與前二大面額合計正確！")
-             if (g.get("srt_cns") == [50, 20, 10, 5, 1] or g.get("fsttwosum") == 70) or
-                ("reverse=True" in history_str and ("coins" in history_str or "70" in history_str))
-             else (False, "請將硬幣面額 coins 由大到小排序，並取出前兩大面額合計（50 + 20 = 70）！")
-         )),
+        ("12-2-3", "範例題", "執行範例：文字數字陷阱與 int 轉型", 4, ("demo_ssrt", "demo_isrt"),
+         lambda g: _check_demo(lambda x: "demo_isrt" in x["top_names"], {"demo_isrt": lambda v: v == [2, 5, 15, 30, 100]})),
+        ("12-2-3", "填空題", "文字數字轉型 int 排序 cln_ns", 4, ("cln_ns",), _chk_1223_fill),
+        ("12-2-3", "練習題", "token_list 轉整數後降序排序", 4, ("token_list",), _chk_1223_prac),
+        ("12-2-3", "挑戰題", "對比字串與數值排序首位差距", 4, ("records",), _chk_1223_chal),
 
-        # ----------------------------------------------------------------------
-        # 12-2-2 數值排序 vs 字串字典序（Lexicographical Order） (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("12-2-2", "填空題", "單字清單字典序排序 alph_ordr 與首位語言", 5, ("alph_ordr",),
-         lambda g: (
-             (True, "alph_ordr 字母字典序排序正確！首位語言為 'basic'！")
-             if (g.get("alph_ordr") == ['basic', 'c', 'java', 'pascal', 'python']) or
-                ("sorted(languages)" in history_str and "alph_ordr" in history_str)
-             else (False, "請使用 alph_ordr = sorted(languages) 依字母字典序排列程式語言名稱！")
-         )),
+        ("12-2-4", "範例題", "執行範例：大小寫混合 ASCII 排序", 4, ("demo_smxd",),
+         lambda g: _check_demo(lambda x: "demo_smxd" in x["top_names"], {"demo_smxd": lambda v: v == ["Apple", "Cat", "Zebra", "apple", "banana"]})),
+        ("12-2-4", "填空題", "標準 ASCII 大寫優先排序 srt_tgs", 4, ("srt_tgs",), _chk_1224_fill),
+        ("12-2-4", "練習題", "國家名稱排序與大寫開頭統計", 4, ("code_names",), _chk_1224_prac),
+        ("12-2-4", "挑戰題", "帳號清單大小寫分層排序合併", 4, ("usrs",), _chk_1224_chal),
 
-        ("12-2-2", "練習題", "raw_words 字典序排序與末位單字首字元及長度", 6, ("srt_anml",),
-         lambda g: (
-             (True, "練習題 12.2.2 單字字典序排序與末位單字特徵擷取正確！")
-             if (g.get("srt_anml") == ['ant', 'bear', 'dog', 'monkey', 'zebra']) or
-                ("sorted(raw_words)" in history_str and ("len(" in history_str or "zebra" in history_str))
-             else (False, "請將 raw_words 進行字典序升序排序，並輸出排序結果與最後一個單字的首字與長度！")
-         )),
+        ("12-2-5", "範例題", "執行範例：負號取反技巧實現逆序", 4, ("demo_cdesc",),
+         lambda g: _check_demo(lambda x: "demo_cdesc" in x["top_names"], {"demo_cdesc": lambda v: v == [99, 42, 15, 8, 3]})),
+        ("12-2-5", "填空題", "invert_sign 負號取反氣溫降序", 4, ("hot_cld",), _chk_1225_fill),
+        ("12-2-5", "練習題", "negative_key 高度降序與差距", 4, ("altitudes",), _chk_1225_prac),
+        ("12-2-5", "挑戰題", "負號取反函數排序利潤找最大虧損", 4, ("profits",), _chk_1225_chal),
 
-        ("12-2-2", "挑戰題", "逐字元 ASCII 比對驗證器找出勝負索引", 6, ("diff_found",),
-         lambda g: (
-             (True, "挑戰題 12.2.2 逐字元比對驗證器實作正確！成功定位相異字元索引！")
-             if ("wordA" in history_str and "wordB" in history_str and ("range(" in history_str or "!=" in history_str)) or
-                (g.get("diff_found") is not None)
-             else (False, "請撰寫迴圈逐字比對 wordA 與 wordB，找出首個相異字元之索引位置！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 12-2-3 考場世紀大陷阱：字串 '100' 小於 '2' 的成因與數值轉型 int 必要性 (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("12-2-3", "填空題", "文字數字轉型 cln_ns = [int(x) for x in ...] 防禦", 5, ("cln_ns",),
-         lambda g: (
-             (False, "⚠️ 偵測到 cln_ns 仍包含文字型態！踩到了文字數字字典序陷阱（'120' < '3'）！請使用 int(x) 進行轉型！")
-             if (isinstance(g.get("cln_ns"), list) and any(isinstance(x, str) for x in g.get("cln_ns", [])))
-             else (
-                 (True, "cln_ns 數值轉型防禦正確！數值由小到大排列無誤！")
-                 if (g.get("cln_ns") == [3, 9, 45, 88, 120]) or
-                    ("int(x)" in history_str and "cln_ns" in history_str)
-                 else (False, "請使用列表生成式 [int(x) for x in rawinptdt] 將文字數字轉為整數後排序！")
-             )
-         )),
-
-        ("12-2-3", "練習題", "token_list 字串轉型整數後進行由大到小降序排列", 6, ("ns122",),
-         lambda g: (
-             (False, "⚠️ 偵測到排序結果仍為字串！請務必先透過 int() 轉為整數再排序！")
-             if (isinstance(g.get("ns122"), list) and any(isinstance(x, str) for x in g.get("ns122", [])))
-             else (
-                 (True, "練習題 12.2.3 成功將字串數字轉為整數並完成降序排序！")
-                 if (g.get("ns122") == [100, 25, 12, 7, 3]) or
-                    ("int(" in history_str and "reverse=True" in history_str and ("100" in history_str or "ns122" in history_str))
-                 else (False, "請將 token_list 內項目轉型為整數，並進行由大到小（reverse=True）降序排序！")
-             )
-         )),
-
-        ("12-2-3", "挑戰題", "對比未轉型字串排序與整數排序之首位數值差距", 6, (),
-         lambda g: (
-             (True, "挑戰題 12.2.3 成功對比字串排序與數值排序之首位差距！")
-             if ("wrng_srt" in history_str and "rght_srt" in history_str) or
-                ("105" in history_str and ("dff122" in history_str or "100" in history_str or "abs(" in history_str))
-             else (False, "請分別印出 records 未轉型排序與轉型整數排序結果，並計算第 0 個位置元素差距！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 12-2-4 大小寫混合字串排序規則：大寫字母永遠排在小寫前面 (共 17 分: 5 + 6 + 6)
-        # ----------------------------------------------------------------------
-        ("12-2-4", "填空題", "標準 ASCII 排序大寫字母優先 srt_tgs = sorted(tags)", 5, ("srt_tgs",),
-         lambda g: (
-             (True, "srt_tgs 標準 ASCII 排序正確！大寫字母開頭者成功排在最前方！")
-             if (g.get("srt_tgs") == ['AI', 'Data', 'algorithm', 'python']) or
-                ("sorted(tags)" in history_str and "srt_tgs" in history_str)
-             else (False, "請以 sorted(tags) 進行標準 ASCII 排序，觀察大寫字母優先排序的特性！")
-         )),
-
-        ("12-2-4", "練習題", "code_names 排序並統計大寫開頭國家名稱個數", 6, ("uppr_cnt", "srt_nms"),
-         lambda g: (
-             (True, "練習題 12.2.4 國家名稱排序與大寫開頭個數統計正確！")
-             if (g.get("uppr_cnt") == 3 or g.get("srt_nms") == ['Canada', 'UK', 'USA', 'japan', 'taiwan']) or
-                ("sorted(code_names)" in history_str and ("isupper()" in history_str or "<= 'Z'" in history_str))
-             else (False, "請對 code_names 進行排序，並計算大寫字母開頭的國家名稱數量（'Canada', 'UK', 'USA' 共 3 個）！")
-         )),
-
-        ("12-2-4", "挑戰題", "帳號清單依大寫與小寫分層獨立排序後合併", 6, ("combined",),
-         lambda g: (
-             (True, "挑戰題 12.2.4 大小寫帳號分層排序並合併成功！")
-             if (g.get("combined") == ['Alice', 'Charlie', 'bob', 'david', 'john']) or
-                ("isupper()" in history_str and "islower()" in history_str and "sorted(" in history_str)
-             else (False, "請分別挑出大寫與小寫開頭帳號並各自排序，最後合併為大寫在前、小寫在後的名冊！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 12-2-5 負號取反技巧：利用 -x 進行降序快速切換 (共 16 分: 5 + 6 + 5)
-        # ----------------------------------------------------------------------
-        ("12-2-5", "填空題", "定義 invert_sign(t) 回傳 -t 實現氣溫降序 hot_cld", 5, ("hot_cld",),
-         lambda g: (
-             (True, "invert_sign 負號取反函數與 hot_cld 降序排列正確！")
-             if (g.get("hot_cld") == [31.0, 29.8, 24.5, 22.0, 18.2]) or
-                ("return -t" in history_str and "key=invert_sign" in history_str)
-             else (False, "請定義 invert_sign(t) 回傳 -t，並傳入 key=invert_sign 將氣溫由高到低排序！")
-         )),
-
-        ("12-2-5", "練習題", "negative_key 高度降序排序與最高次高差距", 6, ("srt_altt",),
-         lambda g: (
-             (True, "練習題 12.2.5 negative_key 高度降序排序與最高次高差距計算正確！")
-             if (g.get("srt_altt") == [4200, 3500, 2100, 1200, 800]) or
-                ("negative_key" in history_str and "altitudes" in history_str)
-             else (False, "請定義負號函式 negative_key 並配合 sorted() 將 altitudes 降序排序，計算前兩名差距！")
-         )),
-
-        ("12-2-5", "挑戰題", "利用負號取反函數排序利潤並找出最大虧損金額", 5, ("dsc_prft",),
-         lambda g: (
-             (True, "挑戰題 12.2.5 利潤降序排序與最大虧損金額確認正確！")
-             if (g.get("dsc_prft") == [4500, 2800, 1200, 0, -100, -300]) or
-                ("return -x" in history_str and "profits" in history_str and "-300" in history_str)
-             else (False, "請定義負號取反函數將 profits 降序排列，並印出虧損最多（數值最小者 -300）！")
-         )),
-
-        # ----------------------------------------------------------------------
-        # 12-2-6 字母大小寫不敏感排序初探：初探 key=str.lower (共 16 分: 5 + 6 + 5)
-        # ----------------------------------------------------------------------
-        ("12-2-6", "填空題", "key=str.lower 不加括號實現姓名大小寫不敏感排序", 5, ("srt_nms122",),
-         lambda g: (
-             (False, "⚠️ 偵測到 key=str.lower() 帶有括號！傳入 key 的必須是函數名牌，請去掉小括號改寫為 key=str.lower！")
-             if ("key=str.lower()" in history_clean or "key = str.lower()" in history_str)
-             else (
-                 (True, "srt_nms122 成功使用 key=str.lower 實現大小寫不敏感排序！")
-                 if (isinstance(g.get("srt_nms122"), list) and [x.lower() for x in g.get("srt_nms122", [])] == ['alice', 'alice', 'bob', 'charlie', 'dave']) or
-                    ("key=str.lower" in history_clean)
-                 else (False, "請使用 sorted(nms, key=str.lower) 進行大小寫不敏感排序（請勿加括號）！")
-             )
-         )),
-
-        ("12-2-6", "練習題", "城市名單大小寫不敏感升序排序與首個城市輸出", 6, ("srt_cts",),
-         lambda g: (
-             (True, "練習題 12.2.6 城市名單大小寫不敏感排序正確！首個城市為 amsterdam！")
-             if (g.get("srt_cts") == ['amsterdam', 'Berlin', 'London', 'paris', 'tokyo']) or
-                ("cities" in history_str and "str.lower" in history_str)
-             else (False, "請使用 key=str.lower 對 cities 進行大小寫不敏感排序，並輸出首個城市！")
-         )),
-
-        ("12-2-6", "挑戰題", "結合 key=str.lower 與 reverse=True 實現反向降序不分大小寫排序", 5, ("desc_words",),
-         lambda g: (
-             (True, "挑戰題 12.2.6 成功結合 key=str.lower 與 reverse=True 實現反向不分大小寫排序！")
-             if (isinstance(g.get("desc_words"), list) and [w.lower() for w in g.get("desc_words", [])] == ['zebra', 'dog', 'cat', 'bear', 'ant']) or
-                ("key=str.lower" in history_str and "reverse=True" in history_str and "vocabulary" in history_str)
-             else (False, "請結合 key=str.lower 與 reverse=True 兩個參數，產出由 Z 到 A 的反向不分大小寫單字表！")
-         ))
+        ("12-2-6", "範例題", "執行範例：key=str.lower 不分大小寫排序", 4, ("demo_cisrt",),
+         lambda g: _check_demo(lambda x: "demo_cisrt" in x["top_names"], {"demo_cisrt": lambda v: v == ["ant", "Apple", "Avocado", "banana", "Blueberry", "cat"]})),
+        ("12-2-6", "填空題", "key=str.lower 不加括號姓名排序", 4, ("srt_nms122",), _chk_1226_fill),
+        ("12-2-6", "練習題", "城市名單大小寫不敏感排序", 4, ("cities",), _chk_1226_prac),
+        ("12-2-6", "挑戰題", "key=str.lower 搭配 reverse=True 降序", 4, ("vocabulary",), _chk_1226_chal),
     ]
 
     pass_count = 0
@@ -378,13 +1171,13 @@ def auto_grade_unit_12_2(env=None):
         })
 
     if total_score >= 90:
-        badge = '🏆 完美滿分！你已經徹底識破字串字典序天坑與大小寫陷阱，具備極致敏銳的考場防禦力！'
+        badge = "🏆 傳奇大師（金牌徽章 🥇）—— 徹底識破字串字典序天坑與大小寫陷阱，排序防禦力滿點！"
     elif total_score >= 80:
-        badge = '🌟 優秀！逆序排列與數值轉型技巧掌握純熟，細心防禦即可在 APCS 考場百戰百勝！'
+        badge = "🥈 卓越冒險者（銀牌徽章 🥈）—— 降序排列與數值轉型掌握純熟，細心檢查即可滿分！"
     elif total_score >= 60:
-        badge = "👍 及格！基本字典序與 reverse 概念已建立，請特別小心文字數字 '100' < '2' 的世紀地雷！"
+        badge = "🥉 扎根學徒（銅牌徽章 🥉）—— 已建立字典序基礎，請小心 '100' < '2' 的世紀陷阱！"
     else:
-        badge = '💪 請再接再厲！建議回到上方各微階梯儲存格逐題點擊播放鍵執行代碼！'
+        badge = "🌱 潛力新星 —— 請確認上方各題目是否都已按下播放鍵 ▶ 執行作答喔！"
 
     print("=" * 72)
     print(" 📊 《PythAPCS123》單元 12-2：降序排序、字串字典序與數值轉型陷阱 —— 自動評分報告")
@@ -404,8 +1197,8 @@ def auto_grade_unit_12_2(env=None):
     print("=" * 72)
     print(" 📝 題目作答細項檢驗：")
     for lines in item_outputs:
-        for line in lines:
-            print(line)
+        for l in lines:
+            print(l)
     print("=" * 72)
 
     # 試算表姓名、學號用學生輸入原值。暱稱與 email 在本機填「本機測試」。
@@ -427,7 +1220,6 @@ def auto_grade_unit_12_2(env=None):
     # --------------------------------------------------------------------------
     # 📡 雲端後台成績記錄（Google Apps Script 試算表 Webhook）
     # 欄位拆開送出。相同成績是否寫入由 Apps Script 判斷，這裡只讀回應。
-    # 鐵律：絕不產生任何本地日誌暫存檔。
     # --------------------------------------------------------------------------
     log_data = {
         "unit": "12-2",
@@ -488,7 +1280,6 @@ def auto_grade_unit_12_2(env=None):
         print("\n💡 小技巧：若有題目顯示 ❌ 未通過，請回到上方對應題目的儲存格修改程式碼，")
         print("   並務必重新點擊該題的『▶ 播放鍵』執行，再回來執行此評分儲存格就可以刷新成績與紀錄囉！")
         print("=" * 72)
-
 
 # 執行評分
 auto_grade_unit_12_2()

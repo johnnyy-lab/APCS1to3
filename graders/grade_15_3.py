@@ -491,7 +491,26 @@ def auto_grade_unit_15_3(env=None):
 
     def _check_q153_3(g):
         """15-3-3 填空題：向左的行位移是 -1。"""
-        cell = _latest_cell(cells, lambda c: {"dr", "dc"} <= c["top_names"])
+        def _is_dir_fill_cell(c):
+            if any(n.startswith(("demo_", "sample_")) for n in c["top_names"]):
+                return False
+            if any(
+                isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "input"
+                for n in ast.walk(c["tree"])
+            ):
+                return False
+            assigned = set()
+            for stmt in c["tree"].body:
+                if isinstance(stmt, ast.Assign):
+                    for t in stmt.targets:
+                        for sub in ast.walk(t):
+                            if isinstance(sub, ast.Name):
+                                assigned.add(sub.id)
+                elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                    assigned.add(stmt.target.id)
+            return {"dr", "dc"} <= assigned
+
+        cell = _latest_cell(cells, _is_dir_fill_cell)
         if cell is None:
             return False, "請在 15.3.3 填空題（cell#14）把向左的 ___ 換成 -1，並點擊播放鍵執行！"
         ok, sb, err = _run_cell_sandbox(cell["tree"])

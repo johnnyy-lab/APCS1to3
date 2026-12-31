@@ -538,6 +538,10 @@ def auto_grade_unit_11_8(env=None):
         ok, ns, _out, err = _run_cell_sandbox(c["tree"])
         if not ok:
             return False, f"執行錯誤：{err}"
+        req_fns = ("split_words", "filter_short_words", "count_frequency", "generate_word_report")
+        missing = [k for k in req_fns if not callable(ns.get(k))]
+        if missing:
+            return False, f"尚未定義或不可呼叫函式：{', '.join(missing)}"
         ok1, r1, _o1, _e1 = _call_fn(ns["split_words"], "a bb ccc")
         ok2, r2, _o2, _e2 = _call_fn(ns["filter_short_words"], ["a", "bb", "ccc"], 2)
         ok3, r3, _o3, _e3 = _call_fn(ns["count_frequency"], ["hi", "hi", "ok"])
@@ -897,7 +901,10 @@ def auto_grade_unit_11_8(env=None):
     item_outputs = []
 
     for uid, qtype, name, pts, fn, hint, watch in test_cases:
-        ok, msg = fn()
+        try:
+            ok, msg = fn()
+        except Exception:
+            ok, msg = False, "執行檢驗時發生異常，請確認程式碼是否可正常執行"
         item_score = pts if ok else 0
         total_score += item_score
 

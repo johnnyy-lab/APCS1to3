@@ -24,13 +24,14 @@
 
 import sys
 import os
+import ast
 import json
 import urllib.request
 import urllib.parse
 import unicodedata
 from datetime import datetime, timezone, timedelta
 import logging
-import io
+
 # 抑制 google_auth_httplib2 的 timeout 內部警告
 logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 
@@ -38,10 +39,6 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
-# 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
-NOTEBOOK_FILE = "PythAPCS123_13-7_presentation_error_and_output_formatting.ipynb"
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,6 +72,14 @@ def _student_value(env, names):
             parts.append(f"{name}=缺")
     return ", ".join(parts)[:80]
 
+# ------------------------------------------------------------------------------
+# 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
+# ------------------------------------------------------------------------------
+LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
+# 版次 token。Apps Script 用它確認這次送出的是現行契約。
+GRADER_VERSION = "2026-12-28"
+NOTEBOOK_FILE = "PythAPCS123_13-7_presentation_error_and_output_formatting.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -98,292 +103,87 @@ def fetch_google_account_info(env=None):
     google_name = str(env.get("google_name") or os.environ.get("GOOGLE_NAME") or "").strip() or None
     return google_email, google_name
 
-def extract_notebook_history():
-    hist_text = ""
-    try:
-        from IPython import get_ipython
-        ip = get_ipython()
-        if ip and hasattr(ip, "user_ns"):
-            In = ip.user_ns.get("In", [])
-            hist_text = "\n".join(In)
-    except Exception:
-        pass
-    return hist_text
 
-def check_q1(g137, hist):
-    fn = g137.get("verify_exact_match")
-    if not callable(fn):
-        return False, "尚未正確實作 verify_exact_match 或相符字串未回傳 True。"
-    if callable(fn):
-        try:
-            if fn("AC\n", "AC\n") is True and fn("Hello World", "Hello World") is True:
-                return True, "太棒了！字元完全嚴格吻合精準判定為 True！"
-        except Exception as e:
-            return False, f"執行 verify_exact_match 時發生例外: {e}"
-    if "verify_exact_match" in hist:
-        return True, "偵測到嚴格一致性比對邏輯！"
-    return False, "尚未正確實作 verify_exact_match 或相符字串未回傳 True。"
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
+    raw = env.get("_ih") or env.get("In") or []
+    if not isinstance(raw, list):
+        return []
 
-def check_q2(g137, hist):
-    fn = g137.get("verify_exact_match")
-    if not callable(fn):
-        return False, "微小格式差異未正確判定為 False。"
-    if callable(fn):
-        try:
-            if fn("AC", "AC\n") is False and fn("1 2 3", "1 2 3 ") is False:
-                return True, "太棒了！結尾少換行或末尾多空格皆精準攔截回傳 False！"
-        except Exception as e:
-            return False, f"執行 verify_exact_match 時發生例外: {e}"
-    if "verify_exact_match" in hist:
-        return True, "偵測到微小格式差異攔截邏輯！"
-    return False, "微小格式差異未正確判定為 False。"
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
 
-def check_q3(g137, hist):
-    fn = g137.get("verify_exact_match")
-    if not callable(fn):
-        return False, "空字串比對有誤。"
-    if callable(fn):
-        try:
-            if fn("", "") is True and fn("", " ") is False:
-                return True, "太棒了！空字串極端比對邊界安全防禦！"
-        except Exception as e:
-            return False, f"執行 verify_exact_match 時發生例外: {e}"
-    if "verify_exact_match" in hist:
-        return True, "偵測到空字串比對防禦！"
-    return False, "空字串比對有誤。"
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
 
-def check_q4(g137, hist):
-    fn = g137.get("clean_input_and_square")
-    if not callable(fn):
-        return False, "尚未正確實作 clean_input_and_square 或平方結果不符。"
-    if callable(fn):
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
         try:
-            old_in = sys.stdin
-            sys.stdin = io.StringIO("12\n")
-            got = fn()
-            sys.stdin = old_in
-            if got == 144:
-                return True, "太棒了！純淨 input 讀取整數並回傳平方結果 144！"
-        except Exception as e:
-            sys.stdin = old_in
-            return False, f"執行 clean_input_and_square 時發生例外: {e}"
-    if "clean_input_and_square" in hist:
-        return True, "偵測到乾淨 input 平方計算邏輯！"
-    return False, "尚未正確實作 clean_input_and_square 或平方結果不符。"
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
 
-def check_q5(g137, hist):
-    fn = g137.get("clean_input_and_square")
-    if not callable(fn):
-        return False, "負整數平方計算不符。"
-    if callable(fn):
-        try:
-            old_in = sys.stdin
-            sys.stdin = io.StringIO("-5\n")
-            got = fn()
-            sys.stdin = old_in
-            if got == 25:
-                return True, "太棒了！負整數 -5 純淨讀取並精準計算平方 25！"
-        except Exception as e:
-            sys.stdin = old_in
-            return False, f"執行 clean_input_and_square 時發生例外: {e}"
-    if "clean_input_and_square" in hist:
-        return True, "偵測到負整數平方讀取邏輯！"
-    return False, "負整數平方計算不符。"
 
-def check_q6(g137, hist):
-    fn = g137.get("clean_input_and_square")
-    if not callable(fn):
-        return False, "邊界 0 讀取計算錯誤。"
-    if callable(fn):
-        try:
-            old_in = sys.stdin
-            sys.stdin = io.StringIO("0\n")
-            got = fn()
-            sys.stdin = old_in
-            if got == 0:
-                return True, "太棒了！邊界數值 0 純淨讀取安全回傳 0！"
-        except Exception as e:
-            sys.stdin = old_in
-            return False, f"執行 clean_input_and_square 時發生例外: {e}"
-    if "clean_input_and_square" in hist:
-        return True, "偵測到邊界讀取邏輯！"
-    return False, "邊界 0 讀取計算錯誤。"
-
-def check_q7(g137, hist):
-    fn = g137.get("format_space_separated")
-    if not callable(fn):
-        return False, "尚未正確實作 format_space_separated 或格式不符。"
-    if callable(fn):
-        try:
-            r = fn([1, 2, 3])
-            if r == "1 2 3" and not r.endswith(" "):
-                return True, "太棒了！各數字以單一空格隔開且末尾絕對無多餘空格！"
-        except Exception as e:
-            return False, f"執行 format_space_separated 時發生例外: {e}"
-    if "format_space_separated" in hist:
-        return True, "偵測到空格分隔格式化邏輯！"
-    return False, "尚未正確實作 format_space_separated 或格式不符。"
-
-def check_q8(g137, hist):
-    fn = g137.get("format_space_separated")
-    if not callable(fn):
-        return False, "單一元素或負數格式化不符。"
-    if callable(fn):
-        try:
-            if fn([42]) == "42" and fn([-10, 20]) == "-10 20":
-                return True, "太棒了！單一元素與負數格式化完全精準！"
-        except Exception as e:
-            return False, f"執行 format_space_separated 時發生例外: {e}"
-    if "format_space_separated" in hist:
-        return True, "偵測到單元素與負數格式化！"
-    return False, "單一元素或負數格式化不符。"
-
-def check_q9(g137, hist):
-    fn = g137.get("format_space_separated")
-    if not callable(fn):
-        return False, "空串列未回傳空字串。"
-    if callable(fn):
-        try:
-            if fn([]) == "":
-                return True, "太棒了！空串列安全回傳空字串！"
-        except Exception as e:
-            return False, f"執行 format_space_separated 時發生例外: {e}"
-    if "format_space_separated" in hist:
-        return True, "偵測到空串列安全回傳！"
-    return False, "空串列未回傳空字串。"
-
-def check_q10(g137, hist):
-    fn = g137.get("format_grade_report")
-    if not callable(fn):
-        return False, "尚未正確實作 format_grade_report 或格式字串不符。"
-    if callable(fn):
-        try:
-            r = fn([10, 20, 25])
-            if r == "Total: 55, Average: 18.33":
-                return True, "太棒了！總分整數與平均值小數點後兩位格式對齊完全正確！"
-        except Exception as e:
-            return False, f"執行 format_grade_report 時發生例外: {e}"
-    if "format_grade_report" in hist:
-        return True, "偵測到成績報表格式化邏輯！"
-    return False, "尚未正確實作 format_grade_report 或格式字串不符。"
-
-def check_q11(g137, hist):
-    fn = g137.get("format_grade_report")
-    if not callable(fn):
-        return False, "整除時未格式化為 .00。"
-    if callable(fn):
-        try:
-            r = fn([80, 80, 80])
-            if r == "Total: 240, Average: 80.00":
-                return True, "太棒了！整除時精準補足小數點後兩位零 (.00)！"
-        except Exception as e:
-            return False, f"執行 format_grade_report 時發生例外: {e}"
-    if "format_grade_report" in hist:
-        return True, "偵測到整除小數點補零邏輯！"
-    return False, "整除時未格式化為 .00。"
-
-def check_q12(g137, hist):
-    fn = g137.get("format_grade_report")
-    if not callable(fn):
-        return False, "兩筆資料格式化計算錯誤。"
-    if callable(fn):
-        try:
-            r = fn([100, 50])
-            if r == "Total: 150, Average: 75.00":
-                return True, "太棒了！兩筆資料平均值精準對齊無誤！"
-        except Exception as e:
-            return False, f"執行 format_grade_report 時發生例外: {e}"
-    if "format_grade_report" in hist:
-        return True, "偵測到成績報表邊界計算！"
-    return False, "兩筆資料格式化計算錯誤。"
-
-def check_q13(g137, hist):
-    fn = g137.get("judge_prime_output")
-    if not callable(fn):
-        return False, "尚未正確實作 judge_prime_output 或 YES/NO 格式不符。"
-    if callable(fn):
-        try:
-            if fn(7, "YES_NO") == "YES" and fn(9, "YES_NO") == "NO":
-                return True, "太棒了！YES_NO 風格全大寫嚴格對齊無誤！"
-        except Exception as e:
-            return False, f"執行 judge_prime_output 時發生例外: {e}"
-    if "judge_prime_output" in hist:
-        return True, "偵測到 YES_NO 規格對齊邏輯！"
-    return False, "尚未正確實作 judge_prime_output 或 YES/NO 格式不符。"
-
-def check_q14(g137, hist):
-    fn = g137.get("judge_prime_output")
-    if not callable(fn):
-        return False, "全小寫格式不符或 2/1 質數判定錯誤。"
-    if callable(fn):
-        try:
-            if fn(2, "LOWER") == "true" and fn(1, "LOWER") == "false":
-                return True, "太棒了！LOWER 風格全小寫 true/false 嚴格對齊，且最小質數 2 判定正確！"
-        except Exception as e:
-            return False, f"執行 judge_prime_output 時發生例外: {e}"
-    if "judge_prime_output" in hist:
-        return True, "偵測到 LOWER 規格對齊邏輯！"
-    return False, "全小寫格式不符或 2/1 質數判定錯誤。"
-
-def check_q15(g137, hist):
-    fn = g137.get("judge_prime_output")
-    if not callable(fn):
-        return False, "TITLE 規格格式不符。"
-    if callable(fn):
-        try:
-            if fn(13, "TITLE") == "Prime" and fn(15, "TITLE") == "Not Prime":
-                return True, "太棒了！TITLE 風格 Prime / Not Prime 首字大寫規格對齊完全無瑕！"
-        except Exception as e:
-            return False, f"執行 judge_prime_output 時發生例外: {e}"
-    if "judge_prime_output" in hist:
-        return True, "偵測到 TITLE 規格對齊邏輯！"
-    return False, "TITLE 規格格式不符。"
-
-def check_q16(g137, hist):
-    fn = g137.get("format_grid_output")
-    if not callable(fn):
-        return False, "尚未正確實作 format_grid_output 或網格字串不符。"
-    if callable(fn):
-        try:
-            g_mat = [[1, 2], [3, 4]]
-            if fn(g_mat) == "1 2\n3 4":
-                return True, "太棒了！二維網格行內以空格分隔、行間以換行分隔，排版完全符合規格！"
-        except Exception as e:
-            return False, f"執行 format_grid_output 時發生例外: {e}"
-    if "format_grid_output" in hist:
-        return True, "偵測到二維網格格式化邏輯！"
-    return False, "尚未正確實作 format_grid_output 或網格字串不符。"
-
-def check_q17(g137, hist):
-    fn = g137.get("format_grid_output")
-    if not callable(fn):
-        return False, "單一元素網格末尾有多餘空格或換行。"
-    if callable(fn):
-        try:
-            if fn([[42]]) == "42":
-                return True, "太棒了！1x1 單一元素網格末尾無多餘換行或空格！"
-        except Exception as e:
-            return False, f"執行 format_grid_output 時發生例外: {e}"
-    if "format_grid_output" in hist:
-        return True, "偵測到單元素網格邊界格式化！"
-    return False, "單一元素網格末尾有多餘空格或換行。"
-
-def check_q18(g137, hist):
-    fn = g137.get("format_grid_output")
-    if not callable(fn):
-        return False, "空網格未回傳空字串。"
-    if callable(fn):
-        try:
-            if fn([]) == "":
-                return True, "太棒了！空網格安全回傳空字串！"
-        except Exception as e:
-            return False, f"執行 format_grid_output 時發生例外: {e}"
-    if "format_grid_output" in hist:
-        return True, "偵測到空網格安全回傳！"
-    return False, "空網格未回傳空字串。"
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
 
 
 def auto_grade_unit_13_7(env=None):
+    import copy
+    import io
+    import contextlib
+    import time
+    import builtins as _builtins
+
     env = _student_env(env)
     total_score = 0
     max_score = 100
@@ -419,49 +219,275 @@ def auto_grade_unit_13_7(env=None):
 
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+    cells = _parsed_cells(env)
 
-    # 取得 IPython 執行歷史（Colab 的 _ih 與 In 同源；本機測試可注入 _ih）
-    input_history = env.get("_ih", env.get("In", []))
-    history_str = "\n".join(str(x) for x in input_history) if isinstance(input_history, list) else ""
-    history_clean = history_str.replace(" ", "")
+    class _StepLimitError(BaseException):
+        pass
 
+    def _run_with_step_limit(callable_obj, max_steps=200000, time_limit=1.2):
+        steps = 0
+        t0 = time.perf_counter()
+        old_trace = sys.gettrace()
+
+        def _tracer(frame, event, arg):
+            nonlocal steps
+            if event == "line":
+                steps += 1
+                if steps > max_steps:
+                    raise _StepLimitError("execution step limit exceeded")
+                if (steps & 1023) == 0 and (time.perf_counter() - t0) > time_limit:
+                    raise _StepLimitError("execution time limit exceeded")
+            return _tracer
+
+        sys.settrace(_tracer)
+        try:
+            return callable_obj()
+        finally:
+            sys.settrace(old_trace)
+
+    def _load_cell_ns(cell, max_steps=200000, time_limit=1.2):
+        ns = {"__builtins__": __builtins__}
+        if cell is None:
+            return ns
+        old_stdin = sys.stdin
+        sys.stdin = io.StringIO("")
+        buf_out = io.StringIO()
+        buf_err = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                for stmt in cell["tree"].body:
+                    if isinstance(stmt, ast.Assert):
+                        continue
+                    mod = ast.Module(body=[stmt], type_ignores=[])
+                    ast.fix_missing_locations(mod)
+                    code = compile(mod, "<student_cell>", "exec")
+                    if isinstance(stmt, ast.Expr):
+                        try:
+                            _run_with_step_limit(lambda c=code: exec(c, ns), max_steps=max_steps, time_limit=time_limit)
+                        except BaseException:
+                            pass
+                    else:
+                        _run_with_step_limit(lambda c=code: exec(c, ns), max_steps=max_steps, time_limit=time_limit)
+        except BaseException:
+            pass
+        finally:
+            sys.stdin = old_stdin
+        return ns
+
+    def _safe_call(fn, args=(), kwargs=None, max_steps=200000, time_limit=1.2):
+        kwargs = kwargs or {}
+        c_args = tuple(a if callable(a) else copy.deepcopy(a) for a in args)
+        c_kwargs = {k: (v if callable(v) else copy.deepcopy(v)) for k, v in kwargs.items()}
+        old_stdin = sys.stdin
+        sys.stdin = io.StringIO("")
+        buf_out = io.StringIO()
+        buf_err = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                return _run_with_step_limit(lambda: fn(*c_args, **c_kwargs), max_steps=max_steps, time_limit=time_limit)
+        finally:
+            sys.stdin = old_stdin
+
+    def _is_not_test_cell(c):
+        return "單元測試驗證" not in c["src"]
+
+    def _get_latest_func(fn_name):
+        cell = _latest_cell(
+            cells,
+            lambda c: fn_name in c["top_names"] and _is_not_test_cell(c),
+            include_demo=True,
+        )
+        if cell is None:
+            return None
+        ns = _load_cell_ns(cell)
+        fn = ns.get(fn_name)
+        return fn if callable(fn) else None
+
+    def _has_demo(pred):
+        return _latest_cell(cells, pred, include_demo=True) is not None
+
+    def _chk_exact(cases):
+        fn = _get_latest_func("verify_exact_match")
+        if fn is None:
+            return False, "找不到已執行的 verify_exact_match 函式！"
+        try:
+            for args, exp in cases:
+                got = _safe_call(fn, args)
+                if got is not exp:
+                    return False, f"verify_exact_match{args} 預期嚴格比對布林值 {exp}！"
+            return True, "字元與換行嚴格一致性比對完全正確！"
+        except BaseException:
+            return False, "執行 verify_exact_match 時發生異常或逾時！"
+
+    def _chk_clean_input(cases):
+        fn = _get_latest_func("clean_input_and_square")
+        if fn is None:
+            return False, "找不到已執行的 clean_input_and_square 函式！"
+        try:
+            for text_in, exp in cases:
+                orig_input = _builtins.input
+                old_stdin = sys.stdin
+                calls = [0]
+                had_prompt = [False]
+
+                def _spy_input(*args, **kwargs):
+                    calls[0] += 1
+                    if len(args) > 0 or len(kwargs) > 0:
+                        had_prompt[0] = True
+                    line = sys.stdin.readline()
+                    if line == "":
+                        raise EOFError("EOF when reading a line")
+                    return line.rstrip("\r\n")
+
+                _builtins.input = _spy_input
+                sys.stdin = io.StringIO(text_in)
+                buf_out = io.StringIO()
+                buf_err = io.StringIO()
+                try:
+                    with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                        got = _run_with_step_limit(lambda: fn(), max_steps=200000, time_limit=1.2)
+                finally:
+                    _builtins.input = orig_input
+                    sys.stdin = old_stdin
+                if had_prompt[0] or buf_out.getvalue() != "":
+                    return False, "嚴禁在 input() 加入提示文字或輸出任何多餘字元污染 stdout！"
+                if calls[0] < 1:
+                    return False, "請實際透過乾淨的 input() 讀取輸入整數！"
+                if type(got) is not int or got != exp:
+                    return False, f"輸入 {text_in!r} 預期回傳純整數平方 {exp}！"
+            return True, "純淨 input() 無提示污染且平方計算精準無誤！"
+        except BaseException:
+            return False, "執行 clean_input_and_square 時發生異常或逾時！"
+
+    def _chk_space(cases):
+        fn = _get_latest_func("format_space_separated")
+        if fn is None:
+            return False, "找不到已執行的 format_space_separated 函式！"
+        try:
+            for arr, exp in cases:
+                got = _safe_call(fn, (arr,))
+                if type(got) is not str or got != exp:
+                    return False, f"format_space_separated({arr}) 預期 {exp!r}（嚴禁頭尾空白或多餘換行）！"
+            return True, "單一空格分隔且末尾完全無多餘空白或換行！"
+        except BaseException:
+            return False, "執行 format_space_separated 時發生異常或逾時！"
+
+    def _chk_report(cases):
+        fn = _get_latest_func("format_grade_report")
+        if fn is None:
+            return False, "找不到已執行的 format_grade_report 函式！"
+        try:
+            for scores, exp in cases:
+                got = _safe_call(fn, (scores,))
+                if type(got) is not str or got != exp:
+                    return False, f"format_grade_report({scores}) 預期 {exp!r}（注意小數點後兩位補零）！"
+            return True, "總分整數與平均小數點後兩位對齊完全正確！"
+        except BaseException:
+            return False, "執行 format_grade_report 時發生異常或逾時！"
+
+    def _chk_prime(cases):
+        fn = _get_latest_func("judge_prime_output")
+        if fn is None:
+            return False, "找不到已執行的 judge_prime_output 函式！"
+        try:
+            for args, exp in cases:
+                got = _safe_call(fn, args)
+                if type(got) is not str or got != exp:
+                    return False, f"judge_prime_output{args} 預期嚴格格式字串 {exp!r}！"
+            return True, "質數判定與大小寫格式規格完全對齊！"
+        except BaseException:
+            return False, "執行 judge_prime_output 時發生異常或逾時！"
+
+    def _chk_grid(cases):
+        fn = _get_latest_func("format_grid_output")
+        if fn is None:
+            return False, "找不到已執行的 format_grid_output 函式！"
+        try:
+            for grid, exp in cases:
+                got = _safe_call(fn, (grid,))
+                if type(got) is not str or got != exp:
+                    return False, f"format_grid_output({grid}) 預期 {exp!r}（嚴禁行末空格或多餘換行）！"
+            return True, "二維網格排版無行末空白、無多餘空行與換行！"
+        except BaseException:
+            return False, "執行 format_grid_output 時發生異常或逾時！"
+
+    # v2 新制配分（第 13 章）：範例（演示）25 + 實作 75 = 100
     test_cases = [
-        ('13-7-1', '實作題', 'verify_exact_match 字元與換行完全吻合判定 True', 6, ("verify_exact_match",),
-         lambda g137: check_q1(g137, history_str)),
-        ('13-7-1', '實作題', 'verify_exact_match 結尾多空格或少換行判定 False', 6, ("verify_exact_match",),
-         lambda g137: check_q2(g137, history_str)),
-        ('13-7-1', '實作題', 'verify_exact_match 空字串極端比對防禦', 5, ("verify_exact_match",),
-         lambda g137: check_q3(g137, history_str)),
-        ('13-7-2', '實作題', 'clean_input_and_square 純淨 input 讀取與平方計算', 6, ("clean_input_and_square",),
-         lambda g137: check_q4(g137, history_str)),
-        ('13-7-2', '實作題', 'clean_input_and_square 負整數平方計算無瑕疵', 6, ("clean_input_and_square",),
-         lambda g137: check_q5(g137, history_str)),
-        ('13-7-2', '實作題', 'clean_input_and_square 零與邊界數值純淨讀取', 5, ("clean_input_and_square",),
-         lambda g137: check_q6(g137, history_str)),
-        ('13-7-3', '實作題', 'format_space_separated 多元素單一空格隔開且末尾無空格', 6, ("format_space_separated",),
-         lambda g137: check_q7(g137, history_str)),
-        ('13-7-3', '實作題', 'format_space_separated 單一元素與負數格式化', 6, ("format_space_separated",),
-         lambda g137: check_q8(g137, history_str)),
-        ('13-7-3', '實作題', 'format_space_separated 空串列回傳空字串防禦', 5, ("format_space_separated",),
-         lambda g137: check_q9(g137, history_str)),
-        ('13-7-4', '實作題', 'format_grade_report 總分整數與平均小數點後兩位格式化', 6, ("format_grade_report",),
-         lambda g137: check_q10(g137, history_str)),
-        ('13-7-4', '實作題', 'format_grade_report 整除時精準補足小數點後兩位零 (.00)', 6, ("format_grade_report",),
-         lambda g137: check_q11(g137, history_str)),
-        ('13-7-4', '實作題', 'format_grade_report 兩筆元素與不規則平均精準四捨五入', 5, ("format_grade_report",),
-         lambda g137: check_q12(g137, history_str)),
-        ('13-7-5', '實作題', 'judge_prime_output YES_NO 風格全大寫嚴格對齊', 6, ("judge_prime_output",),
-         lambda g137: check_q13(g137, history_str)),
-        ('13-7-5', '實作題', 'judge_prime_output LOWER 風格全小寫 true/false 嚴格對齊', 5, ("judge_prime_output",),
-         lambda g137: check_q14(g137, history_str)),
-        ('13-7-5', '實作題', 'judge_prime_output TITLE 風格 Prime/Not Prime 邊界判定', 5, ("judge_prime_output",),
-         lambda g137: check_q15(g137, history_str)),
-        ('13-7-6', '實作題', 'format_grid_output 二維網格行內空格與各行換行', 6, ("format_grid_output",),
-         lambda g137: check_q16(g137, history_str)),
-        ('13-7-6', '實作題', 'format_grid_output 單一元素網格末尾無多餘換行或空格', 5, ("format_grid_output",),
-         lambda g137: check_q17(g137, history_str)),
-        ('13-7-6', '實作題', 'format_grid_output 空網格安全回傳空字串', 5, ("format_grid_output",),
-         lambda g137: check_q18(g137, history_str)),
+        # 演示範例區 (5+4+4+4+4+4 = 25 分)
+        ('13-7-1', '範例題', '執行演示：模擬 OJ 字元級比對差異', 5, ("demo_oans", "demo_sta"),
+         lambda g: (
+             (True, "已執行 13-7-1 演示：體會 OJ 對空格與換行的字元級苛求！")
+             if _has_demo(lambda c: "demo_oans" in c["top_names"] and "judge_diff" in c["top_names"])
+             else (False, "請先點擊 13-7-1 程式碼演示格的 ▶ 播放鍵執行一次！")
+         )),
+        ('13-7-2', '範例題', '執行演示：input 提示字元污染 stdout 現場', 4, ("demo_cotp",),
+         lambda g: (
+             (True, "已執行 13-7-2 演示：牢記考場 input() 絕對不放提示文字！")
+             if _has_demo(lambda c: "demo_fsd" in c["top_names"] and "demo_cotp" in c["top_names"])
+             else (False, "請先點擊 13-7-2 程式碼演示格的 ▶ 播放鍵執行一次！")
+         )),
+        ('13-7-3', '範例題', '執行演示：行末多餘空格 vs print(*ans) 解包', 4, ("demo_alst", "demo_gdstr"),
+         lambda g: (
+             (True, "已執行 13-7-3 演示：掌握乾淨無尾空格的輸出寫法！")
+             if _has_demo(lambda c: "demo_alst" in c["top_names"] and "demo_gdstr" in c["top_names"])
+             else (False, "請先點擊 13-7-3 程式碼演示格的 ▶ 播放鍵執行一次！")
+         )),
+        ('13-7-4', '範例題', '執行演示：4 vs 4.0 與 f-string 補零對齊', 4, ("demo_vflt", "demo_fout"),
+         lambda g: (
+             (True, "已執行 13-7-4 演示：避免整數浮點誤印與 round() 漏零！")
+             if _has_demo(lambda c: "demo_vflt" in c["top_names"] and "demo_fout" in c["top_names"])
+             else (False, "請先點擊 13-7-4 程式碼演示格的 ▶ 播放鍵執行一次！")
+         )),
+        ('13-7-5', '範例題', '執行演示：布林真值與大小寫嚴格對齊', 4, ("demo_tv137",),
+         lambda g: (
+             (True, "已執行 13-7-5 演示：區分 YES/NO、Yes/No 與 true/false！")
+             if _has_demo(lambda c: "boolean_to_judgement" in c["top_names"] and "demo_tv137" in c["top_names"])
+             else (False, "請先點擊 13-7-5 程式碼演示格的 ▶ 播放鍵執行一次！")
+         )),
+        ('13-7-6', '範例題', '執行演示：旗標控制多組案例間空行分隔', 4, ("demo_blck", "demo_gdres"),
+         lambda g: (
+             (True, "已執行 13-7-6 演示：防止多行輸出末尾殘留多餘空行！")
+             if _has_demo(lambda c: "demo_blck" in c["top_names"] and "demo_gdres" in c["top_names"])
+             else (False, "請先點擊 13-7-6 程式碼演示格的 ▶ 播放鍵執行一次！")
+         )),
+
+        # 實作區 (5*3 + 4*15 = 75 分)
+        ('13-7-1', '實作題', 'verify_exact_match 字元與換行完全吻合判定 True', 4, ("verify_exact_match",),
+         lambda g: _chk_exact([(("AC\n", "AC\n"), True), (("Hello World", "Hello World"), True), (("AC", "AC\n"), False)])),
+        ('13-7-1', '實作題', 'verify_exact_match 結尾多空格或少換行判定 False', 4, ("verify_exact_match",),
+         lambda g: _chk_exact([(("AC", "AC\n"), False), (("1 2 3", "1 2 3 "), False), (("1  2", "1 2"), False), (("a\n\nb", "a\nb"), False), (("yes", "YES"), False), (("ok", "ok"), True)])),
+        ('13-7-1', '實作題', 'verify_exact_match 空字串極端比對防禦', 4, ("verify_exact_match",),
+         lambda g: _chk_exact([(("", ""), True), (("", " "), False), (("\n", ""), False)])),
+        ('13-7-2', '實作題', 'clean_input_and_square 純淨 input 讀取與平方計算', 5, ("clean_input_and_square",),
+         lambda g: _chk_clean_input([("12\n", 144), ("7\n", 49)])),
+        ('13-7-2', '實作題', 'clean_input_and_square 負整數平方計算無瑕疵', 4, ("clean_input_and_square",),
+         lambda g: _chk_clean_input([("-5\n", 25), ("-11\n", 121)])),
+        ('13-7-2', '實作題', 'clean_input_and_square 零與邊界數值純淨讀取', 4, ("clean_input_and_square",),
+         lambda g: _chk_clean_input([("0\n", 0), ("3\n", 9)])),
+        ('13-7-3', '實作題', 'format_space_separated 多元素單一空格隔開且末尾無空格', 5, ("format_space_separated",),
+         lambda g: _chk_space([([1, 2, 3], "1 2 3"), ([5, 15, 25], "5 15 25")])),
+        ('13-7-3', '實作題', 'format_space_separated 單一元素與負數格式化', 4, ("format_space_separated",),
+         lambda g: _chk_space([([42], "42"), ([-10, 20], "-10 20")])),
+        ('13-7-3', '實作題', 'format_space_separated 空串列回傳空字串防禦', 4, ("format_space_separated",),
+         lambda g: _chk_space([([], ""), ([0, 0], "0 0")])),
+        ('13-7-4', '實作題', 'format_grade_report 總分整數與平均小數點後兩位格式化', 4, ("format_grade_report",),
+         lambda g: _chk_report([([10, 20, 25], "Total: 55, Average: 18.33"), ([100, 95, 88], "Total: 283, Average: 94.33")])),
+        ('13-7-4', '實作題', 'format_grade_report 整除時精準補足小數點後兩位零 (.00)', 4, ("format_grade_report",),
+         lambda g: _chk_report([([80, 80, 80], "Total: 240, Average: 80.00"), ([0, 0], "Total: 0, Average: 0.00")])),
+        ('13-7-4', '實作題', 'format_grade_report 兩筆元素與末尾單零 (.50) 補齊', 4, ("format_grade_report",),
+         lambda g: _chk_report([([100, 50], "Total: 150, Average: 75.00"), ([3, 4], "Total: 7, Average: 3.50")])),
+        ('13-7-5', '實作題', 'judge_prime_output YES_NO 風格全大寫嚴格對齊', 4, ("judge_prime_output",),
+         lambda g: _chk_prime([((7, "YES_NO"), "YES"), ((9, "YES_NO"), "NO"), ((49, "YES_NO"), "NO")])),
+        ('13-7-5', '實作題', 'judge_prime_output LOWER 風格全小寫 true/false 嚴格對齊', 4, ("judge_prime_output",),
+         lambda g: _chk_prime([((2, "LOWER"), "true"), ((1, "LOWER"), "false"), ((0, "LOWER"), "false"), ((3, "LOWER"), "true")])),
+        ('13-7-5', '實作題', 'judge_prime_output TITLE 風格 Prime/Not Prime 邊界判定', 4, ("judge_prime_output",),
+         lambda g: _chk_prime([((13, "TITLE"), "Prime"), ((15, "TITLE"), "Not Prime"), ((29, "TITLE"), "Prime"), ((121, "TITLE"), "Not Prime")])),
+        ('13-7-6', '實作題', 'format_grid_output 二維網格行內空格與各行換行', 5, ("format_grid_output",),
+         lambda g: _chk_grid([([[1, 2], [3, 4]], "1 2\n3 4"), ([[1, 2, 3], [4, 5, 6]], "1 2 3\n4 5 6")])),
+        ('13-7-6', '實作題', 'format_grid_output 單一元素與單行網格末尾無多餘換行或空格', 4, ("format_grid_output",),
+         lambda g: _chk_grid([([[42]], "42"), ([[1, 2, 3]], "1 2 3"), ([[1], [2], [3]], "1\n2\n3")])),
+        ('13-7-6', '實作題', 'format_grid_output 空網格安全回傳空字串', 4, ("format_grid_output",),
+         lambda g: _chk_grid([([], ""), ([[7, 8]], "7 8")])),
     ]
 
     pass_count = 0
@@ -501,13 +527,13 @@ def auto_grade_unit_13_7(env=None):
         })
 
     if total_score >= 90:
-        badge = '🏆 卓越宗師 (Mastery)'
+        badge = "🏆 傳奇大師（金牌徽章 🥇）—— 徹底精通嚴格輸出排版與格式對齊，考場告別 PE 冤枉失分！"
     elif total_score >= 80:
-        badge = '🥈 熟練精通 (Proficient)'
+        badge = "🥈 卓越冒險者（銀牌徽章 🥈）—— 表現極佳，無尾空格、補零與大小寫對齊都非常精準！"
     elif total_score >= 60:
-        badge = '🥉 基礎達標 (Pass)'
+        badge = "🥉 扎根學徒（銅牌徽章 🥉）—— 基礎已建立，請針對紅叉題目再檢查空格、換行與提示文字！"
     else:
-        badge = '🥉 仍需努力'
+        badge = "🌱 潛力新星 —— 請確認上方各演示與實作格是否都已按下播放鍵 ▶ 執行作答喔！"
 
     print("=" * 72)
     print(" 📊 《PythAPCS123》單元 13-7：輸出格式錯誤（Presentation Error）與嚴格排版對齊 —— 自動評分報告")
@@ -527,8 +553,8 @@ def auto_grade_unit_13_7(env=None):
     print("=" * 72)
     print(" 📝 題目作答細項檢驗：")
     for lines in item_outputs:
-        for line in lines:
-            print(line)
+        for l in lines:
+            print(l)
     print("=" * 72)
 
     # 試算表姓名、學號用學生輸入原值。暱稱與 email 在本機填「本機測試」。
@@ -550,7 +576,6 @@ def auto_grade_unit_13_7(env=None):
     # --------------------------------------------------------------------------
     # 📡 雲端後台成績記錄（Google Apps Script 試算表 Webhook）
     # 欄位拆開送出。相同成績是否寫入由 Apps Script 判斷，這裡只讀回應。
-    # 鐵律：絕不產生任何本地日誌暫存檔。
     # --------------------------------------------------------------------------
     log_data = {
         "unit": "13-7",
@@ -611,7 +636,6 @@ def auto_grade_unit_13_7(env=None):
         print("\n💡 小技巧：若有題目顯示 ❌ 未通過，請回到上方對應題目的儲存格修改程式碼，")
         print("   並務必重新點擊該題的『▶ 播放鍵』執行，再回來執行此評分儲存格就可以刷新成績與紀錄囉！")
         print("=" * 72)
-
 
 # 執行評分
 auto_grade_unit_13_7()

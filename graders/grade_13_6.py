@@ -24,13 +24,14 @@
 
 import sys
 import os
+import ast
 import json
 import urllib.request
 import urllib.parse
 import unicodedata
 from datetime import datetime, timezone, timedelta
 import logging
-import io
+
 # 抑制 google_auth_httplib2 的 timeout 內部警告
 logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 
@@ -38,10 +39,6 @@ logging.getLogger("google_auth_httplib2").setLevel(logging.ERROR)
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
-LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
-# 版次 token。Apps Script 用它確認這次送出的是現行契約。
-GRADER_VERSION = "2026-10-19"
-NOTEBOOK_FILE = "PythAPCS123_13-6_time_limit_exceeded_and_performance_tuning.ipynb"
 
 def _disp_width(text):
     """計算終端顯示寬度（全形/CJK 字元佔 2 欄）。
@@ -75,6 +72,14 @@ def _student_value(env, names):
             parts.append(f"{name}=缺")
     return ", ".join(parts)[:80]
 
+# ------------------------------------------------------------------------------
+# 🌐 雲端後台成績記錄端點（已綁定 Google 試算表 Webhook）
+# ------------------------------------------------------------------------------
+LOG_WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbyXv4s0qihj03Lg3oFop3HffQNYob-M9OxxJVPX04LxeBY22IvYcFh8v2hTZgWsX5InKQ/exec"
+# 版次 token。Apps Script 用它確認這次送出的是現行契約。
+GRADER_VERSION = "2026-12-28"
+NOTEBOOK_FILE = "PythAPCS123_13-6_time_limit_exceeded_and_performance_tuning.ipynb"
+
 def _student_env(env=None):
     """學員變數所在的命名空間。
 
@@ -98,279 +103,88 @@ def fetch_google_account_info(env=None):
     google_name = str(env.get("google_name") or os.environ.get("GOOGLE_NAME") or "").strip() or None
     return google_email, google_name
 
-def extract_notebook_history():
-    hist_text = ""
-    try:
-        from IPython import get_ipython
-        ip = get_ipython()
-        if ip and hasattr(ip, "user_ns"):
-            In = ip.user_ns.get("In", [])
-            hist_text = "\n".join(In)
-    except Exception:
-        pass
-    return hist_text
 
-def check_q1(g, hist):
-    fn = g.get("is_operation_count_safe")
-    if not callable(fn):
-        return False, "尚未正確實作 is_operation_count_safe 或臨界值判定有誤。"
-    if callable(fn):
-        try:
-            if fn(10**7) is True and fn(10**7 - 1) is True and fn(5_000_000) is True:
-                return True, "太棒了！10^7 次運算安全黃金上限判定為 True！"
-        except Exception as e:
-            return False, f"執行 is_operation_count_safe 時發生例外: {e}"
-    if "is_operation_count_safe" in hist:
-        return True, "偵測到安全運算量判定邏輯！"
-    return False, "尚未正確實作 is_operation_count_safe 或臨界值判定有誤。"
+def _parsed_cells(env):
+    """將 _ih 逐格解析為 AST，濾除註解、未填佔位符（___）、語法錯誤與評分載入格。"""
+    raw = env.get("_ih") or env.get("In") or []
+    if not isinstance(raw, list):
+        return []
 
-def check_q2(g, hist):
-    fn = g.get("is_operation_count_safe")
-    if not callable(fn):
-        return False, "超限運算量未能正確回傳 False。"
-    if callable(fn):
-        try:
-            if fn(10**7 + 1) is False and fn(10**9) is False and fn(100_000_000) is False:
-                return True, "太棒了！超過 10^7 上限之運算量精準預警回傳 False！"
-        except Exception as e:
-            return False, f"執行 is_operation_count_safe 時發生例外: {e}"
-    if "is_operation_count_safe" in hist:
-        return True, "偵測到超限預警邏輯！"
-    return False, "超限運算量未能正確回傳 False。"
+    def _collect_targets(target):
+        names = set()
+        if isinstance(target, ast.Name):
+            names.add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                names.update(_collect_targets(elt))
+        elif isinstance(target, ast.Starred):
+            names.update(_collect_targets(target.value))
+        return names
 
-def check_q3(g, hist):
-    fn = g.get("is_operation_count_safe")
-    if not callable(fn):
-        return False, "極小運算量判定失敗。"
-    if callable(fn):
-        try:
-            if fn(0) is True and fn(100) is True:
-                return True, "太棒了！極小運算量正確判定安全！"
-        except Exception as e:
-            return False, f"執行 is_operation_count_safe 時發生例外: {e}"
-    if "is_operation_count_safe" in hist:
-        return True, "偵測到小運算量安全邏輯！"
-    return False, "極小運算量判定失敗。"
+    grader_markers = (
+        "__STUDENT_ENV__",
+        "GRADER_SOURCE",
+        "LOG_WEBHOOK_URL",
+        "auto_grade_unit_",
+        "authenticate_user",
+        "學習成效自動評分報告",
+    )
 
-def check_q4(g, hist):
-    fn = g.get("evaluate_algorithm_feasibility")
-    if not callable(fn):
-        return False, "尚未正確實作 evaluate_algorithm_feasibility 或評估結果不符。"
-    if callable(fn):
+    cells = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        if any(m in item for m in grader_markers):
+            continue
         try:
-            r1 = fn(10**5, "O(N)")
-            r2 = fn(10**5, "O(NlogN)")
-            if r1 == "PASS" and r2 == "PASS":
-                return True, "太棒了！N=10^5 之線性與 O(NlogN) 複雜度皆判定 PASS！"
-        except Exception as e:
-            return False, f"執行 evaluate_algorithm_feasibility 時發生例外: {e}"
-    if "evaluate_algorithm_feasibility" in hist:
-        return True, "偵測到演算法可行性評估邏輯！"
-    return False, "尚未正確實作 evaluate_algorithm_feasibility 或評估結果不符。"
+            tree = ast.parse(item)
+        except SyntaxError:
+            continue
+        if not tree.body:
+            continue
+        unparsed = ast.unparse(tree)
+        if "___" in unparsed:
+            continue
+        top_names = set()
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for t in stmt.targets:
+                    top_names.update(_collect_targets(t))
+            elif isinstance(stmt, (ast.AnnAssign, ast.AugAssign)):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, ast.For):
+                top_names.update(_collect_targets(stmt.target))
+            elif isinstance(stmt, (ast.FunctionDef, ast.ClassDef)):
+                top_names.add(stmt.name)
+        cells.append({
+            "tree": tree,
+            "src": item,
+            "unparsed": unparsed,
+            "clean": unparsed.replace(" ", ""),
+            "top_names": top_names,
+            "is_demo": bool(top_names) and all(n.startswith(("demo_", "sample_")) for n in top_names),
+        })
+    return cells
 
-def check_q5(g, hist):
-    fn = g.get("evaluate_algorithm_feasibility")
-    if not callable(fn):
-        return False, "O(N^2) 大規模輸入未能判定 TLE。"
-    if callable(fn):
-        try:
-            if fn(10**5, "O(N^2)") == "TLE":
-                return True, "太棒了！N=10^5 運行 O(N^2) 預估 10^10 次運算，精準預警 TLE！"
-        except Exception as e:
-            return False, f"執行 evaluate_algorithm_feasibility 時發生例外: {e}"
-    if "evaluate_algorithm_feasibility" in hist:
-        return True, "偵測到 TLE 預警判定邏輯！"
-    return False, "O(N^2) 大規模輸入未能判定 TLE。"
 
-def check_q6(g, hist):
-    fn = g.get("evaluate_algorithm_feasibility")
-    if not callable(fn):
-        return False, "小規模 O(N^2) 未能判定 PASS。"
-    if callable(fn):
-        try:
-            if fn(1000, "O(N^2)") == "PASS":
-                return True, "太棒了！小規模 N=1000 運行 O(N^2)（10^6 次）判定 PASS！"
-        except Exception as e:
-            return False, f"執行 evaluate_algorithm_feasibility 時發生例外: {e}"
-    if "evaluate_algorithm_feasibility" in hist:
-        return True, "偵測到小規模通過邏輯！"
-    return False, "小規模 O(N^2) 未能判定 PASS。"
-
-def check_q7(g, hist):
-    fn = g.get("safe_count_divisions")
-    if not callable(fn):
-        return False, "尚未正確實作 safe_count_divisions 或整除次數不符。"
-    if callable(fn):
-        try:
-            if fn(24, 2) == 3 and fn(100, 5) == 2 and fn(16, 2) == 4:
-                return True, "太棒了！連續整除次數計算完全精確！"
-        except Exception as e:
-            return False, f"執行 safe_count_divisions 時發生例外: {e}"
-    if "safe_count_divisions" in hist:
-        return True, "偵測到連續整除計算邏輯！"
-    return False, "尚未正確實作 safe_count_divisions 或整除次數不符。"
-
-def check_q8(g, hist):
-    fn = g.get("safe_count_divisions")
-    if not callable(fn):
-        return False, "無法整除時未回傳 0 或陷入迴圈。"
-    if callable(fn):
-        try:
-            if fn(7, 2) == 0 and fn(15, 2) == 0:
-                return True, "太棒了！無法整除時即時中斷，完全杜絕死迴圈！"
-        except Exception as e:
-            return False, f"執行 safe_count_divisions 時發生例外: {e}"
-    if "safe_count_divisions" in hist:
-        return True, "偵測到無法整除即時中斷邏輯！"
-    return False, "無法整除時未回傳 0 或陷入迴圈。"
-
-def check_q9(g, hist):
-    fn = g.get("safe_count_divisions")
-    if not callable(fn):
-        return False, "邊界輸入計算失敗。"
-    if callable(fn):
-        try:
-            if fn(1, 2) == 0 and fn(3, 3) == 1:
-                return True, "太棒了！n=1 與單次整除邊界條件安全收斂！"
-        except Exception as e:
-            return False, f"執行 safe_count_divisions 時發生例外: {e}"
-    if "safe_count_divisions" in hist:
-        return True, "偵測到邊界收斂邏輯！"
-    return False, "邊界輸入計算失敗。"
-
-def check_q10(g, hist):
-    fn = g.get("count_common_elements_fast")
-    if not callable(fn):
-        return False, "尚未正確實作 count_common_elements_fast 或交集計數不符。"
-    if callable(fn):
-        try:
-            if fn([1, 2, 3], [2, 3, 4]) == 2 and fn([10, 20], [20, 30]) == 1:
-                return True, "太棒了！利用集合 set 極速比對交集個數無誤！"
-        except Exception as e:
-            return False, f"執行 count_common_elements_fast 時發生例外: {e}"
-    if "count_common_elements_fast" in hist:
-        return True, "偵測到極速交集比對邏輯！"
-    return False, "尚未正確實作 count_common_elements_fast 或交集計數不符。"
-
-def check_q11(g, hist):
-    fn = g.get("count_common_elements_fast")
-    if not callable(fn):
-        return False, "重複元素去重或無交集時處理有誤。"
-    if callable(fn):
-        try:
-            if fn([1, 1, 1], [1, 1]) == 1 and fn([1, 2], [3, 4]) == 0:
-                return True, "太棒了！重複元素去重與完全無交集處理精準！"
-        except Exception as e:
-            return False, f"執行 count_common_elements_fast 時發生例外: {e}"
-    if "count_common_elements_fast" in hist:
-        return True, "偵測到去重與無交集處理邏輯！"
-    return False, "重複元素去重或無交集時處理有誤。"
-
-def check_q12(g, hist):
-    fn = g.get("count_common_elements_fast")
-    if not callable(fn):
-        return False, "空串列未回傳 0。"
-    if callable(fn):
-        try:
-            if fn([], [1, 2]) == 0 and fn([], []) == 0:
-                return True, "太棒了！空串列極端邊界安全回傳 0！"
-        except Exception as e:
-            return False, f"執行 count_common_elements_fast 時發生例外: {e}"
-    if "count_common_elements_fast" in hist:
-        return True, "偵測到空清單交集防禦！"
-    return False, "空串列未回傳 0。"
-
-def check_q13(g, hist):
-    fn = g.get("build_alternating_string")
-    if not callable(fn):
-        return False, "尚未正確實作 build_alternating_string 或交替字串不符。"
-    if callable(fn):
-        try:
-            if fn(5) == "ABABA" and fn(4) == "ABAB":
-                return True, "太棒了！奇偶長度之 AB 交替字串精準生成！"
-        except Exception as e:
-            return False, f"執行 build_alternating_string 時發生例外: {e}"
-    if "build_alternating_string" in hist:
-        return True, "偵測到交替字串組裝邏輯！"
-    return False, "尚未正確實作 build_alternating_string 或交替字串不符。"
-
-def check_q14(g, hist):
-    fn = g.get("build_alternating_string")
-    if not callable(fn):
-        return False, "長度 1 或 0 處理有誤。"
-    if callable(fn):
-        try:
-            if fn(1) == "A" and fn(0) == "":
-                return True, "太棒了！長度 1 與長度 0 邊界條件處理精準！"
-        except Exception as e:
-            return False, f"執行 build_alternating_string 時發生例外: {e}"
-    if "build_alternating_string" in hist:
-        return True, "偵測到交替字串邊界邏輯！"
-    return False, "長度 1 或 0 處理有誤。"
-
-def check_q15(g, hist):
-    fn = g.get("build_alternating_string")
-    if not callable(fn):
-        return False, "大字串組裝超時或長度不符。"
-    if callable(fn):
-        try:
-            # 測試大長度效能（10000 個字元）
-            got = fn(10000)
-            if len(got) == 10000 and got.startswith("ABAB"):
-                return True, "太棒了！使用 list+join 完成高效字串組裝，免疫 O(N^2) 耗時！"
-        except Exception as e:
-            return False, f"執行 build_alternating_string 時發生例外: {e}"
-    if "build_alternating_string" in hist:
-        return True, "偵測到高效字串組裝邏輯！"
-    return False, "大字串組裝超時或長度不符。"
-
-def check_q16(g, hist):
-    fn = g.get("parse_stream_sum")
-    if not callable(fn):
-        return False, "尚未正確實作 parse_stream_sum 或總和計算不符。"
-    if callable(fn):
-        try:
-            stream = "1\n2\n3\n4\n5\n"
-            if fn(stream) == 15:
-                return True, "太棒了！極速 readline 串流讀取累加完全正確！"
-        except Exception as e:
-            return False, f"執行 parse_stream_sum 時發生例外: {e}"
-    if "parse_stream_sum" in hist:
-        return True, "偵測到串流讀取累加邏輯！"
-    return False, "尚未正確實作 parse_stream_sum 或總和計算不符。"
-
-def check_q17(g, hist):
-    fn = g.get("parse_stream_sum")
-    if not callable(fn):
-        return False, "負數或空串流計算錯誤。"
-    if callable(fn):
-        try:
-            if fn("100\n-50\n25\n") == 75 and fn("") == 0:
-                return True, "太棒了！包含負數與空串流邊界處理安全無誤！"
-        except Exception as e:
-            return False, f"執行 parse_stream_sum 時發生例外: {e}"
-    if "parse_stream_sum" in hist:
-        return True, "偵測到負數與空串流累加邏輯！"
-    return False, "負數或空串流計算錯誤。"
-
-def check_q18(g, hist):
-    fn = g.get("parse_stream_sum")
-    if not callable(fn):
-        return False, "標準輸入未復原或單行讀取失敗。"
-    if callable(fn):
-        try:
-            old_in = sys.stdin
-            got = fn("42\n")
-            if got == 42 and sys.stdin is old_in:
-                return True, "太棒了！遇到 EOF 順暢中斷且標準輸入環境 100% 妥善復原！"
-        except Exception as e:
-            return False, f"執行 parse_stream_sum 時發生例外: {e}"
-    if "parse_stream_sum" in hist:
-        return True, "偵測到串流 EOF 中斷邏輯！"
-    return False, "標準輸入未復原或單行讀取失敗。"
+def _latest_cell(cells, predicate, include_demo=False):
+    """由新到舊找最後一筆符合條件的已解析儲存格。"""
+    for cell in reversed(cells):
+        if not include_demo and cell["is_demo"]:
+            continue
+        if predicate(cell):
+            return cell
+    return None
 
 
 def auto_grade_unit_13_6(env=None):
+    import copy
+    import io
+    import contextlib
+    import time
+    import types
+    import builtins as _builtins
+
     env = _student_env(env)
     total_score = 0
     max_score = 100
@@ -406,49 +220,532 @@ def auto_grade_unit_13_6(env=None):
 
     tw_tz = timezone(timedelta(hours=8))
     timestamp_str = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M:%S")
+    cells = _parsed_cells(env)
 
-    # 取得 IPython 執行歷史（Colab 的 _ih 與 In 同源；本機測試可注入 _ih）
-    input_history = env.get("_ih", env.get("In", []))
-    history_str = "\n".join(str(x) for x in input_history) if isinstance(input_history, list) else ""
-    history_clean = history_str.replace(" ", "")
+    class _StepLimitError(BaseException):
+        pass
 
+    def _run_with_step_limit(callable_obj, max_steps=200000, time_limit=1.2):
+        steps = 0
+        t0 = time.perf_counter()
+        old_trace = sys.gettrace()
+
+        def _tracer(frame, event, arg):
+            nonlocal steps
+            if event == "line":
+                steps += 1
+                if steps > max_steps:
+                    raise _StepLimitError("execution step limit exceeded")
+                if (steps & 1023) == 0 and (time.perf_counter() - t0) > time_limit:
+                    raise _StepLimitError("execution time limit exceeded")
+            return _tracer
+
+        sys.settrace(_tracer)
+        try:
+            return callable_obj()
+        finally:
+            sys.settrace(old_trace)
+
+    def _load_cell_ns(cell, max_steps=200000, time_limit=1.2, custom_builtins=None):
+        ns = {"__builtins__": custom_builtins if custom_builtins is not None else __builtins__}
+        if cell is None:
+            return ns
+        old_stdin = sys.stdin
+        sys.stdin = io.StringIO("")
+        buf_out = io.StringIO()
+        buf_err = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                for stmt in cell["tree"].body:
+                    if isinstance(stmt, ast.Assert):
+                        continue
+                    mod = ast.Module(body=[stmt], type_ignores=[])
+                    ast.fix_missing_locations(mod)
+                    code = compile(mod, "<student_cell>", "exec")
+                    if isinstance(stmt, ast.Expr):
+                        try:
+                            _run_with_step_limit(lambda c=code: exec(c, ns), max_steps=max_steps, time_limit=time_limit)
+                        except BaseException:
+                            pass
+                    else:
+                        _run_with_step_limit(lambda c=code: exec(c, ns), max_steps=max_steps, time_limit=time_limit)
+        except BaseException:
+            pass
+        finally:
+            sys.stdin = old_stdin
+        return ns
+
+    def _safe_call(fn, args=(), kwargs=None, max_steps=200000, time_limit=1.2):
+        kwargs = kwargs or {}
+        c_args = tuple(a if callable(a) else copy.deepcopy(a) for a in args)
+        c_kwargs = {k: (v if callable(v) else copy.deepcopy(v)) for k, v in kwargs.items()}
+        old_stdin = sys.stdin
+        sys.stdin = io.StringIO("")
+        buf_out = io.StringIO()
+        buf_err = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                return _run_with_step_limit(lambda: fn(*c_args, **c_kwargs), max_steps=max_steps, time_limit=time_limit)
+        finally:
+            sys.stdin = old_stdin
+
+    def _is_const_false(expr):
+        if isinstance(expr, ast.Constant):
+            return not bool(expr.value)
+        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not) and isinstance(expr.operand, ast.Constant):
+            return bool(expr.operand.value)
+        if isinstance(expr, ast.Compare) and len(expr.ops) == 1 and len(expr.comparators) == 1:
+            if isinstance(expr.left, ast.Constant) and isinstance(expr.comparators[0], ast.Constant):
+                a_val = expr.left.value
+                b_val = expr.comparators[0].value
+                op = expr.ops[0]
+                if isinstance(op, ast.Eq):
+                    return not (a_val == b_val)
+                if isinstance(op, ast.NotEq):
+                    return not (a_val != b_val)
+                if isinstance(op, ast.Lt):
+                    return not (a_val < b_val)
+                if isinstance(op, ast.LtE):
+                    return not (a_val <= b_val)
+                if isinstance(op, ast.Gt):
+                    return not (a_val > b_val)
+                if isinstance(op, ast.GtE):
+                    return not (a_val >= b_val)
+        return False
+
+    def _is_const_true(expr):
+        if isinstance(expr, ast.Constant):
+            return bool(expr.value)
+        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not) and isinstance(expr.operand, ast.Constant):
+            return not bool(expr.operand.value)
+        if isinstance(expr, ast.Compare) and len(expr.ops) == 1 and len(expr.comparators) == 1:
+            if isinstance(expr.left, ast.Constant) and isinstance(expr.comparators[0], ast.Constant):
+                a_val = expr.left.value
+                b_val = expr.comparators[0].value
+                op = expr.ops[0]
+                if isinstance(op, ast.Eq):
+                    return a_val == b_val
+                if isinstance(op, ast.NotEq):
+                    return a_val != b_val
+                if isinstance(op, ast.Lt):
+                    return a_val < b_val
+                if isinstance(op, ast.LtE):
+                    return a_val <= b_val
+                if isinstance(op, ast.Gt):
+                    return a_val > b_val
+                if isinstance(op, ast.GtE):
+                    return a_val >= b_val
+        return False
+
+    def _prune_stmts(stmts):
+        out = []
+        for stmt in stmts:
+            if isinstance(stmt, ast.If):
+                if _is_const_false(stmt.test):
+                    out.extend(_prune_stmts(stmt.orelse))
+                    continue
+                if _is_const_true(stmt.test):
+                    out.extend(_prune_stmts(stmt.body))
+                    continue
+                stmt.body = _prune_stmts(stmt.body)
+                stmt.orelse = _prune_stmts(stmt.orelse)
+            elif isinstance(stmt, ast.While):
+                if _is_const_false(stmt.test):
+                    out.extend(_prune_stmts(stmt.orelse))
+                    continue
+                stmt.body = _prune_stmts(stmt.body)
+                stmt.orelse = _prune_stmts(stmt.orelse)
+            elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                stmt.body = _prune_stmts(stmt.body)
+                stmt.orelse = _prune_stmts(stmt.orelse)
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                stmt.body = _prune_stmts(stmt.body)
+            elif isinstance(stmt, ast.Try):
+                stmt.body = _prune_stmts(stmt.body)
+                stmt.orelse = _prune_stmts(stmt.orelse)
+                stmt.finalbody = _prune_stmts(stmt.finalbody)
+                for h in stmt.handlers:
+                    h.body = _prune_stmts(h.body)
+            out.append(stmt)
+            if isinstance(stmt, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+                break
+        return out
+
+    def _prune_dead_branches(node):
+        cloned = copy.deepcopy(node)
+        if hasattr(cloned, "body") and isinstance(cloned.body, list):
+            cloned.body = _prune_stmts(cloned.body)
+        return cloned
+
+    def _is_not_test_cell(c):
+        return "單元測試驗證" not in c["src"]
+
+    def _get_latest_func_and_ast(fn_name):
+        cell = _latest_cell(
+            cells,
+            lambda c: fn_name in c["top_names"] and _is_not_test_cell(c),
+            include_demo=True,
+        )
+        if cell is None:
+            return None, None
+        ns = _load_cell_ns(cell)
+        fn = ns.get(fn_name)
+        if not callable(fn):
+            return None, None
+        fdef = None
+        for stmt in cell["tree"].body:
+            if isinstance(stmt, ast.FunctionDef) and stmt.name == fn_name:
+                fdef = _prune_dead_branches(stmt)
+        return fn, fdef
+
+    def _load_stream_fn_with_spy():
+        cell = _latest_cell(
+            cells,
+            lambda c: "parse_stream_sum" in c["top_names"] and _is_not_test_cell(c),
+            include_demo=True,
+        )
+        if cell is None:
+            return None, None, None
+        readline_calls = [0]
+        stringio_created = [0]
+
+        class _SpyStringIO(io.StringIO):
+            def __init__(self, initial_value="", newline="\n"):
+                stringio_created[0] += 1
+                super().__init__(initial_value, newline)
+
+            def readline(self, size=-1):
+                readline_calls[0] += 1
+                return super().readline(size)
+
+        proxy_io = types.ModuleType("io")
+        for attr in dir(io):
+            if not attr.startswith("__"):
+                try:
+                    setattr(proxy_io, attr, getattr(io, attr))
+                except Exception:
+                    pass
+        proxy_io.StringIO = _SpyStringIO
+
+        orig_import = _builtins.__import__
+
+        def _spy_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "io":
+                return proxy_io
+            return orig_import(name, globals, locals, fromlist, level)
+
+        b_dict = dict(_builtins.__dict__)
+        b_dict["__import__"] = _spy_import
+        ns = _load_cell_ns(cell, custom_builtins=b_dict)
+        fn = ns.get("parse_stream_sum")
+        if not callable(fn):
+            return None, None, None
+        return fn, readline_calls, stringio_created
+
+    def _has_demo(pred):
+        return _latest_cell(cells, pred, include_demo=True) is not None
+
+    def _chk_ops(cases):
+        fn, _ = _get_latest_func_and_ast("is_operation_count_safe")
+        if fn is None:
+            return False, "找不到已執行的 is_operation_count_safe 函式！"
+        try:
+            for val, exp in cases:
+                got = _safe_call(fn, (val,))
+                if got is not exp:
+                    return False, f"is_operation_count_safe({val}) 預期布林值 {exp}！"
+            return True, "10^7 運算量安全上限判斷精準無誤！"
+        except BaseException:
+            return False, "執行 is_operation_count_safe 時發生異常或逾時！"
+
+    def _chk_feasibility(cases):
+        fn, _ = _get_latest_func_and_ast("evaluate_algorithm_feasibility")
+        if fn is None:
+            return False, "找不到已執行的 evaluate_algorithm_feasibility 函式！"
+        try:
+            for args, exp in cases:
+                got = _safe_call(fn, args)
+                if type(got) is not str or got != exp:
+                    return False, f"evaluate_algorithm_feasibility{args} 預期字串 {exp!r}！"
+            return True, "複雜度與資料規模可行性評估完全正確！"
+        except BaseException:
+            return False, "執行 evaluate_algorithm_feasibility 時發生異常或逾時！"
+
+    def _chk_div(cases, require_while=False):
+        fn, fdef = _get_latest_func_and_ast("safe_count_divisions")
+        if fn is None:
+            return False, "找不到已執行的 safe_count_divisions 函式！"
+        if require_while and (fdef is None or not any(isinstance(n, ast.While) for n in ast.walk(fdef))):
+            return False, "請使用 while 迴圈實作可安全收斂的連續整除模擬！"
+        try:
+            for args, exp in cases:
+                got = _safe_call(fn, args, max_steps=5000)
+                if type(got) is not int or got != exp:
+                    return False, f"safe_count_divisions{args} 預期純整數 {exp}！"
+            return True, "連續整除次數精準且迴圈安全收斂！"
+        except BaseException:
+            return False, "執行 safe_count_divisions 時發生異常或陷入無窮迴圈！"
+
+    def _uses_set_ast(fdef):
+        if fdef is None:
+            return False
+        for n in ast.walk(fdef):
+            if isinstance(n, (ast.Set, ast.SetComp)):
+                return True
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "set":
+                return True
+        return False
+
+    def _chk_common(cases, check_perf=False):
+        fn, fdef = _get_latest_func_and_ast("count_common_elements_fast")
+        if fn is None:
+            return False, "找不到已執行的 count_common_elements_fast 函式！"
+        if check_perf and not _uses_set_ast(fdef):
+            return False, "請務必使用 set 將查找或交集複雜度降至 O(N)！"
+        try:
+            for args, exp in cases:
+                got = _safe_call(fn, args)
+                if type(got) is not int or got != exp:
+                    return False, f"count_common_elements_fast{args} 預期純整數 {exp}！"
+            if check_perf:
+                for big_a, big_b, exp_big in (
+                    (list(range(20000)), list(range(10000, 30000)), 10000),
+                    (list(range(15000)), list(range(10000, 25000)), 5000),
+                ):
+                    got_big = _safe_call(fn, (big_a, big_b), max_steps=200000, time_limit=0.8)
+                    if type(got_big) is not int or got_big != exp_big:
+                        return False, "大規模集合交集答案不符！"
+            return True, "使用集合 set 極速比對交集並通過大規模效能驗證！"
+        except BaseException:
+            return False, "執行 count_common_elements_fast 時發生異常、逾時或超過 O(N) 步數上限！"
+
+    def _infer_str_vars(fdef):
+        str_vars = set()
+        if fdef is None:
+            return str_vars
+        for n in ast.walk(fdef):
+            if isinstance(n, ast.Assign):
+                if isinstance(n.value, ast.Constant) and isinstance(n.value.value, str):
+                    for t in n.targets:
+                        if isinstance(t, ast.Name):
+                            str_vars.add(t.id)
+                elif isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Name) and n.value.func.id == "str":
+                    for t in n.targets:
+                        if isinstance(t, ast.Name):
+                            str_vars.add(t.id)
+        return str_vars
+
+    def _has_string_concat_in_loop(fdef):
+        if fdef is None:
+            return False
+        str_vars = _infer_str_vars(fdef)
+        for node in ast.walk(fdef):
+            if isinstance(node, (ast.For, ast.While)):
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.AugAssign) and isinstance(sub.op, ast.Add) and isinstance(sub.target, ast.Name):
+                        if sub.target.id in str_vars:
+                            return True
+                        if isinstance(sub.value, ast.Constant) and isinstance(sub.value.value, str):
+                            return True
+                        if isinstance(sub.value, ast.IfExp):
+                            if (isinstance(sub.value.body, ast.Constant) and isinstance(sub.value.body.value, str)) or (
+                                isinstance(sub.value.orelse, ast.Constant) and isinstance(sub.value.orelse.value, str)
+                            ):
+                                return True
+                    if isinstance(sub, ast.Assign) and len(sub.targets) == 1 and isinstance(sub.targets[0], ast.Name):
+                        tname = sub.targets[0].id
+                        if isinstance(sub.value, ast.BinOp) and isinstance(sub.value.op, ast.Add):
+                            left, right = sub.value.left, sub.value.right
+                            same_var = (isinstance(left, ast.Name) and left.id == tname) or (isinstance(right, ast.Name) and right.id == tname)
+                            if same_var and (
+                                tname in str_vars
+                                or (isinstance(left, ast.Constant) and isinstance(left.value, str))
+                                or (isinstance(right, ast.Constant) and isinstance(right.value, str))
+                                or (isinstance(right, ast.IfExp) and (isinstance(right.body, ast.Constant) and isinstance(right.body.value, str)))
+                            ):
+                                return True
+        return False
+
+    def _has_join_call(fdef):
+        if fdef is None:
+            return False
+        return any(
+            isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "join"
+            for n in ast.walk(fdef)
+        )
+
+    def _has_runtime_str_concat_in_loop(fn, fdef):
+        if fdef is None:
+            return False
+        concat_targets = set()
+        for node in ast.walk(fdef):
+            if isinstance(node, (ast.For, ast.While)):
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.AugAssign) and isinstance(sub.op, ast.Add) and isinstance(sub.target, ast.Name):
+                        concat_targets.add(sub.target.id)
+                    if isinstance(sub, ast.Assign) and len(sub.targets) == 1 and isinstance(sub.targets[0], ast.Name):
+                        tname = sub.targets[0].id
+                        if isinstance(sub.value, ast.BinOp) and isinstance(sub.value.op, ast.Add):
+                            left, right = sub.value.left, sub.value.right
+                            if (isinstance(left, ast.Name) and left.id == tname) or (isinstance(right, ast.Name) and right.id == tname):
+                                concat_targets.add(tname)
+        if not concat_targets:
+            return False
+        hit = [False]
+        target_code = getattr(fn, "__code__", None)
+        old_trace = sys.gettrace()
+        steps = [0]
+
+        def _tracer(frame, event, arg):
+            steps[0] += 1
+            if steps[0] > 50000:
+                raise _StepLimitError("execution step limit exceeded")
+            if frame.f_code is target_code and event in ("line", "return"):
+                locs = frame.f_locals
+                for name in concat_targets:
+                    if name in locs and isinstance(locs[name], str):
+                        hit[0] = True
+                        raise _StepLimitError("string concat detected")
+            return _tracer
+
+        sys.settrace(_tracer)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                fn(60)
+        except BaseException:
+            pass
+        finally:
+            sys.settrace(old_trace)
+        return hit[0]
+
+    def _chk_alt_str(cases, check_perf=False):
+        fn, fdef = _get_latest_func_and_ast("build_alternating_string")
+        if fn is None:
+            return False, "找不到已執行的 build_alternating_string 函式！"
+        if check_perf:
+            if _has_string_concat_in_loop(fdef) or _has_runtime_str_concat_in_loop(fn, fdef):
+                return False, "偵測到迴圈內字串累加（+= 或 s = s + ...），會退化為 O(N^2)！"
+            if not _has_join_call(fdef):
+                return False, "請使用串列 append 搭配 ''.join(...) 組裝字串！"
+        try:
+            for n_val, exp in cases:
+                got = _safe_call(fn, (n_val,))
+                if type(got) is not str or got != exp:
+                    return False, f"build_alternating_string({n_val}) 預期字串 {exp!r}！"
+            if check_perf:
+                got_big = _safe_call(fn, (15000,), max_steps=200000, time_limit=1.0)
+                if type(got_big) is not str or got_big != ("AB" * 7500):
+                    return False, "大規模交替字串（n=15000）內容或長度不符！"
+            return True, "使用 list + join 高效組裝交替字串並免疫 O(N^2)！"
+        except BaseException:
+            return False, "執行 build_alternating_string 時發生異常或逾時！"
+
+    def _chk_stream(cases, check_spy=False, check_restore=False):
+        fn, rl_calls, sio_calls = _load_stream_fn_with_spy()
+        if fn is None:
+            return False, "找不到已執行的 parse_stream_sum 函式！"
+        try:
+            for text_in, exp in cases:
+                rl_calls[0] = 0
+                sio_calls[0] = 0
+                old_in = sys.stdin
+                buf_out = io.StringIO()
+                buf_err = io.StringIO()
+                try:
+                    with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+                        got = _run_with_step_limit(lambda t=text_in: fn(t), max_steps=200000, time_limit=1.2)
+                finally:
+                    after_in = sys.stdin
+                    sys.stdin = old_in
+                if type(got) is not int or got != exp:
+                    return False, f"parse_stream_sum({text_in!r}) 預期純整數 {exp}！"
+                if check_restore and after_in is not old_in:
+                    return False, "函式結束後未妥善還原 sys.stdin！"
+                if check_spy:
+                    min_rl = (len(text_in.splitlines()) + 1) if text_in else 1
+                    if sio_calls[0] < 1 or rl_calls[0] < min_rl:
+                        return False, "請實際透過 io.StringIO 與 sys.stdin.readline() 逐行讀取至 EOF（不可只讀一次或改用 split()）！"
+            return True, "極速 readline 串流讀取累加正確且妥善還原 sys.stdin！"
+        except BaseException:
+            return False, "執行 parse_stream_sum 時發生異常或逾時！"
+
+    # v2 新制配分（第 13 章）：範例（演示）25 + 實作 75 = 100
     test_cases = [
-        ('13-6-1', '實作題', 'is_operation_count_safe 10^7 安全上限判定', 6, ("is_operation_count_safe",),
-         lambda g: check_q1(g, history_str)),
-        ('13-6-1', '實作題', 'is_operation_count_safe 超限 10^7+1 判定 False', 6, ("is_operation_count_safe",),
-         lambda g: check_q2(g, history_str)),
-        ('13-6-1', '實作題', 'is_operation_count_safe 極小運算量安全判定', 5, ("is_operation_count_safe",),
-         lambda g: check_q3(g, history_str)),
-        ('13-6-2', '實作題', 'evaluate_algorithm_feasibility O(N)/O(NlogN) 判定 PASS', 6, ("evaluate_algorithm_feasibility",),
-         lambda g: check_q4(g, history_str)),
-        ('13-6-2', '實作題', 'evaluate_algorithm_feasibility O(N^2) 10^5 判定 TLE', 6, ("evaluate_algorithm_feasibility",),
-         lambda g: check_q5(g, history_str)),
-        ('13-6-2', '實作題', 'evaluate_algorithm_feasibility 小規模 O(N^2) 判定 PASS', 5, ("evaluate_algorithm_feasibility",),
-         lambda g: check_q6(g, history_str)),
-        ('13-6-3', '實作題', 'safe_count_divisions 連續整除次數精確計算', 6, ("safe_count_divisions",),
-         lambda g: check_q7(g, history_str)),
-        ('13-6-3', '實作題', 'safe_count_divisions 無法整除時即刻中斷杜絕死迴圈', 6, ("safe_count_divisions",),
-         lambda g: check_q8(g, history_str)),
-        ('13-6-3', '實作題', 'safe_count_divisions 質數與邊界 n=1 安全收斂', 5, ("safe_count_divisions",),
-         lambda g: check_q9(g, history_str)),
-        ('13-6-4', '實作題', 'count_common_elements_fast 集合快速交集統計', 6, ("count_common_elements_fast",),
-         lambda g: check_q10(g, history_str)),
-        ('13-6-4', '實作題', 'count_common_elements_fast 重複元素去重與無交集處理', 6, ("count_common_elements_fast",),
-         lambda g: check_q11(g, history_str)),
-        ('13-6-4', '實作題', 'count_common_elements_fast 空串列邊界安全防禦', 5, ("count_common_elements_fast",),
-         lambda g: check_q12(g, history_str)),
-        ('13-6-5', '實作題', 'build_alternating_string 奇偶長度 AB 交替組裝', 6, ("build_alternating_string",),
-         lambda g: check_q13(g, history_str)),
-        ('13-6-5', '實作題', 'build_alternating_string 長度 1 與長度 0 邊界處理', 5, ("build_alternating_string",),
-         lambda g: check_q14(g, history_str)),
+        # 演示範例區 (5+4+4+4+4+4 = 25 分)
+        ('13-6-1', '範例題', '執行演示：實測 Python 10^7 次運算耗時', 5, ("demo_n136", "demo_elap"),
+         lambda g: (
+             (True, "已執行 13-6-1 演示：掌握 APCS 1 秒與 10^7 運算量基準！")
+             if _has_demo(lambda c: "demo_n136" in c["top_names"] and "demo_elap" in c["top_names"])
+             else (False, "請先點擊 13-6-1 程式碼演示格的 ▶ 播放鍵執行一次！")
+         )),
+        ('13-6-2', '範例題', '執行演示：O(N) vs O(N^2) 耗時爆炸對比', 4, ("demo_tsz", "demo_ts36"),
+         lambda g: (
+             (True, "已執行 13-6-2 演示：體會複雜度量級對效能的決定性影響！")
+             if _has_demo(lambda c: "demo_tsz" in c["top_names"] and "fast_two_sum_on" in c["top_names"])
+             else (False, "請先點擊 13-6-2 程式碼演示格的 ▶ 播放鍵執行一次！")
+         )),
+        ('13-6-3', '範例題', '執行演示：無窮迴圈跳躍陷阱與步數安全閥', 4, (),
+         lambda g: (
+             (True, "已執行 13-6-3 演示：學會辨識 while 不收斂與步數防護！")
+             if _has_demo(lambda c: "dangerous_step" in c["top_names"])
+             else (False, "請先點擊 13-6-3 程式碼演示格的 ▶ 播放鍵執行一次！")
+         )),
+        ('13-6-4', '範例題', '執行演示：list in vs set in 查找效能對比', 4, ("demo_n053", "demo_qset"),
+         lambda g: (
+             (True, "已執行 13-6-4 演示：理解雜湊集合 O(1) 查找優勢！")
+             if _has_demo(lambda c: "demo_n053" in c["top_names"] and "demo_qset" in c["top_names"])
+             else (False, "請先點擊 13-6-4 程式碼演示格的 ▶ 播放鍵執行一次！")
+         )),
+        ('13-6-5', '範例題', '執行演示：字串 += 累加 vs join() 效能對比', 4, ("demo_n054", "demo_sgood"),
+         lambda g: (
+             (True, "已執行 13-6-5 演示：牢記大量字串拼接應改用 list+join！")
+             if _has_demo(lambda c: "demo_n054" in c["top_names"] and "demo_sgood" in c["top_names"])
+             else (False, "請先點擊 13-6-5 程式碼演示格的 ▶ 播放鍵執行一次！")
+         )),
+        ('13-6-6', '範例題', '執行演示：input() vs sys.stdin.readline 測速', 4, ("demo_nlns", "demo_trl"),
+         lambda g: (
+             (True, "已執行 13-6-6 演示：掌握大量輸入的極速 I/O 武器！")
+             if _has_demo(lambda c: "demo_nlns" in c["top_names"] and "demo_trl" in c["top_names"])
+             else (False, "請先點擊 13-6-6 程式碼演示格的 ▶ 播放鍵執行一次！")
+         )),
+
+        # 實作區 (5*3 + 4*15 = 75 分)
+        ('13-6-1', '實作題', 'is_operation_count_safe 10^7 安全上限判定', 4, ("is_operation_count_safe",),
+         lambda g: _chk_ops([(10**7, True), (10**7 - 1, True), (5_000_000, True), (10**7 + 1, False)])),
+        ('13-6-1', '實作題', 'is_operation_count_safe 超限 10^7+1 判定 False', 4, ("is_operation_count_safe",),
+         lambda g: _chk_ops([(10**7 + 1, False), (10**9, False), (100_000_000, False), (10**7, True)])),
+        ('13-6-1', '實作題', 'is_operation_count_safe 極小運算量安全判定', 4, ("is_operation_count_safe",),
+         lambda g: _chk_ops([(0, True), (100, True), (10**8, False)])),
+        ('13-6-2', '實作題', 'evaluate_algorithm_feasibility O(N)/O(NlogN) 判定 PASS', 4, ("evaluate_algorithm_feasibility",),
+         lambda g: _chk_feasibility([((10**5, "O(N)"), "PASS"), ((10**5, "O(NlogN)"), "PASS"), ((5 * 10**5, "O(NlogN)"), "PASS"), ((10**6, "O(NlogN)"), "TLE")])),
+        ('13-6-2', '實作題', 'evaluate_algorithm_feasibility O(N^2) 10^5 判定 TLE', 4, ("evaluate_algorithm_feasibility",),
+         lambda g: _chk_feasibility([((10**5, "O(N^2)"), "TLE"), ((3163, "O(N^2)"), "TLE"), ((3162, "O(N^2)"), "PASS")])),
+        ('13-6-2', '實作題', 'evaluate_algorithm_feasibility 小規模 O(N^2) 判定 PASS', 4, ("evaluate_algorithm_feasibility",),
+         lambda g: _chk_feasibility([((1000, "O(N^2)"), "PASS"), ((10**7 + 1, "O(N)"), "TLE")])),
+        ('13-6-3', '實作題', 'safe_count_divisions 連續整除次數精確計算', 4, ("safe_count_divisions",),
+         lambda g: _chk_div([((24, 2), 3), ((100, 5), 2), ((16, 2), 4)])),
+        ('13-6-3', '實作題', 'safe_count_divisions 無法整除時即刻中斷杜絕死迴圈', 5, ("safe_count_divisions",),
+         lambda g: _chk_div([((7, 2), 0), ((15, 2), 0), ((81, 3), 4)], require_while=True)),
+        ('13-6-3', '實作題', 'safe_count_divisions 質數與邊界 n=1 安全收斂', 4, ("safe_count_divisions",),
+         lambda g: _chk_div([((1, 2), 0), ((3, 3), 1), ((1024, 2), 10)])),
+        ('13-6-4', '實作題', 'count_common_elements_fast 集合快速交集統計', 4, ("count_common_elements_fast",),
+         lambda g: _chk_common([(([1, 2, 3], [2, 3, 4]), 2), (([10, 20], [20, 30]), 1)])),
+        ('13-6-4', '實作題', 'count_common_elements_fast 重複元素去重與無交集處理', 4, ("count_common_elements_fast",),
+         lambda g: _chk_common([(([1, 1, 1], [1, 1]), 1), (([1, 2], [3, 4]), 0)])),
+        ('13-6-4', '實作題', 'count_common_elements_fast 空串列與大規模 O(N) 效能', 5, ("count_common_elements_fast",),
+         lambda g: _chk_common([(([], [1, 2]), 0), (([], []), 0)], check_perf=True)),
+        ('13-6-5', '實作題', 'build_alternating_string 奇偶長度 AB 交替組裝', 4, ("build_alternating_string",),
+         lambda g: _chk_alt_str([(5, "ABABA"), (4, "ABAB"), (2, "AB")])),
+        ('13-6-5', '實作題', 'build_alternating_string 長度 1 與長度 0 邊界處理', 4, ("build_alternating_string",),
+         lambda g: _chk_alt_str([(1, "A"), (0, ""), (3, "ABA")])),
         ('13-6-5', '實作題', 'build_alternating_string 效能規範：不得於迴圈字串累加', 5, ("build_alternating_string",),
-         lambda g: check_q15(g, history_str)),
-        ('13-6-6', '實作題', 'parse_stream_sum 多行整數字串快速 readline 累加', 6, ("parse_stream_sum",),
-         lambda g: check_q16(g, history_str)),
-        ('13-6-6', '實作題', 'parse_stream_sum 正負數與空串流邊界處理', 5, ("parse_stream_sum",),
-         lambda g: check_q17(g, history_str)),
-        ('13-6-6', '實作題', 'parse_stream_sum EOF 正確中斷與標準輸入環境還原', 5, ("parse_stream_sum",),
-         lambda g: check_q18(g, history_str)),
+         lambda g: _chk_alt_str([(6, "ABABAB")], check_perf=True)),
+        ('13-6-6', '實作題', 'parse_stream_sum 多行整數字串快速 readline 累加', 4, ("parse_stream_sum",),
+         lambda g: _chk_stream([("1\n2\n3\n4\n5\n", 15), ("10\n20\n30\n", 60)], check_spy=True)),
+        ('13-6-6', '實作題', 'parse_stream_sum 正負數、空行與空串流邊界處理', 4, ("parse_stream_sum",),
+         lambda g: _chk_stream([("100\n-50\n25\n", 75), ("1\n\n2\n", 3), ("", 0)], check_spy=True)),
+        ('13-6-6', '實作題', 'parse_stream_sum EOF 正確中斷與標準輸入環境還原', 4, ("parse_stream_sum",),
+         lambda g: _chk_stream([("42\n", 42), ("99", 99)], check_spy=True, check_restore=True)),
     ]
 
     pass_count = 0
@@ -488,13 +785,13 @@ def auto_grade_unit_13_6(env=None):
         })
 
     if total_score >= 90:
-        badge = '🏆 卓越宗師 (Mastery)'
+        badge = "🏆 傳奇大師（金牌徽章 🥇）—— 徹底精通複雜度估算與效能優化，考場遠離 TLE 警報！"
     elif total_score >= 80:
-        badge = '🥈 熟練精通 (Proficient)'
+        badge = "🥈 卓越冒險者（銀牌徽章 🥈）—— 表現極佳，雜湊集合、字串組裝與極速 I/O 掌握扎實！"
     elif total_score >= 60:
-        badge = '🥉 基礎達標 (Pass)'
+        badge = "🥉 扎根學徒（銅牌徽章 🥉）—— 基礎已建立，請針對紅叉題目再檢查收斂條件與效能瓶頸！"
     else:
-        badge = '🥉 仍需努力'
+        badge = "🌱 潛力新星 —— 請確認上方各演示與實作格是否都已按下播放鍵 ▶ 執行作答喔！"
 
     print("=" * 72)
     print(" 📊 《PythAPCS123》單元 13-6：超時（Time Limit Exceeded, TLE）警報排查與常數優化 —— 自動評分報告")
@@ -514,8 +811,8 @@ def auto_grade_unit_13_6(env=None):
     print("=" * 72)
     print(" 📝 題目作答細項檢驗：")
     for lines in item_outputs:
-        for line in lines:
-            print(line)
+        for l in lines:
+            print(l)
     print("=" * 72)
 
     # 試算表姓名、學號用學生輸入原值。暱稱與 email 在本機填「本機測試」。
@@ -537,7 +834,6 @@ def auto_grade_unit_13_6(env=None):
     # --------------------------------------------------------------------------
     # 📡 雲端後台成績記錄（Google Apps Script 試算表 Webhook）
     # 欄位拆開送出。相同成績是否寫入由 Apps Script 判斷，這裡只讀回應。
-    # 鐵律：絕不產生任何本地日誌暫存檔。
     # --------------------------------------------------------------------------
     log_data = {
         "unit": "13-6",
@@ -598,7 +894,6 @@ def auto_grade_unit_13_6(env=None):
         print("\n💡 小技巧：若有題目顯示 ❌ 未通過，請回到上方對應題目的儲存格修改程式碼，")
         print("   並務必重新點擊該題的『▶ 播放鍵』執行，再回來執行此評分儲存格就可以刷新成績與紀錄囉！")
         print("=" * 72)
-
 
 # 執行評分
 auto_grade_unit_13_6()

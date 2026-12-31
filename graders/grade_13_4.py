@@ -752,21 +752,64 @@ def auto_grade_unit_13_4(env=None):
         fn, fdef = _get_latest_func_and_ast("calculate_with_flag")
         if fn is None:
             return False, "找不到已執行的 calculate_with_flag 函式！"
-        has_real_finally = False
-        if fdef is not None:
-            for n in ast.walk(fdef):
-                if isinstance(n, ast.Try) and n.finalbody:
-                    non_pass = [s for s in n.finalbody if not isinstance(s, ast.Pass)]
-                    has_assign = any(isinstance(sub, (ast.Assign, ast.AugAssign, ast.AnnAssign)) for s in non_pass for sub in ast.walk(s))
-                    if non_pass and has_assign:
-                        has_real_finally = True
-        if not has_real_finally:
-            return False, "請在 finally 區塊中實作將 flag_container[0] 還原為 False（不可留空或僅寫 pass）！"
+        if fdef is None or not fdef.args.args:
+            return False, "calculate_with_flag 必須接收 flag_container 與 func 兩個參數！"
+        if _has_bare_except(fdef) or _has_exc_handler(fdef, "BaseException"):
+            return False, "嚴禁使用裸露 except: 或 except BaseException: 攔截中止訊號，請僅捕捉一般 Exception！"
+        flag_param = fdef.args.args[0].arg
+        finally_ranges = []
+        for n in ast.walk(fdef):
+            if isinstance(n, ast.Try) and n.finalbody:
+                non_pass = [s for s in n.finalbody if not isinstance(s, ast.Pass)]
+                writes_flag = any(
+                    isinstance(sub, ast.Assign)
+                    and any(
+                        isinstance(t, ast.Subscript)
+                        and isinstance(t.value, ast.Name)
+                        and t.value.id == flag_param
+                        for t in sub.targets
+                    )
+                    for s in non_pass
+                    for sub in ast.walk(s)
+                )
+                if non_pass and writes_flag:
+                    line_nums = [
+                        getattr(sub, "lineno", None)
+                        for s in n.finalbody
+                        for sub in ast.walk(s)
+                        if getattr(sub, "lineno", None) is not None
+                    ]
+                    end_nums = [
+                        getattr(sub, "end_lineno", None)
+                        for s in n.finalbody
+                        for sub in ast.walk(s)
+                        if getattr(sub, "end_lineno", None) is not None
+                    ]
+                    if line_nums:
+                        finally_ranges.append((min(line_nums), max(end_nums or line_nums)))
+        if not finally_ranges:
+            return False, "請在 finally 區塊中實作將旗標容器（flag_container[0]）還原為 False（不可只寫其他賦值或 pass）！"
+
+        class _FlagList(list):
+            def __init__(self, init):
+                super().__init__(init)
+                self.reset_in_finally = 0
+                self.reset_outside = 0
+
+            def __setitem__(self, idx, val):
+                if val is False:
+                    ln = sys._getframe(1).f_lineno
+                    if any(lo <= ln <= hi for lo, hi in finally_ranges):
+                        self.reset_in_finally += 1
+                    else:
+                        self.reset_outside += 1
+                super().__setitem__(idx, val)
+
         try:
-            c1 = [False]
+            c1 = _FlagList([False])
             s1 = []
             r1 = _safe_call_inplace(fn, (c1, lambda: (s1.append(c1[0]), 42)[1]))
-            c2 = [False]
+            c2 = _FlagList([False])
             s2 = []
 
             def _crash():
@@ -778,8 +821,9 @@ def auto_grade_unit_13_4(env=None):
             class _ProbeAbort(BaseException):
                 pass
 
-            c3 = [False]
+            c3 = _FlagList([False])
             s3 = []
+            aborted_propagated = False
 
             def _abort():
                 s3.append(c3[0])
@@ -788,17 +832,20 @@ def auto_grade_unit_13_4(env=None):
             try:
                 _safe_call_inplace(fn, (c3, _abort))
             except _ProbeAbort:
-                pass
+                aborted_propagated = True
 
             if (
                 r1 != 42 or s1 != [True] or c1[0] is not False
+                or c1.reset_in_finally < 1 or c1.reset_outside > 0
                 or r2 is not None or s2 != [True] or c2[0] is not False
-                or s3 != [True] or c3[0] is not False
+                or c2.reset_in_finally < 1 or c2.reset_outside > 0
+                or not aborted_propagated or s3 != [True] or c3[0] is not False
+                or c3.reset_in_finally < 1 or c3.reset_outside > 0
             ):
-                return False, "無論成功或出錯（含 BaseException），執行中旗標應為 True 且 finally 退出後應還原為 False！"
+                return False, "無論成功或出錯（含 BaseException 穿透），都必須在 finally 區塊內將旗標容器還原為 False（不可於 try 外還原或吞掉 BaseException）！"
         except BaseException:
             return False, "執行 calculate_with_flag 時發生異常或逾時！"
-        return True, "成功、例外與穿透中止三路徑皆透過 finally 保證旗標復原為 False！"
+        return True, "成功、例外與穿透中止三路徑皆透過 finally 保證旗標狀態復原為 False！"
 
     def _has_if_and_try_in_loop(fdef):
         if fdef is None:

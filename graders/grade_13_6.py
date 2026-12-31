@@ -380,22 +380,26 @@ def auto_grade_unit_13_6(env=None):
     def _is_not_test_cell(c):
         return "單元測試驗證" not in c["src"]
 
-    def _get_latest_func_and_ast(fn_name):
+    def _get_latest_cell_and_ast(fn_name):
         cell = _latest_cell(
             cells,
             lambda c: fn_name in c["top_names"] and _is_not_test_cell(c),
             include_demo=True,
         )
         if cell is None:
-            return None, None
+            return None, None, None
         ns = _load_cell_ns(cell)
         fn = ns.get(fn_name)
         if not callable(fn):
-            return None, None
+            return None, None, None
         fdef = None
         for stmt in cell["tree"].body:
             if isinstance(stmt, ast.FunctionDef) and stmt.name == fn_name:
                 fdef = _prune_dead_branches(stmt)
+        return cell, fn, fdef
+
+    def _get_latest_func_and_ast(fn_name):
+        _cell, fn, fdef = _get_latest_cell_and_ast(fn_name)
         return fn, fdef
 
     def _load_stream_fn_with_spy():
@@ -577,53 +581,209 @@ def auto_grade_unit_13_6(env=None):
                                 return True
         return False
 
-    def _is_nonempty_join_call(node):
-        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "join"):
-            return False
-        if len(node.args) == 1:
-            arg = node.args[0]
-            if isinstance(arg, (ast.List, ast.Tuple, ast.Set)) and len(arg.elts) == 0:
-                return False
-            if isinstance(arg, ast.Constant) and arg.value == "":
-                return False
-        return True
-
-    def _has_join_call(fdef):
+    def _has_str_mult_shortcut(fdef):
         if fdef is None:
             return False
         for n in ast.walk(fdef):
-            if isinstance(n, ast.Return) and n.value is not None:
-                if any(_is_nonempty_join_call(sub) for sub in ast.walk(n.value)):
-                    return True
-        tainted = set()
-        assigns = []
-        for n in ast.walk(fdef):
-            if isinstance(n, ast.Assign):
-                targets = [t.id for t in n.targets if isinstance(t, ast.Name) and t.id != "_"]
-                if targets:
-                    assigns.append((targets, n.value))
-            elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.target.id != "_" and n.value is not None:
-                assigns.append(([n.target.id], n.value))
-        for targets, rhs in assigns:
-            if any(_is_nonempty_join_call(sub) for sub in ast.walk(rhs)):
-                tainted.update(targets)
-        for _ in range(5):
-            changed = False
-            for targets, rhs in assigns:
-                if any(isinstance(sub, ast.Name) and sub.id in tainted for sub in ast.walk(rhs)):
-                    for t in targets:
-                        if t not in tainted:
-                            tainted.add(t)
-                            changed = True
-            if not changed:
-                break
-        if not tainted:
-            return False
-        for n in ast.walk(fdef):
-            if isinstance(n, ast.Return) and n.value is not None:
-                if any(isinstance(sub, ast.Name) and sub.id in tainted for sub in ast.walk(n.value)):
+            if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Mult):
+                left, right = n.left, n.right
+                if (isinstance(left, ast.Constant) and isinstance(left.value, str) and len(left.value) >= 2) or (
+                    isinstance(right, ast.Constant) and isinstance(right.value, str) and len(right.value) >= 2
+                ):
                     return True
         return False
+
+    def _verify_runtime_join_growth(cell, fdef):
+        if cell is None or fdef is None:
+            return False
+        if _has_str_mult_shortcut(fdef):
+            return False
+
+        class _JoinSpyTransformer(ast.NodeTransformer):
+            def visit_BinOp(self, node):
+                self.generic_visit(node)
+                if isinstance(node.op, ast.Mult):
+                    return ast.copy_location(
+                        ast.Call(
+                            func=ast.Name(id="__apcs_spy_mul__", ctx=ast.Load()),
+                            args=[node.left, node.right],
+                            keywords=[],
+                        ),
+                        node,
+                    )
+                return node
+
+            def visit_AugAssign(self, node):
+                self.generic_visit(node)
+                if isinstance(node.op, ast.Mult) and isinstance(node.target, ast.Name):
+                    return ast.copy_location(
+                        ast.Assign(
+                            targets=[ast.Name(id=node.target.id, ctx=ast.Store())],
+                            value=ast.Call(
+                                func=ast.Name(id="__apcs_spy_imul__", ctx=ast.Load()),
+                                args=[ast.Name(id=node.target.id, ctx=ast.Load()), node.value],
+                                keywords=[],
+                            ),
+                        ),
+                        node,
+                    )
+                return node
+
+            def visit_Call(self, node):
+                self.generic_visit(node)
+                if (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "join"
+                    and not node.keywords
+                    and not any(isinstance(a, ast.Starred) for a in node.args)
+                ):
+                    if len(node.args) == 1:
+                        return ast.copy_location(
+                            ast.Call(
+                                func=ast.Name(id="__apcs_spy_join__", ctx=ast.Load()),
+                                args=[node.func.value, node.args[0]],
+                                keywords=[],
+                            ),
+                            node,
+                        )
+                    if len(node.args) == 2:
+                        return ast.copy_location(
+                            ast.Call(
+                                func=ast.Name(id="__apcs_spy_join_2__", ctx=ast.Load()),
+                                args=[node.func.value, node.args[0], node.args[1]],
+                                keywords=[],
+                            ),
+                            node,
+                        )
+                if (
+                    (isinstance(node.func, ast.Attribute) and node.func.attr in ("__mul__", "__rmul__", "mul"))
+                    or (isinstance(node.func, ast.Name) and node.func.id == "mul")
+                ):
+                    return ast.copy_location(
+                        ast.Call(
+                            func=ast.Name(id="__apcs_spy_call_check__", ctx=ast.Load()),
+                            args=[node],
+                            keywords=[],
+                        ),
+                        node,
+                    )
+                return node
+
+        join_records = []
+        str_mult_used = [False]
+
+        def _spy_mul(a, b):
+            res = a * b
+            if type(res) in (str, bytes, bytearray) and len(res) >= 20:
+                str_mult_used[0] = True
+            return res
+
+        def _spy_imul(a, b):
+            if type(a) is list:
+                a *= b
+                return a
+            return _spy_mul(a, b)
+
+        def _spy_call_check(val):
+            if type(val) in (str, bytes, bytearray) and len(val) >= 20:
+                str_mult_used[0] = True
+            return val
+
+        def _spy_list(x=()):
+            if type(x) in (str, bytes, bytearray) and len(x) >= 20:
+                str_mult_used[0] = True
+            return list(x)
+
+        def _spy_tuple(x=()):
+            if type(x) in (str, bytes, bytearray) and len(x) >= 20:
+                str_mult_used[0] = True
+            return tuple(x)
+
+        def _spy_join(obj, iterable):
+            if isinstance(obj, str):
+                orig_is_str = isinstance(iterable, str)
+                pre_built = False
+                try:
+                    caller_locals = sys._getframe(1).f_locals
+                    pre_built = any(
+                        type(v) is str and len(v) >= 20 and "ABABABAB" in v
+                        for v in caller_locals.values()
+                    )
+                except Exception:
+                    pre_built = False
+                try:
+                    items = list(iterable)
+                except TypeError:
+                    return obj.join(iterable)
+                ret = obj.join(items)
+                nonempty_cnt = sum(1 for x in items if isinstance(x, str) and len(x) > 0)
+                join_records.append({
+                    "len": len(items),
+                    "nonempty_cnt": nonempty_cnt,
+                    "ret": ret,
+                    "valid": (not orig_is_str) and (not pre_built),
+                })
+                return ret
+            return obj.join(iterable)
+
+        def _spy_join_2(obj, a0, a1):
+            if obj is str and isinstance(a0, str):
+                return _spy_join(a0, a1)
+            return obj.join(a0, a1)
+
+        mod_tree = _JoinSpyTransformer().visit(copy.deepcopy(cell["tree"]))
+        ast.fix_missing_locations(mod_tree)
+        ns = {
+            "__name__": "__main__",
+            "__apcs_spy_join__": _spy_join,
+            "__apcs_spy_join_2__": _spy_join_2,
+            "__apcs_spy_mul__": _spy_mul,
+            "__apcs_spy_imul__": _spy_imul,
+            "__apcs_spy_call_check__": _spy_call_check,
+            "list": _spy_list,
+            "tuple": _spy_tuple,
+        }
+        old_in = sys.stdin
+        try:
+            sys.stdin = io.StringIO("")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                exec(compile(mod_tree, "<student>", "exec"), ns)
+        except BaseException:
+            return False
+        finally:
+            sys.stdin = old_in
+
+        spy_fn = ns.get("build_alternating_string")
+        if not callable(spy_fn):
+            return False
+
+        prev_len = 1
+        prev_ne = 1
+        for test_n, step_cap in ((6, 50000), (60, 100000), (97, 100000), (15000, 200000)):
+            join_records.clear()
+            str_mult_used[0] = False
+            try:
+                got = _safe_call(spy_fn, (test_n,), max_steps=step_cap, time_limit=1.0)
+            except BaseException:
+                return False
+            exp = ("AB" * (test_n // 2)) + ("A" if test_n % 2 else "")
+            if type(got) is not str or got != exp:
+                return False
+            if str_mult_used[0]:
+                return False
+            hits = [
+                r for r in join_records
+                if r["valid"] and r["ret"] is got and r["nonempty_cnt"] > 1 and r["len"] > 1
+            ]
+            if not hits:
+                return False
+            cur_len = max(r["len"] for r in hits)
+            cur_ne = max(r["nonempty_cnt"] for r in hits)
+            if cur_len <= prev_len or cur_ne <= prev_ne:
+                return False
+            prev_len = cur_len
+            prev_ne = cur_ne
+        return True
 
     def _has_runtime_str_concat_in_loop(fn, fdef):
         if fdef is None:
@@ -653,21 +813,24 @@ def auto_grade_unit_13_6(env=None):
             steps[0] += 1
             if steps[0] > 50000:
                 raise _StepLimitError("execution step limit exceeded")
-            if frame.f_code is target_code and event in ("line", "return"):
+            if frame.f_code.co_filename in ("<student>", "<student_cell>") and event in ("line", "return"):
                 locs = frame.f_locals
-                for name in concat_targets:
-                    if name in locs and isinstance(locs[name], str):
-                        hit[0] = True
-                        raise _StepLimitError("string concat detected")
+                if frame.f_code is target_code:
+                    for name in concat_targets:
+                        if name in locs and isinstance(locs[name], str):
+                            hit[0] = True
+                            raise _StepLimitError("string concat detected")
+                fid = id(frame)
                 for k, v in locs.items():
+                    fk = (fid, k)
                     if type(v) is str:
-                        seen = str_lens.setdefault(k, set())
+                        seen = str_lens.setdefault(fk, set())
                         seen.add(len(v))
                         if len(seen) >= 10:
                             hit[0] = True
                             raise _StepLimitError("string growth in loop detected")
                     elif type(v) is list and 1 <= len(v) <= 2 and type(v[0]) is str:
-                        seen = slot_lens.setdefault(k, set())
+                        seen = slot_lens.setdefault(fk, set())
                         seen.add(len(v[0]))
                         if len(seen) >= 10:
                             hit[0] = True
@@ -685,14 +848,14 @@ def auto_grade_unit_13_6(env=None):
         return hit[0]
 
     def _chk_alt_str(cases, check_perf=False):
-        fn, fdef = _get_latest_func_and_ast("build_alternating_string")
+        cell, fn, fdef = _get_latest_cell_and_ast("build_alternating_string")
         if fn is None:
             return False, "找不到已執行的 build_alternating_string 函式！"
         if check_perf:
             if _has_string_concat_in_loop(fdef) or _has_runtime_str_concat_in_loop(fn, fdef):
                 return False, "偵測到迴圈內字串自我拼接（+=、+、f-string、format 或迴圈內 join），會退化為 O(N^2)！"
-            if not _has_join_call(fdef):
-                return False, "請使用串列 append 搭配 ''.join(...) 組裝字串！"
+            if not _verify_runtime_join_growth(cell, fdef):
+                return False, "請實際使用 list 搭配 ''.join(...) 隨 n 組裝並回傳結果（不可使用死分支、空切片、單元素 join 或公式偷渡）！"
         try:
             for n_val, exp in cases:
                 got = _safe_call(fn, (n_val,))

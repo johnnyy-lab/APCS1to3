@@ -577,20 +577,53 @@ def auto_grade_unit_13_6(env=None):
                                 return True
         return False
 
+    def _is_nonempty_join_call(node):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "join"):
+            return False
+        if len(node.args) == 1:
+            arg = node.args[0]
+            if isinstance(arg, (ast.List, ast.Tuple, ast.Set)) and len(arg.elts) == 0:
+                return False
+            if isinstance(arg, ast.Constant) and arg.value == "":
+                return False
+        return True
+
     def _has_join_call(fdef):
         if fdef is None:
             return False
-        discarded_ids = set()
         for n in ast.walk(fdef):
-            if isinstance(n, ast.Expr) and isinstance(n.value, ast.Call):
-                discarded_ids.add(id(n.value))
-        return any(
-            isinstance(n, ast.Call)
-            and isinstance(n.func, ast.Attribute)
-            and n.func.attr == "join"
-            and id(n) not in discarded_ids
-            for n in ast.walk(fdef)
-        )
+            if isinstance(n, ast.Return) and n.value is not None:
+                if any(_is_nonempty_join_call(sub) for sub in ast.walk(n.value)):
+                    return True
+        tainted = set()
+        assigns = []
+        for n in ast.walk(fdef):
+            if isinstance(n, ast.Assign):
+                targets = [t.id for t in n.targets if isinstance(t, ast.Name) and t.id != "_"]
+                if targets:
+                    assigns.append((targets, n.value))
+            elif isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) and n.target.id != "_" and n.value is not None:
+                assigns.append(([n.target.id], n.value))
+        for targets, rhs in assigns:
+            if any(_is_nonempty_join_call(sub) for sub in ast.walk(rhs)):
+                tainted.update(targets)
+        for _ in range(5):
+            changed = False
+            for targets, rhs in assigns:
+                if any(isinstance(sub, ast.Name) and sub.id in tainted for sub in ast.walk(rhs)):
+                    for t in targets:
+                        if t not in tainted:
+                            tainted.add(t)
+                            changed = True
+            if not changed:
+                break
+        if not tainted:
+            return False
+        for n in ast.walk(fdef):
+            if isinstance(n, ast.Return) and n.value is not None:
+                if any(isinstance(sub, ast.Name) and sub.id in tainted for sub in ast.walk(n.value)):
+                    return True
+        return False
 
     def _has_runtime_str_concat_in_loop(fn, fdef):
         if fdef is None:

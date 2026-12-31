@@ -529,11 +529,24 @@ def auto_grade_unit_13_6(env=None):
             return str_vars
         for n in ast.walk(fdef):
             if isinstance(n, ast.Assign):
-                if isinstance(n.value, ast.Constant) and isinstance(n.value.value, str):
-                    for t in n.targets:
-                        if isinstance(t, ast.Name):
-                            str_vars.add(t.id)
-                elif isinstance(n.value, ast.Call) and isinstance(n.value.func, ast.Name) and n.value.func.id == "str":
+                val = n.value
+                is_str_val = (
+                    (isinstance(val, ast.Constant) and isinstance(val.value, str))
+                    or (isinstance(val, ast.Call) and isinstance(val.func, ast.Name) and val.func.id == "str")
+                    or (
+                        isinstance(val, ast.IfExp)
+                        and (
+                            (isinstance(val.body, ast.Constant) and isinstance(val.body.value, str))
+                            or (isinstance(val.orelse, ast.Constant) and isinstance(val.orelse.value, str))
+                        )
+                    )
+                    or (
+                        isinstance(val, ast.Subscript)
+                        and isinstance(val.value, ast.Constant)
+                        and isinstance(val.value.value, str)
+                    )
+                )
+                if is_str_val:
                     for t in n.targets:
                         if isinstance(t, ast.Name):
                             str_vars.add(t.id)
@@ -552,19 +565,35 @@ def auto_grade_unit_13_6(env=None):
         if fdef is None:
             return False
         str_vars = _infer_str_vars(fdef)
+
+        def _rhs_has_str_hint(expr):
+            if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+                return True
+            if isinstance(expr, ast.IfExp):
+                return _rhs_has_str_hint(expr.body) or _rhs_has_str_hint(expr.orelse)
+            if isinstance(expr, (ast.JoinedStr,)):
+                return True
+            if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "str":
+                return True
+            if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute) and expr.func.attr in ("format", "join"):
+                return True
+            if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mod):
+                return True
+            return False
+
         for node in ast.walk(fdef):
             if isinstance(node, (ast.For, ast.While)):
                 for sub in ast.walk(node):
                     if isinstance(sub, ast.AugAssign) and isinstance(sub.op, ast.Add) and isinstance(sub.target, ast.Name):
                         if sub.target.id in str_vars:
                             return True
-                        if isinstance(sub.value, ast.Constant) and isinstance(sub.value.value, str):
+                        if _rhs_has_str_hint(sub.value):
                             return True
-                        if isinstance(sub.value, ast.IfExp):
-                            if (isinstance(sub.value.body, ast.Constant) and isinstance(sub.value.body.value, str)) or (
-                                isinstance(sub.value.orelse, ast.Constant) and isinstance(sub.value.orelse.value, str)
-                            ):
-                                return True
+                    if isinstance(sub, ast.AugAssign) and isinstance(sub.op, ast.Add) and isinstance(sub.target, (ast.Subscript, ast.Attribute)):
+                        if _rhs_has_str_hint(sub.value):
+                            return True
+                        if isinstance(sub.value, ast.Name) and sub.value.id in str_vars:
+                            return True
                     if isinstance(sub, ast.Assign) and len(sub.targets) == 1 and isinstance(sub.targets[0], ast.Name):
                         tname = sub.targets[0].id
                         if _is_self_str_build(tname, sub.value):
@@ -574,11 +603,29 @@ def auto_grade_unit_13_6(env=None):
                             same_var = (isinstance(left, ast.Name) and left.id == tname) or (isinstance(right, ast.Name) and right.id == tname)
                             if same_var and (
                                 tname in str_vars
-                                or (isinstance(left, ast.Constant) and isinstance(left.value, str))
-                                or (isinstance(right, ast.Constant) and isinstance(right.value, str))
-                                or (isinstance(right, ast.IfExp) and (isinstance(right.body, ast.Constant) and isinstance(right.body.value, str)))
+                                or _rhs_has_str_hint(left)
+                                or _rhs_has_str_hint(right)
                             ):
                                 return True
+                    if isinstance(sub, ast.Assign) and len(sub.targets) == 1 and isinstance(sub.targets[0], (ast.Subscript, ast.Attribute)):
+                        target_cls = type(sub.targets[0])
+                        tdump = ast.dump(sub.targets[0])
+                        rhs = sub.value
+                        if (
+                            isinstance(rhs, ast.JoinedStr)
+                            or (isinstance(rhs, ast.BinOp) and isinstance(rhs.op, ast.Mod))
+                            or (isinstance(rhs, ast.Call) and isinstance(rhs.func, ast.Attribute) and rhs.func.attr in ("format", "join"))
+                        ):
+                            if any(isinstance(x, target_cls) and ast.dump(x) == tdump for x in ast.walk(rhs)):
+                                return True
+                        if isinstance(rhs, ast.BinOp) and isinstance(rhs.op, ast.Add):
+                            left, right = rhs.left, rhs.right
+                            same_left = isinstance(left, target_cls) and ast.dump(left) == tdump
+                            same_right = isinstance(right, target_cls) and ast.dump(right) == tdump
+                            if same_left or same_right:
+                                other = right if same_left else left
+                                if _rhs_has_str_hint(other) or (isinstance(other, ast.Name) and other.id in str_vars):
+                                    return True
         return False
 
     def _has_str_mult_shortcut(fdef):
@@ -594,10 +641,22 @@ def auto_grade_unit_13_6(env=None):
         return False
 
     def _verify_runtime_join_growth(cell, fdef):
+        import collections
+        import types
         if cell is None or fdef is None:
             return False
         if _has_str_mult_shortcut(fdef):
             return False
+
+        def _wrap_spy_iter(expr):
+            return ast.copy_location(
+                ast.Call(
+                    func=ast.Name(id="__apcs_spy_iter__", ctx=ast.Load()),
+                    args=[expr],
+                    keywords=[],
+                ),
+                expr,
+            )
 
         class _JoinSpyTransformer(ast.NodeTransformer):
             def visit_BinOp(self, node):
@@ -627,6 +686,30 @@ def auto_grade_unit_13_6(env=None):
                         ),
                         node,
                     )
+                return node
+
+            def visit_For(self, node):
+                self.generic_visit(node)
+                node.iter = _wrap_spy_iter(node.iter)
+                return node
+
+            def visit_comprehension(self, node):
+                self.generic_visit(node)
+                node.iter = _wrap_spy_iter(node.iter)
+                return node
+
+            def visit_Starred(self, node):
+                self.generic_visit(node)
+                if isinstance(node.ctx, ast.Load):
+                    node.value = _wrap_spy_iter(node.value)
+                return node
+
+            def visit_Subscript(self, node):
+                self.generic_visit(node)
+                if isinstance(node.ctx, ast.Load) and not (
+                    isinstance(node.value, ast.Constant) and isinstance(node.value.value, str) and len(node.value.value) < 20
+                ):
+                    node.value = _wrap_spy_iter(node.value)
                 return node
 
             def visit_Call(self, node):
@@ -667,10 +750,80 @@ def auto_grade_unit_13_6(env=None):
                         ),
                         node,
                     )
+                wrap_start = None
+                if isinstance(node.func, ast.Name) and node.func.id in ("iter", "reversed", "enumerate", "zip", "deque"):
+                    wrap_start = 0
+                elif isinstance(node.func, ast.Name) and node.func.id == "map":
+                    wrap_start = 1
+                elif isinstance(node.func, ast.Attribute) and node.func.attr in ("extend", "deque"):
+                    wrap_start = 0
+                if wrap_start is not None and node.args:
+                    new_args = []
+                    for idx, a in enumerate(node.args):
+                        if idx >= wrap_start and not isinstance(a, ast.Starred):
+                            new_args.append(_wrap_spy_iter(a))
+                        else:
+                            new_args.append(a)
+                    node.args = new_args
                 return node
 
         join_records = []
         str_mult_used = [False]
+        prebuilt_seen = [False]
+        join_done = [False]
+        current_exp = [""]
+
+        def _spy_iter(x):
+            if not join_done[0] and type(x) in (str, bytes, bytearray) and len(x) >= 20:
+                str_mult_used[0] = True
+            return x
+
+        def _contains_prebuilt_ans(val, depth=0, seen=None):
+            if depth > 6:
+                return False
+            t = type(val)
+            if t is str:
+                return len(val) >= 20 and ("ABABABAB" in val)
+            if t in (bytes, bytearray):
+                return len(val) >= 20 and (b"ABABABAB" in val)
+            if t in (int, float, bool, complex, type(None), type, types.ModuleType, types.FunctionType, types.BuiltinFunctionType):
+                return False
+            if seen is None:
+                seen = set()
+            vid = id(val)
+            if vid in seen:
+                return False
+            if t is dict:
+                seen.add(vid)
+                for x in val.values():
+                    if _contains_prebuilt_ans(x, depth + 1, seen):
+                        return True
+                return False
+            if t in (list, tuple, set, frozenset, collections.deque):
+                seen.add(vid)
+                for x in val:
+                    if _contains_prebuilt_ans(x, depth + 1, seen):
+                        return True
+                return False
+            d = getattr(val, "__dict__", None)
+            if type(d) is dict:
+                seen.add(vid)
+                for x in d.values():
+                    if _contains_prebuilt_ans(x, depth + 1, seen):
+                        return True
+            return False
+
+        def _spy_eval(*a, **kw):
+            str_mult_used[0] = True
+            return eval(*a, **kw)
+
+        def _spy_exec(*a, **kw):
+            str_mult_used[0] = True
+            return exec(*a, **kw)
+
+        def _spy_compile(*a, **kw):
+            str_mult_used[0] = True
+            return compile(*a, **kw)
 
         def _spy_mul(a, b):
             res = a * b
@@ -705,10 +858,7 @@ def auto_grade_unit_13_6(env=None):
                 pre_built = False
                 try:
                     caller_locals = sys._getframe(1).f_locals
-                    pre_built = any(
-                        type(v) is str and len(v) >= 20 and "ABABABAB" in v
-                        for v in caller_locals.values()
-                    )
+                    pre_built = any(_contains_prebuilt_ans(v) for v in caller_locals.values())
                 except Exception:
                     pre_built = False
                 try:
@@ -716,12 +866,22 @@ def auto_grade_unit_13_6(env=None):
                 except TypeError:
                     return obj.join(iterable)
                 ret = obj.join(items)
-                nonempty_cnt = sum(1 for x in items if isinstance(x, str) and len(x) > 0)
+                prev_tr = sys.gettrace()
+                if prev_tr is not None:
+                    sys.settrace(None)
+                try:
+                    nonempty_cnt = sum(1 for _x in items if isinstance(_x, str) and len(_x) > 0)
+                finally:
+                    if prev_tr is not None:
+                        sys.settrace(prev_tr)
+                is_valid = (not orig_is_str) and (not pre_built)
+                if is_valid and nonempty_cnt > 1 and len(items) > 1 and ret == current_exp[0]:
+                    join_done[0] = True
                 join_records.append({
                     "len": len(items),
                     "nonempty_cnt": nonempty_cnt,
                     "ret": ret,
-                    "valid": (not orig_is_str) and (not pre_built),
+                    "valid": is_valid,
                 })
                 return ret
             return obj.join(iterable)
@@ -730,6 +890,36 @@ def auto_grade_unit_13_6(env=None):
             if obj is str and isinstance(a0, str):
                 return _spy_join(a0, a1)
             return obj.join(a0, a1)
+
+        def _run_traced_spy(fn_obj, arg, step_cap, time_limit, monitor_prebuilt=False):
+            deadline = time.perf_counter() + time_limit
+            steps = [0]
+            old_trace = sys.gettrace()
+
+            def _tracer(frame, event, farg):
+                steps[0] += 1
+                if steps[0] > step_cap or ((steps[0] & 1023) == 0 and time.perf_counter() > deadline):
+                    raise _StepLimitError("execution step or time limit exceeded")
+                if (
+                    monitor_prebuilt
+                    and not join_done[0]
+                    and event in ("line", "return")
+                    and frame.f_code.co_filename in ("<student>", "<student_cell>")
+                ):
+                    if any(_contains_prebuilt_ans(v) for v in frame.f_locals.values()):
+                        prebuilt_seen[0] = True
+                        raise _StepLimitError("prebuilt answer string detected")
+                return _tracer
+
+            old_in_local = sys.stdin
+            sys.stdin = io.StringIO("")
+            sys.settrace(_tracer)
+            try:
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    return fn_obj(arg)
+            finally:
+                sys.settrace(old_trace)
+                sys.stdin = old_in_local
 
         mod_tree = _JoinSpyTransformer().visit(copy.deepcopy(cell["tree"]))
         ast.fix_missing_locations(mod_tree)
@@ -740,8 +930,12 @@ def auto_grade_unit_13_6(env=None):
             "__apcs_spy_mul__": _spy_mul,
             "__apcs_spy_imul__": _spy_imul,
             "__apcs_spy_call_check__": _spy_call_check,
+            "__apcs_spy_iter__": _spy_iter,
             "list": _spy_list,
             "tuple": _spy_tuple,
+            "eval": _spy_eval,
+            "exec": _spy_exec,
+            "compile": _spy_compile,
         }
         old_in = sys.stdin
         try:
@@ -759,17 +953,20 @@ def auto_grade_unit_13_6(env=None):
 
         prev_len = 1
         prev_ne = 1
-        for test_n, step_cap in ((6, 50000), (60, 100000), (97, 100000), (15000, 200000)):
+        for test_n, step_cap, mon_pre in ((6, 50000, False), (60, 100000, True), (97, 100000, True), (15000, 300000, False)):
+            exp = ("AB" * (test_n // 2)) + ("A" if test_n % 2 else "")
+            current_exp[0] = exp
             join_records.clear()
             str_mult_used[0] = False
+            prebuilt_seen[0] = False
+            join_done[0] = False
             try:
-                got = _safe_call(spy_fn, (test_n,), max_steps=step_cap, time_limit=1.0)
+                got = _run_traced_spy(spy_fn, test_n, step_cap=step_cap, time_limit=1.0, monitor_prebuilt=mon_pre)
             except BaseException:
                 return False
-            exp = ("AB" * (test_n // 2)) + ("A" if test_n % 2 else "")
             if type(got) is not str or got != exp:
                 return False
-            if str_mult_used[0]:
+            if str_mult_used[0] or prebuilt_seen[0]:
                 return False
             hits = [
                 r for r in join_records
@@ -786,6 +983,8 @@ def auto_grade_unit_13_6(env=None):
         return True
 
     def _has_runtime_str_concat_in_loop(fn, fdef):
+        import collections
+        import types
         if fdef is None:
             return False
         concat_targets = set()
@@ -804,10 +1003,75 @@ def auto_grade_unit_13_6(env=None):
                                 concat_targets.add(tname)
         hit = [False]
         str_lens = {}
-        slot_lens = {}
+        container_lens = {}
         target_code = getattr(fn, "__code__", None)
         old_trace = sys.gettrace()
         steps = [0]
+
+        def _is_obj_instance(v):
+            t = type(v)
+            if t in (int, float, bool, str, bytes, bytearray, complex, type(None), type, types.ModuleType, types.FunctionType, types.BuiltinFunctionType):
+                return False
+            return type(getattr(v, "__dict__", None)) is dict
+
+        def _scan_container_growth(fid, container, depth=0, seen=None):
+            if depth > 2:
+                return False
+            if seen is None:
+                seen = set()
+            cid = id(container)
+            if cid in seen:
+                return False
+            seen.add(cid)
+            ct = type(container)
+            if ct is dict:
+                items = list(container.items())
+                if len(items) > 256:
+                    items = items[:128] + items[-128:]
+                for dk, dv in items:
+                    if type(dv) is str and len(dv) >= 3:
+                        s = container_lens.setdefault((fid, cid, repr(dk)), set())
+                        s.add(len(dv))
+                        if len(s) >= 8:
+                            return True
+                    elif type(dv) in (list, tuple, collections.deque, dict) or _is_obj_instance(dv):
+                        if _scan_container_growth(fid, dv, depth + 1, seen):
+                            return True
+            elif ct in (list, tuple, collections.deque):
+                ln = len(container)
+                if ln <= 256:
+                    indices = range(ln)
+                else:
+                    indices = list(range(64)) + list(range(ln - 64, ln))
+                for idx in indices:
+                    dv = container[idx]
+                    if type(dv) is str and len(dv) >= 3:
+                        s = container_lens.setdefault((fid, cid, idx), set())
+                        s.add(len(dv))
+                        if len(s) >= 8:
+                            return True
+                    elif type(dv) in (list, tuple, collections.deque, dict) or _is_obj_instance(dv):
+                        if _scan_container_growth(fid, dv, depth + 1, seen):
+                            return True
+            elif _is_obj_instance(container):
+                return _scan_container_growth(fid, container.__dict__, depth, seen)
+            return False
+
+        def _scan_mapping(fid, mapping, is_globals=False):
+            for k, v in mapping.items():
+                if is_globals and (k.startswith("__") or isinstance(v, (type, types.ModuleType, types.FunctionType, types.BuiltinFunctionType))):
+                    continue
+                fk = (fid, k)
+                if type(v) is str:
+                    seen = str_lens.setdefault(fk, set())
+                    seen.add(len(v))
+                    if len(seen) >= 10:
+                        hit[0] = True
+                        raise _StepLimitError("string growth in loop detected")
+                elif type(v) in (list, tuple, collections.deque, dict) or _is_obj_instance(v):
+                    if _scan_container_growth(fid, v, 0):
+                        hit[0] = True
+                        raise _StepLimitError("container string growth in loop detected")
 
         def _tracer(frame, event, arg):
             steps[0] += 1
@@ -820,21 +1084,8 @@ def auto_grade_unit_13_6(env=None):
                         if name in locs and isinstance(locs[name], str):
                             hit[0] = True
                             raise _StepLimitError("string concat detected")
-                fid = id(frame)
-                for k, v in locs.items():
-                    fk = (fid, k)
-                    if type(v) is str:
-                        seen = str_lens.setdefault(fk, set())
-                        seen.add(len(v))
-                        if len(seen) >= 10:
-                            hit[0] = True
-                            raise _StepLimitError("string growth in loop detected")
-                    elif type(v) is list and 1 <= len(v) <= 2 and type(v[0]) is str:
-                        seen = slot_lens.setdefault(fk, set())
-                        seen.add(len(v[0]))
-                        if len(seen) >= 10:
-                            hit[0] = True
-                            raise _StepLimitError("slot string growth in loop detected")
+                _scan_mapping(id(frame), locs, is_globals=False)
+                _scan_mapping(0, frame.f_globals, is_globals=True)
             return _tracer
 
         sys.settrace(_tracer)

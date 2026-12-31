@@ -535,6 +535,15 @@ def auto_grade_unit_13_6(env=None):
                             str_vars.add(t.id)
         return str_vars
 
+    def _is_self_str_build(tname, rhs):
+        if isinstance(rhs, ast.JoinedStr):
+            return any(isinstance(sub, ast.Name) and sub.id == tname for sub in ast.walk(rhs))
+        if isinstance(rhs, ast.BinOp) and isinstance(rhs.op, ast.Mod):
+            return any(isinstance(sub, ast.Name) and sub.id == tname for sub in ast.walk(rhs))
+        if isinstance(rhs, ast.Call) and isinstance(rhs.func, ast.Attribute) and rhs.func.attr in ("format", "join"):
+            return any(isinstance(sub, ast.Name) and sub.id == tname for sub in ast.walk(rhs))
+        return False
+
     def _has_string_concat_in_loop(fdef):
         if fdef is None:
             return False
@@ -554,6 +563,8 @@ def auto_grade_unit_13_6(env=None):
                                 return True
                     if isinstance(sub, ast.Assign) and len(sub.targets) == 1 and isinstance(sub.targets[0], ast.Name):
                         tname = sub.targets[0].id
+                        if _is_self_str_build(tname, sub.value):
+                            return True
                         if isinstance(sub.value, ast.BinOp) and isinstance(sub.value.op, ast.Add):
                             left, right = sub.value.left, sub.value.right
                             same_var = (isinstance(left, ast.Name) and left.id == tname) or (isinstance(right, ast.Name) and right.id == tname)
@@ -569,8 +580,15 @@ def auto_grade_unit_13_6(env=None):
     def _has_join_call(fdef):
         if fdef is None:
             return False
+        discarded_ids = set()
+        for n in ast.walk(fdef):
+            if isinstance(n, ast.Expr) and isinstance(n.value, ast.Call):
+                discarded_ids.add(id(n.value))
         return any(
-            isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "join"
+            isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and n.func.attr == "join"
+            and id(n) not in discarded_ids
             for n in ast.walk(fdef)
         )
 
@@ -585,13 +603,15 @@ def auto_grade_unit_13_6(env=None):
                         concat_targets.add(sub.target.id)
                     if isinstance(sub, ast.Assign) and len(sub.targets) == 1 and isinstance(sub.targets[0], ast.Name):
                         tname = sub.targets[0].id
+                        if _is_self_str_build(tname, sub.value):
+                            concat_targets.add(tname)
                         if isinstance(sub.value, ast.BinOp) and isinstance(sub.value.op, ast.Add):
                             left, right = sub.value.left, sub.value.right
                             if (isinstance(left, ast.Name) and left.id == tname) or (isinstance(right, ast.Name) and right.id == tname):
                                 concat_targets.add(tname)
-        if not concat_targets:
-            return False
         hit = [False]
+        str_lens = {}
+        slot_lens = {}
         target_code = getattr(fn, "__code__", None)
         old_trace = sys.gettrace()
         steps = [0]
@@ -606,6 +626,19 @@ def auto_grade_unit_13_6(env=None):
                     if name in locs and isinstance(locs[name], str):
                         hit[0] = True
                         raise _StepLimitError("string concat detected")
+                for k, v in locs.items():
+                    if type(v) is str:
+                        seen = str_lens.setdefault(k, set())
+                        seen.add(len(v))
+                        if len(seen) >= 10:
+                            hit[0] = True
+                            raise _StepLimitError("string growth in loop detected")
+                    elif type(v) is list and 1 <= len(v) <= 2 and type(v[0]) is str:
+                        seen = slot_lens.setdefault(k, set())
+                        seen.add(len(v[0]))
+                        if len(seen) >= 10:
+                            hit[0] = True
+                            raise _StepLimitError("slot string growth in loop detected")
             return _tracer
 
         sys.settrace(_tracer)
@@ -624,7 +657,7 @@ def auto_grade_unit_13_6(env=None):
             return False, "找不到已執行的 build_alternating_string 函式！"
         if check_perf:
             if _has_string_concat_in_loop(fdef) or _has_runtime_str_concat_in_loop(fn, fdef):
-                return False, "偵測到迴圈內字串累加（+= 或 s = s + ...），會退化為 O(N^2)！"
+                return False, "偵測到迴圈內字串自我拼接（+=、+、f-string、format 或迴圈內 join），會退化為 O(N^2)！"
             if not _has_join_call(fdef):
                 return False, "請使用串列 append 搭配 ''.join(...) 組裝字串！"
         try:

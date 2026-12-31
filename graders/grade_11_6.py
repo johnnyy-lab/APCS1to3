@@ -280,60 +280,66 @@ def auto_grade_unit_11_6(env=None):
     def _is_static_true(node):
         return isinstance(node, ast.Constant) and bool(node.value)
 
-    def _prune_dead_stmts(stmts):
+    def _prune_dead_stmts(stmts, called_funcs=None):
         out = []
         for s in stmts:
-            if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if called_funcs is not None and s.name in called_funcs:
+                    ns = copy.copy(s)
+                    ns.body = _prune_dead_stmts(s.body, called_funcs)
+                    out.append(ns)
+                continue
+            if isinstance(s, ast.ClassDef):
                 continue
             if isinstance(s, ast.If):
                 if _is_static_false(s.test):
-                    out.extend(_prune_dead_stmts(s.orelse))
+                    out.extend(_prune_dead_stmts(s.orelse, called_funcs))
                     continue
                 if _is_static_true(s.test):
-                    out.extend(_prune_dead_stmts(s.body))
+                    out.extend(_prune_dead_stmts(s.body, called_funcs))
                     continue
                 ns = copy.copy(s)
-                ns.body = _prune_dead_stmts(s.body)
-                ns.orelse = _prune_dead_stmts(s.orelse)
+                ns.body = _prune_dead_stmts(s.body, called_funcs)
+                ns.orelse = _prune_dead_stmts(s.orelse, called_funcs)
                 out.append(ns)
                 continue
             if isinstance(s, ast.While):
                 if _is_static_false(s.test):
-                    out.extend(_prune_dead_stmts(s.orelse))
+                    out.extend(_prune_dead_stmts(s.orelse, called_funcs))
                     continue
                 ns = copy.copy(s)
-                ns.body = _prune_dead_stmts(s.body)
-                ns.orelse = _prune_dead_stmts(s.orelse)
+                ns.body = _prune_dead_stmts(s.body, called_funcs)
+                ns.orelse = _prune_dead_stmts(s.orelse, called_funcs)
                 out.append(ns)
                 continue
             if isinstance(s, (ast.For, ast.AsyncFor)):
                 ns = copy.copy(s)
-                ns.body = _prune_dead_stmts(s.body)
-                ns.orelse = _prune_dead_stmts(s.orelse)
+                ns.body = _prune_dead_stmts(s.body, called_funcs)
+                ns.orelse = _prune_dead_stmts(s.orelse, called_funcs)
                 out.append(ns)
                 continue
             if isinstance(s, (ast.With, ast.AsyncWith)):
                 ns = copy.copy(s)
-                ns.body = _prune_dead_stmts(s.body)
+                ns.body = _prune_dead_stmts(s.body, called_funcs)
                 out.append(ns)
                 continue
             if isinstance(s, ast.Try):
                 ns = copy.copy(s)
-                ns.body = _prune_dead_stmts(s.body)
-                ns.orelse = _prune_dead_stmts(s.orelse)
-                ns.finalbody = _prune_dead_stmts(s.finalbody)
+                ns.body = _prune_dead_stmts(s.body, called_funcs)
+                ns.orelse = _prune_dead_stmts(s.orelse, called_funcs)
+                ns.finalbody = _prune_dead_stmts(s.finalbody, called_funcs)
                 ns.handlers = []
                 for h in s.handlers:
                     nh = copy.copy(h)
-                    nh.body = _prune_dead_stmts(h.body)
+                    nh.body = _prune_dead_stmts(h.body, called_funcs)
                     ns.handlers.append(nh)
                 out.append(ns)
                 continue
             out.append(s)
         return out
 
-    def _prune_dead_tree(tree):
-        return ast.Module(body=_prune_dead_stmts(tree.body), type_ignores=[])
+    def _prune_dead_tree(tree, called_funcs=None):
+        return ast.Module(body=_prune_dead_stmts(tree.body, called_funcs), type_ignores=[])
 
     def _is_recursive(tree, fname):
         fnode = _func_def_node(tree, fname)
@@ -837,11 +843,13 @@ def auto_grade_unit_11_6(env=None):
             return False, "loop_sum 必須使用 for/while 迴圈實作"
         if not _is_recursive(c["tree"], "rec_sum"):
             return False, "rec_sum 必須使用遞迴實作"
-        if not _has_ast_type(_prune_dead_tree(c["tree"]), ast.Try):
-            return False, "請使用 try-except 捕捉 rec_sum(2000) 觸發的 RecursionError"
         ok, ns, _out, err, _steps, cell_cc, seen_exc = _run_cell_sandbox_traced(c["tree"])
         if not ok or not callable(ns.get("loop_sum")) or not callable(ns.get("rec_sum")):
             return False, f"執行錯誤：{err}"
+        called = {k for k, v in cell_cc.items() if v >= 1}
+        live = _prune_dead_tree(c["tree"], called_funcs=called)
+        if not _has_ast_type(live, ast.Try):
+            return False, "請在模組層或實際執行的函數中使用 try-except 捕捉 rec_sum(2000) 觸發的 RecursionError（勿置於 if False 等死碼）"
         if RecursionError not in seen_exc and cell_cc.get("rec_sum", 0) < 500:
             return False, "主程式執行時必須實際觸發並捕捉 RecursionError（如呼叫 rec_sum(2000)）"
         ok1, r1, _o1, _e1 = _call_fn(ns["loop_sum"], 100)
@@ -883,7 +891,10 @@ def auto_grade_unit_11_6(env=None):
     item_outputs = []
 
     for uid, qtype, name, pts, fn, hint, watch in test_cases:
-        ok, msg = fn()
+        try:
+            ok, msg = fn()
+        except Exception:
+            ok, msg = False, "執行檢驗時發生異常，請確認程式碼是否可正常執行"
         item_score = pts if ok else 0
         total_score += item_score
 

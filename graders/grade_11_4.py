@@ -277,60 +277,66 @@ def auto_grade_unit_11_4(env=None):
     def _is_static_true(node):
         return isinstance(node, ast.Constant) and bool(node.value)
 
-    def _prune_dead_stmts(stmts):
+    def _prune_dead_stmts(stmts, called_funcs=None):
         out = []
         for s in stmts:
-            if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if called_funcs is not None and s.name in called_funcs:
+                    ns = copy.copy(s)
+                    ns.body = _prune_dead_stmts(s.body, called_funcs)
+                    out.append(ns)
+                continue
+            if isinstance(s, ast.ClassDef):
                 continue
             if isinstance(s, ast.If):
                 if _is_static_false(s.test):
-                    out.extend(_prune_dead_stmts(s.orelse))
+                    out.extend(_prune_dead_stmts(s.orelse, called_funcs))
                     continue
                 if _is_static_true(s.test):
-                    out.extend(_prune_dead_stmts(s.body))
+                    out.extend(_prune_dead_stmts(s.body, called_funcs))
                     continue
                 ns = copy.copy(s)
-                ns.body = _prune_dead_stmts(s.body)
-                ns.orelse = _prune_dead_stmts(s.orelse)
+                ns.body = _prune_dead_stmts(s.body, called_funcs)
+                ns.orelse = _prune_dead_stmts(s.orelse, called_funcs)
                 out.append(ns)
                 continue
             if isinstance(s, ast.While):
                 if _is_static_false(s.test):
-                    out.extend(_prune_dead_stmts(s.orelse))
+                    out.extend(_prune_dead_stmts(s.orelse, called_funcs))
                     continue
                 ns = copy.copy(s)
-                ns.body = _prune_dead_stmts(s.body)
-                ns.orelse = _prune_dead_stmts(s.orelse)
+                ns.body = _prune_dead_stmts(s.body, called_funcs)
+                ns.orelse = _prune_dead_stmts(s.orelse, called_funcs)
                 out.append(ns)
                 continue
             if isinstance(s, (ast.For, ast.AsyncFor)):
                 ns = copy.copy(s)
-                ns.body = _prune_dead_stmts(s.body)
-                ns.orelse = _prune_dead_stmts(s.orelse)
+                ns.body = _prune_dead_stmts(s.body, called_funcs)
+                ns.orelse = _prune_dead_stmts(s.orelse, called_funcs)
                 out.append(ns)
                 continue
             if isinstance(s, (ast.With, ast.AsyncWith)):
                 ns = copy.copy(s)
-                ns.body = _prune_dead_stmts(s.body)
+                ns.body = _prune_dead_stmts(s.body, called_funcs)
                 out.append(ns)
                 continue
             if isinstance(s, ast.Try):
                 ns = copy.copy(s)
-                ns.body = _prune_dead_stmts(s.body)
-                ns.orelse = _prune_dead_stmts(s.orelse)
-                ns.finalbody = _prune_dead_stmts(s.finalbody)
+                ns.body = _prune_dead_stmts(s.body, called_funcs)
+                ns.orelse = _prune_dead_stmts(s.orelse, called_funcs)
+                ns.finalbody = _prune_dead_stmts(s.finalbody, called_funcs)
                 ns.handlers = []
                 for h in s.handlers:
                     nh = copy.copy(h)
-                    nh.body = _prune_dead_stmts(h.body)
+                    nh.body = _prune_dead_stmts(h.body, called_funcs)
                     ns.handlers.append(nh)
                 out.append(ns)
                 continue
             out.append(s)
         return out
 
-    def _prune_dead_tree(tree):
-        return ast.Module(body=_prune_dead_stmts(tree.body), type_ignores=[])
+    def _prune_dead_tree(tree, called_funcs=None):
+        return ast.Module(body=_prune_dead_stmts(tree.body, called_funcs), type_ignores=[])
 
     def _run_cell_sandbox_traced(tree, pre_ns=None, step_limit=80000):
         buf = io.StringIO()
@@ -729,12 +735,13 @@ def auto_grade_unit_11_4(env=None):
         c = _find_work_cell("# [5] Code 挑戰題 11.4.5", lambda x: any(isinstance(n, ast.Try) for n in ast.walk(x["tree"])) and "UnboundLocalError" in x["unparsed"])
         if c is None:
             return False, "尚未找到 11-4-5 挑戰題作答（需用 try-except 重現 UnboundLocalError 並附上重構版與說明註解）"
-        live = _prune_dead_tree(c["tree"])
-        if not any(isinstance(n, ast.Try) for n in ast.walk(live)):
-            return False, "請使用 try-except UnboundLocalError 包裝錯誤示範"
-        ok, _ns, _out, err, _steps, _cc, seen_exc = _run_cell_sandbox_traced(c["tree"])
+        ok, _ns, _out, err, _steps, cell_cc, seen_exc = _run_cell_sandbox_traced(c["tree"])
         if not ok:
             return False, f"請用 try-except UnboundLocalError 包裝錯誤示範，避免儲存格崩潰（{err}）"
+        called = {k for k, v in cell_cc.items() if v >= 1}
+        live = _prune_dead_tree(c["tree"], called_funcs=called)
+        if not any(isinstance(n, ast.Try) for n in ast.walk(live)):
+            return False, "請在模組層或實際執行的函數中使用 try-except UnboundLocalError 包裝錯誤示範（勿置於 if False 等死碼）"
         if UnboundLocalError not in seen_exc:
             return False, "程式執行時必須實際觸發並捕獲一次 UnboundLocalError"
         # 計算說明註解長度（扣除題幹註解 # === 與任務說明）
@@ -747,9 +754,9 @@ def auto_grade_unit_11_4(env=None):
                 continue
             if past_header and s.startswith("#"):
                 raw_cm.append(s.lstrip("#").strip())
-        cm_text = "".join(raw_cm).replace(" ", "")
-        if len(cm_text) < 30 or len(set(cm_text)) < 10:
-            return False, "請在「請在下方撰寫」之後附上自己的話解釋原因（至少 30 字且非重複字元）"
+        cm_text = re.sub(r"\s+", "", "".join(raw_cm))
+        if len(cm_text) < 50 or len(set(cm_text)) < 10:
+            return False, "請在「請在下方撰寫」之後附上自己的話解釋原因（至少 50 字且相異字元至少 10 個）"
         has_fix_fn = any(
             isinstance(n, ast.FunctionDef)
             and any(isinstance(sub, (ast.Global, ast.Return)) for sub in ast.walk(ast.Module(body=_prune_dead_stmts(n.body), type_ignores=[])))
@@ -843,7 +850,10 @@ def auto_grade_unit_11_4(env=None):
     item_outputs = []
 
     for uid, qtype, name, pts, fn, hint, watch in test_cases:
-        ok, msg = fn()
+        try:
+            ok, msg = fn()
+        except Exception:
+            ok, msg = False, "執行檢驗時發生異常，請確認程式碼是否可正常執行"
         item_score = pts if ok else 0
         total_score += item_score
 

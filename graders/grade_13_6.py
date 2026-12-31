@@ -947,7 +947,7 @@ def auto_grade_unit_13_6(env=None):
             try:
                 sys.stdin = io.StringIO("")
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                    exec(_orig_compile(mod_tree, "<student>", "exec"), ns)
+                    _orig_exec(_orig_compile(mod_tree, "<student>", "exec"), ns)
             except BaseException:
                 return False
             finally:
@@ -955,6 +955,9 @@ def auto_grade_unit_13_6(env=None):
 
             spy_fn = ns.get("build_alternating_string")
             if not callable(spy_fn):
+                return False
+            # 頂層與預設參數的 eval／exec 發生在載入期間，不能等測資迴圈把記號清掉。
+            if str_mult_used[0]:
                 return False
 
             prev_len = 1

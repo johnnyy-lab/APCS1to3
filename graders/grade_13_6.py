@@ -813,17 +813,20 @@ def auto_grade_unit_13_6(env=None):
                         return True
             return False
 
+        import builtins as _bi
+        _orig_eval, _orig_exec, _orig_compile = _bi.eval, _bi.exec, _bi.compile
+
         def _spy_eval(*a, **kw):
             str_mult_used[0] = True
-            return eval(*a, **kw)
+            return _orig_eval(*a, **kw)
 
         def _spy_exec(*a, **kw):
             str_mult_used[0] = True
-            return exec(*a, **kw)
+            return _orig_exec(*a, **kw)
 
         def _spy_compile(*a, **kw):
             str_mult_used[0] = True
-            return compile(*a, **kw)
+            return _orig_compile(*a, **kw)
 
         def _spy_mul(a, b):
             res = a * b
@@ -937,50 +940,55 @@ def auto_grade_unit_13_6(env=None):
             "exec": _spy_exec,
             "compile": _spy_compile,
         }
+        # 學生可以用 import builtins 或 __import__ 拿到真正的 eval。效能題期間換成會記偷渡的版本，結束一定還原。
+        _bi.eval, _bi.exec, _bi.compile = _spy_eval, _spy_exec, _spy_compile
         old_in = sys.stdin
         try:
-            sys.stdin = io.StringIO("")
-            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                exec(compile(mod_tree, "<student>", "exec"), ns)
-        except BaseException:
-            return False
-        finally:
-            sys.stdin = old_in
-
-        spy_fn = ns.get("build_alternating_string")
-        if not callable(spy_fn):
-            return False
-
-        prev_len = 1
-        prev_ne = 1
-        for test_n, step_cap, mon_pre in ((6, 50000, False), (60, 100000, True), (97, 100000, True), (15000, 300000, False)):
-            exp = ("AB" * (test_n // 2)) + ("A" if test_n % 2 else "")
-            current_exp[0] = exp
-            join_records.clear()
-            str_mult_used[0] = False
-            prebuilt_seen[0] = False
-            join_done[0] = False
             try:
-                got = _run_traced_spy(spy_fn, test_n, step_cap=step_cap, time_limit=1.0, monitor_prebuilt=mon_pre)
+                sys.stdin = io.StringIO("")
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    exec(_orig_compile(mod_tree, "<student>", "exec"), ns)
             except BaseException:
                 return False
-            if type(got) is not str or got != exp:
+            finally:
+                sys.stdin = old_in
+
+            spy_fn = ns.get("build_alternating_string")
+            if not callable(spy_fn):
                 return False
-            if str_mult_used[0] or prebuilt_seen[0]:
-                return False
-            hits = [
-                r for r in join_records
-                if r["valid"] and r["ret"] is got and r["nonempty_cnt"] > 1 and r["len"] > 1
-            ]
-            if not hits:
-                return False
-            cur_len = max(r["len"] for r in hits)
-            cur_ne = max(r["nonempty_cnt"] for r in hits)
-            if cur_len <= prev_len or cur_ne <= prev_ne:
-                return False
-            prev_len = cur_len
-            prev_ne = cur_ne
-        return True
+
+            prev_len = 1
+            prev_ne = 1
+            for test_n, step_cap, mon_pre in ((6, 50000, False), (60, 100000, True), (97, 100000, True), (15000, 300000, False)):
+                exp = ("AB" * (test_n // 2)) + ("A" if test_n % 2 else "")
+                current_exp[0] = exp
+                join_records.clear()
+                str_mult_used[0] = False
+                prebuilt_seen[0] = False
+                join_done[0] = False
+                try:
+                    got = _run_traced_spy(spy_fn, test_n, step_cap=step_cap, time_limit=1.0, monitor_prebuilt=mon_pre)
+                except BaseException:
+                    return False
+                if type(got) is not str or got != exp:
+                    return False
+                if str_mult_used[0] or prebuilt_seen[0]:
+                    return False
+                hits = [
+                    r for r in join_records
+                    if r["valid"] and r["ret"] is got and r["nonempty_cnt"] > 1 and r["len"] > 1
+                ]
+                if not hits:
+                    return False
+                cur_len = max(r["len"] for r in hits)
+                cur_ne = max(r["nonempty_cnt"] for r in hits)
+                if cur_len <= prev_len or cur_ne <= prev_ne:
+                    return False
+                prev_len = cur_len
+                prev_ne = cur_ne
+            return True
+        finally:
+            _bi.eval, _bi.exec, _bi.compile = _orig_eval, _orig_exec, _orig_compile
 
     def _has_runtime_str_concat_in_loop(fn, fdef):
         import collections
